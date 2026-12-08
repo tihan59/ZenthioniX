@@ -4,13 +4,18 @@ import {
   DEFAULT_CONTACT_SETTINGS,
   DEFAULT_STAGE_3D_SETTINGS,
   type AppRelease,
+  type CyberService,
   type SemanticMatch,
   type SiteContactSettings,
+  type SiteContentSettings,
   type Stage3DSettings,
 } from './types';
-import { SEED_APPS } from './data/seedApps';
+import { CYBER_SERVICES } from './data/cyberServices';
+import { DEFAULT_SITE_CONTENT } from './data/defaultSiteContent';
 import {
   fetchPublicApps,
+  fetchPublicServices,
+  fetchSiteContent,
   fetchSiteSettings,
   fetchStage3DSettings,
   getApkDownloadUrl,
@@ -82,12 +87,12 @@ export default function App() {
   const [route, setRoute] = useState<'store' | 'admin'>(() =>
     getRouteFromPath(window.location.pathname),
   );
-  const [apps, setApps] = useState<AppRelease[]>(SEED_APPS);
+  const [apps, setApps] = useState<AppRelease[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(true);
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
   // Selected app displayed inside the interactive Three.js phone
-  const [selected3DAppId, setSelected3DAppId] = useState<string>(SEED_APPS[0].id);
+  const [selected3DAppId, setSelected3DAppId] = useState<string>('');
 
   // Modals & collapsible inline guide
   const [detailApp, setDetailApp] = useState<AppRelease | null>(null);
@@ -114,6 +119,10 @@ export default function App() {
   const [contactSettings, setContactSettings] = useState<SiteContactSettings>(
     DEFAULT_CONTACT_SETTINGS,
   );
+
+  // Cybersecurity services & A-Z site content loaded from server
+  const [services, setServices] = useState<CyberService[]>(CYBER_SERVICES);
+  const [siteContent, setSiteContent] = useState<SiteContentSettings>(DEFAULT_SITE_CONTENT);
 
   // Admin-configured 3D hero stage defaults loaded from server
   const [stageSettings, setStageSettings] = useState<Stage3DSettings>(DEFAULT_STAGE_3D_SETTINGS);
@@ -164,7 +173,7 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 4200);
   }, []);
 
-  // Load published catalog from Express API (and check Firestore mirror gracefully)
+  // Load published catalog from Express API
   const loadPublicCatalog = useCallback(async () => {
     setCatalogLoading(true);
     setCatalogError(null);
@@ -174,23 +183,6 @@ export default function App() {
       setSelected3DAppId((prev) =>
         serverApps.some((a) => a.id === prev) ? prev : serverApps[0]?.id || '',
       );
-
-      // Only pull the heavy Firebase SDK chunk as a fallback when Express returns no apps,
-      // saving mobile visitors from downloading & parsing Firebase on every visit.
-      if (serverApps.length === 0) {
-        void import('./lib/firebase')
-          .then((mod) => mod.fetchPublishedAppsFromFirestore())
-          .then((fsApps) => {
-            if (fsApps.length === 0) return;
-            setApps(fsApps);
-            setSelected3DAppId((prev) =>
-              fsApps.some((a) => a.id === prev) ? prev : fsApps[0]?.id || '',
-            );
-          })
-          .catch(() => {
-            // Keep Express catalog if Firestore rules reject empty unauthenticated check or offline
-          });
-      }
     } catch (err) {
       setCatalogError(err instanceof Error ? err.message : 'Unable to refresh catalog.');
     } finally {
@@ -203,6 +195,12 @@ export default function App() {
     void fetchSiteSettings()
       .then((s) => setContactSettings(s))
       .catch(() => undefined);
+    void fetchPublicServices()
+      .then((list) => setServices(list))
+      .catch(() => undefined);
+    void fetchSiteContent()
+      .then((content) => setSiteContent(content))
+      .catch(() => undefined);
     void fetchStage3DSettings()
       .then((stage) => {
         setStageSettings(stage);
@@ -212,6 +210,13 @@ export default function App() {
       })
       .catch(() => undefined);
   }, [loadPublicCatalog]);
+
+  // Keep browser tab title synchronized with live brand settings
+  useEffect(() => {
+    const brand = siteContent.brand.name || DEFAULT_SITE_CONTENT.brand.name;
+    const suffix = siteContent.brand.pageTitleSuffix || DEFAULT_SITE_CONTENT.brand.pageTitleSuffix;
+    document.title = route === 'admin' ? `Admin Console — ${brand}` : `${brand} — ${suffix}`;
+  }, [route, siteContent.brand.name, siteContent.brand.pageTitleSuffix]);
 
   // Browser back/forward SPA navigation
   useEffect(() => {
@@ -391,6 +396,8 @@ export default function App() {
         currentRoute={route}
         resolvedTheme={resolvedTheme}
         isSystemTheme={themePreference === 'system'}
+        brandName={siteContent.brand.name}
+        visibility={siteContent.visibility}
         onToggleTheme={handleToggleTheme}
         onNavigate={navigate}
         onJumpToSection={jumpToSection}
@@ -413,9 +420,15 @@ export default function App() {
               adminUsername={adminSession?.username || null}
               contactSettings={contactSettings}
               onContactSaved={setContactSettings}
+              services={services}
+              onServicesChanged={setServices}
+              siteContent={siteContent}
+              onSiteContentSaved={setSiteContent}
               onAuthChange={setAdminSession}
               onCatalogMutated={loadPublicCatalog}
-              onEdit3DStage={() => jumpToSection('showcase')}
+              onEdit3DStage={
+                siteContent.visibility.showShowcase ? () => jumpToSection('showcase') : undefined
+              }
               onNotify={showToast}
             />
           </Suspense>
@@ -423,53 +436,58 @@ export default function App() {
       ) : (
         <main className="flex-1">
           {/* Full-Bleed Three.js 3D Studio Showcase (controls restricted to Admin) */}
-          <HeroShowcase3D
-            apps={apps}
-            selectedApp={selected3DApp}
-            theme={resolvedTheme}
-            isAdmin={isAdmin}
-            stageSettings={stageSettings}
-            onSaveStage={isAdmin ? handleSaveStage3D : undefined}
-            onSelectApp={(a) => {
-              if (isAdmin) setSelected3DAppId(a.id);
-            }}
-            onDownloadApp={handleDirectDownload}
-            onOpenInstallGuide={() => setInstallGuideOpen(true)}
-            onInspectDetails={(a) => setDetailApp(a)}
-          />
+          {siteContent.visibility.showShowcase && (
+            <HeroShowcase3D
+              apps={apps}
+              selectedApp={selected3DApp}
+              theme={resolvedTheme}
+              isAdmin={isAdmin}
+              stageSettings={stageSettings}
+              heroCopy={siteContent.hero}
+              onSaveStage={isAdmin ? handleSaveStage3D : undefined}
+              onSelectApp={(a) => {
+                if (isAdmin) setSelected3DAppId(a.id);
+              }}
+              onDownloadApp={handleDirectDownload}
+              onOpenInstallGuide={() => setInstallGuideOpen(true)}
+              onInspectDetails={(a) => setDetailApp(a)}
+            />
+          )}
 
           {/* Clean Full-Width 4-Column Storefront Proof Strip below the Hero */}
-          <section
-            aria-label="Release overview"
-            className="border-b border-slate-200 bg-white transition-colors duration-200 dark:border-slate-400/12 dark:bg-[#090d1b]"
-          >
-            <dl className="mx-auto grid max-w-[1280px] grid-cols-2 divide-x divide-y divide-slate-200 sm:grid-cols-4 sm:divide-y-0 dark:divide-slate-400/10">
-              <div className="px-5 py-5 sm:px-8">
-                <dt className="text-xs text-slate-500">Published Releases</dt>
-                <dd className="mt-1 font-mono text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                  {apps.length}
-                </dd>
-              </div>
-              <div className="px-5 py-5 sm:px-8">
-                <dt className="text-xs text-slate-500">Direct Downloads</dt>
-                <dd className="mt-1 font-mono text-xl font-semibold tabular-nums text-cyan-700 dark:text-cyan-300">
-                  {formatDownloads(totalDownloads)}
-                </dd>
-              </div>
-              <div className="px-5 py-5 sm:px-8">
-                <dt className="text-xs text-slate-500">Average APK Size</dt>
-                <dd className="mt-1 font-mono text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                  {formatFileSize(avgSizeBytes)}
-                </dd>
-              </div>
-              <div className="px-5 py-5 sm:px-8">
-                <dt className="text-xs text-slate-500">Latest Build</dt>
-                <dd className="mt-1 font-mono text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                  {latestReleaseDate}
-                </dd>
-              </div>
-            </dl>
-          </section>
+          {siteContent.visibility.showStatsStrip && (
+            <section
+              aria-label="Release overview"
+              className="border-b border-slate-200 bg-white transition-colors duration-200 dark:border-slate-400/12 dark:bg-[#090d1b]"
+            >
+              <dl className="mx-auto grid max-w-[1280px] grid-cols-2 divide-x divide-y divide-slate-200 sm:grid-cols-4 sm:divide-y-0 dark:divide-slate-400/10">
+                <div className="px-5 py-5 sm:px-8">
+                  <dt className="text-xs text-slate-500">Published Releases</dt>
+                  <dd className="mt-1 font-mono text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                    {apps.length}
+                  </dd>
+                </div>
+                <div className="px-5 py-5 sm:px-8">
+                  <dt className="text-xs text-slate-500">Direct Downloads</dt>
+                  <dd className="mt-1 font-mono text-xl font-semibold tabular-nums text-cyan-700 dark:text-cyan-300">
+                    {formatDownloads(totalDownloads)}
+                  </dd>
+                </div>
+                <div className="px-5 py-5 sm:px-8">
+                  <dt className="text-xs text-slate-500">Average APK Size</dt>
+                  <dd className="mt-1 font-mono text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                    {apps.length === 0 ? '—' : formatFileSize(avgSizeBytes)}
+                  </dd>
+                </div>
+                <div className="px-5 py-5 sm:px-8">
+                  <dt className="text-xs text-slate-500">Latest Build</dt>
+                  <dd className="mt-1 font-mono text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                    {latestReleaseDate}
+                  </dd>
+                </div>
+              </dl>
+            </section>
+          )}
 
           {/* Official App Store Grid Section */}
           <section
@@ -483,11 +501,10 @@ export default function App() {
                   id="catalog-heading"
                   className="font-display text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl dark:text-slate-50"
                 >
-                  Published Android Apps
+                  {siteContent.catalog.heading}
                 </h2>
                 <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
-                  One-click direct APK downloads hosted by ZenthioniX — zero external redirects or
-                  third-party wrappers.
+                  {siteContent.catalog.subtitle}
                 </p>
               </div>
               <button
@@ -545,9 +562,9 @@ export default function App() {
                     aria-hidden="true"
                   />
                   <span>
-                    How to install an APK ·{' '}
+                    {siteContent.catalog.installBannerTitle} ·{' '}
                     <span className="font-normal text-slate-500 dark:text-slate-400">
-                      Official signed builds directly from ZenthioniX
+                      {siteContent.catalog.installBannerSubtitle}
                     </span>
                   </span>
                 </span>
@@ -568,36 +585,17 @@ export default function App() {
                   id="inline-install-guide"
                   className="grid grid-cols-1 gap-4 border-t border-slate-200 px-5 py-4 text-xs leading-relaxed text-slate-600 sm:grid-cols-3 dark:border-slate-400/12 dark:text-slate-300"
                 >
-                  <div>
-                    <p className="font-semibold text-slate-900 dark:text-slate-100">
-                      1. Tap Download APK
-                    </p>
-                    <p className="mt-1 text-slate-600 dark:text-slate-400">
-                      Your device immediately saves the clean package file (e.g.{' '}
-                      <span className="font-mono text-slate-800 dark:text-slate-300">
-                        FaizoWorld-v1.4.2.apk
-                      </span>
-                      ).
-                    </p>
-                  </div>
-                  <div>
-                    <p className="font-semibold text-slate-900 dark:text-slate-100">
-                      2. Allow unknown sources
-                    </p>
-                    <p className="mt-1 text-slate-600 dark:text-slate-400">
-                      If Android prompts you, open Settings and enable “Allow from this source” for
-                      your browser.
-                    </p>
-                  </div>
-                  <div>
-                    <p className="font-semibold text-slate-900 dark:text-slate-100">
-                      3. Open &amp; install
-                    </p>
-                    <p className="mt-1 text-slate-600 dark:text-slate-400">
-                      Tap the downloaded file in your Downloads folder or notification bar to
-                      install.
-                    </p>
-                  </div>
+                  {(siteContent.installGuide.steps.length > 0
+                    ? siteContent.installGuide.steps.slice(0, 3)
+                    : DEFAULT_SITE_CONTENT.installGuide.steps.slice(0, 3)
+                  ).map((step, idx) => (
+                    <div key={step.id}>
+                      <p className="font-semibold text-slate-900 dark:text-slate-100">
+                        {idx + 1}. {step.title}
+                      </p>
+                      <p className="mt-1 text-slate-600 dark:text-slate-400">{step.body}</p>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
@@ -619,6 +617,28 @@ export default function App() {
                   aria-hidden="true"
                 />
                 Loading official releases…
+              </div>
+            ) : apps.length === 0 ? (
+              <div
+                data-testid="app-catalog-empty"
+                className="mt-8 rounded-xl border border-slate-200 bg-white px-6 py-16 text-center shadow-xs dark:border-slate-400/14 dark:bg-[#0d1225] dark:shadow-none"
+              >
+                <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
+                  No apps published yet
+                </h3>
+                <p className="mx-auto mt-1.5 max-w-md text-sm text-slate-600 dark:text-slate-400">
+                  Official signed Android APK releases from {siteContent.brand.name} will appear
+                  here as soon as they are uploaded.
+                </p>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => navigate('admin')}
+                    className="mt-5 inline-flex min-h-[40px] items-center rounded-lg bg-cyan-600 px-4 py-2 text-xs font-semibold text-white hover:bg-cyan-700 cursor-pointer dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300"
+                  >
+                    Upload first APK in Admin
+                  </button>
+                )}
               </div>
             ) : displayedItems.length === 0 ? (
               <div className="mt-8 rounded-xl border border-slate-200 bg-white px-6 py-14 text-center shadow-xs dark:border-slate-400/14 dark:bg-[#0d1225] dark:shadow-none">
@@ -659,39 +679,52 @@ export default function App() {
           </section>
 
           {/* Authorized Cybersecurity Services & Client Request Section */}
-          <CyberServicesSection contactSettings={contactSettings} onNotify={showToast} />
+          {siteContent.visibility.showServices && (
+            <CyberServicesSection
+              services={services}
+              sectionCopy={siteContent.servicesSection}
+              brandName={siteContent.brand.name}
+              contactSettings={contactSettings}
+              onNotify={showToast}
+            />
+          )}
 
           {/* Frequently Asked Questions & Policy Shortcuts */}
-          <FaqSection
-            onOpenLegal={(tab) => setLegalTab(tab)}
-            onOpenInstallGuide={() => setInstallGuideOpen(true)}
-          />
+          {siteContent.visibility.showFaq && (
+            <FaqSection
+              faqContent={siteContent.faq}
+              onOpenLegal={(tab) => setLegalTab(tab)}
+              onOpenInstallGuide={() => setInstallGuideOpen(true)}
+            />
+          )}
 
           {/* Minimal Founder About Me Section */}
-          <AboutSection />
+          {siteContent.visibility.showAbout && (
+            <AboutSection aboutContent={siteContent.about} />
+          )}
         </main>
       )}
 
-      {/* Clean Minimal Footer with ZenthioniX Contact & Social Icons */}
+      {/* Clean Minimal Footer with Contact & Social Icons */}
       <footer className="border-t border-slate-200 bg-slate-100 transition-colors duration-200 dark:border-slate-400/12 dark:bg-[#060811]">
         <div className="mx-auto max-w-[1280px] px-5 py-8 sm:px-8">
           <div className="flex flex-col items-start justify-between gap-6 border-b border-slate-200 pb-6 md:flex-row md:items-center dark:border-slate-400/10">
             <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-600 dark:text-slate-300">
               <BrandMark />
               <span className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-                ZenthioniX
+                {siteContent.brand.name}
               </span>
               <span aria-hidden="true" className="text-slate-400 dark:text-slate-600">
                 ·
               </span>
               <span className="text-slate-600 dark:text-slate-400">
-                Official Apps &amp; Projects by ZenthioniX
+                {siteContent.brand.tagline}
               </span>
             </div>
 
             {/* Social & Contact Icon Links */}
             <nav
-              aria-label="ZenthioniX contact and social links"
+              aria-label={`${siteContent.brand.name} contact and social links`}
               className="flex flex-wrap items-center gap-2.5 text-xs"
             >
               {(() => {
@@ -775,7 +808,7 @@ export default function App() {
           </div>
 
           <div className="mt-5 flex flex-col items-start justify-between gap-3 text-xs text-slate-500 sm:flex-row sm:items-center">
-            <span>© {new Date().getFullYear()} ZenthioniX Studio</span>
+            <span>{siteContent.brand.footerCopyright}</span>
             <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
               <button
                 type="button"
@@ -784,13 +817,15 @@ export default function App() {
               >
                 How to Install APK
               </button>
-              <button
-                type="button"
-                onClick={() => jumpToSection('faq')}
-                className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
-              >
-                FAQ
-              </button>
+              {siteContent.visibility.showFaq && (
+                <button
+                  type="button"
+                  onClick={() => jumpToSection('faq')}
+                  className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
+                >
+                  FAQ
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setLegalTab('privacy')}
@@ -805,13 +840,15 @@ export default function App() {
               >
                 Security &amp; Terms
               </button>
-              <button
-                type="button"
-                onClick={() => jumpToSection('about')}
-                className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
-              >
-                About Me
-              </button>
+              {siteContent.visibility.showAbout && (
+                <button
+                  type="button"
+                  onClick={() => jumpToSection('about')}
+                  className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
+                >
+                  About Me
+                </button>
+              )}
               <a
                 href="/admin"
                 onClick={(e) => {
@@ -839,11 +876,16 @@ export default function App() {
         onNotify={showToast}
       />
 
-      <InstallGuideModal open={installGuideOpen} onClose={() => setInstallGuideOpen(false)} />
+      <InstallGuideModal
+        open={installGuideOpen}
+        guideContent={siteContent.installGuide}
+        onClose={() => setInstallGuideOpen(false)}
+      />
 
       <LegalModal
         activeTab={legalTab}
         contactEmail={contactSettings.email}
+        legalContent={siteContent.legal}
         onChangeTab={(tab) => setLegalTab(tab)}
         onClose={() => setLegalTab(null)}
       />

@@ -12,7 +12,14 @@ import {
   type PhoneAssemblyRefs,
 } from '../three/buildPhoneScene';
 import { drawPhoneScreenCanvas } from '../three/phoneTextures';
-import type { AppRelease, CameraPreset, ChassisFinish, Stage3DSettings } from '../types';
+import type {
+  AppRelease,
+  CameraPreset,
+  ChassisFinish,
+  SiteContentSettings,
+  Stage3DSettings,
+} from '../types';
+import { DEFAULT_SITE_CONTENT } from '../data/defaultSiteContent';
 import { computeRenderProfile } from '../utils/renderPerf';
 import type { ResolvedTheme } from '../utils/theme';
 
@@ -22,6 +29,7 @@ interface HeroShowcase3DProps {
   theme: ResolvedTheme;
   isAdmin: boolean;
   stageSettings: Stage3DSettings;
+  heroCopy?: SiteContentSettings['hero'];
   onSaveStage?: (stage: Stage3DSettings) => Promise<void>;
   onSelectApp: (app: AppRelease) => void;
   onDownloadApp: (app: AppRelease) => void;
@@ -103,6 +111,7 @@ export function HeroShowcase3D({
   theme,
   isAdmin,
   stageSettings,
+  heroCopy = DEFAULT_SITE_CONTENT.hero,
   onSaveStage,
   onSelectApp,
   onDownloadApp,
@@ -818,19 +827,18 @@ export function HeroShowcase3D({
       >
         <div className="max-w-[500px]">
           <p className="text-xs font-semibold tracking-wide text-cyan-700 sm:text-[13px] dark:font-medium dark:text-cyan-300/90">
-            Official Apps &amp; Projects by ZenthioniX
+            {heroCopy.eyebrow}
           </p>
 
           <h1 className="mt-2.5 font-display text-[2.25rem] font-bold leading-[1.06] tracking-tight text-slate-900 sm:mt-3 sm:text-5xl lg:text-[3.5rem] dark:text-slate-50">
-            Android apps, ready to install.
+            {heroCopy.headline}
           </h1>
 
           <p className="mt-3 max-w-[44ch] text-[15px] leading-relaxed text-slate-600 sm:mt-4 sm:text-base dark:text-slate-300">
-            Direct signed APK releases crafted by ZenthioniX Studio. Browse official builds, match
-            apps with semantic search, and download in a single tap.
+            {heroCopy.subtitle}
           </p>
 
-          {selectedApp && (
+          {selectedApp ? (
             <div className="pointer-events-auto mt-5 sm:mt-6">
               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-600 font-mono tabular-nums dark:text-slate-300">
                 <span className="text-slate-900 font-sans font-semibold dark:text-slate-100">
@@ -859,7 +867,7 @@ export function HeroShowcase3D({
                   onClick={() => onInspectDetails(selectedApp)}
                   className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white/95 px-4 py-2.5 text-sm font-medium text-slate-800 shadow-xs transition-colors duration-150 hover:border-slate-400 hover:bg-white hover:text-slate-950 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-400/20 dark:bg-[#0d1224]/90 dark:text-slate-200 dark:shadow-none dark:hover:border-slate-300/35 dark:hover:text-white"
                 >
-                  <span>Release notes</span>
+                  <span>{heroCopy.releaseNotesLabel}</span>
                 </button>
 
                 <button
@@ -868,9 +876,20 @@ export function HeroShowcase3D({
                   className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200/95 bg-white/95 px-3 py-2 text-xs font-medium text-slate-800 shadow-xs underline-offset-4 transition-colors hover:text-cyan-700 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-400/22 dark:bg-[#0d1224]/92 dark:text-slate-200 dark:shadow-none dark:hover:text-cyan-300 lg:rounded-none lg:border-0 lg:bg-transparent lg:px-1.5 lg:shadow-none lg:text-slate-700 lg:dark:bg-transparent lg:dark:text-slate-300"
                 >
                   <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span>How to install</span>
+                  <span>{heroCopy.installGuideLabel}</span>
                 </button>
               </div>
+            </div>
+          ) : (
+            <div className="pointer-events-auto mt-6 flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={onOpenInstallGuide}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 bg-white/95 px-4 py-2.5 text-sm font-medium text-slate-800 shadow-xs transition-colors hover:border-cyan-500/50 hover:text-cyan-700 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-400/20 dark:bg-[#0d1224]/90 dark:text-slate-200 dark:shadow-none dark:hover:border-cyan-400/45 dark:hover:text-cyan-300"
+              >
+                <Info className="h-4 w-4 shrink-0 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+                <span>{heroCopy.installGuideLabel}</span>
+              </button>
             </div>
           )}
         </div>

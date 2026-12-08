@@ -12,7 +12,7 @@ import {
   slugifyAppName,
   validateAppForm,
 } from './apkHelpers';
-import { SEED_APPS } from '../data/seedApps';
+import type { AppRelease } from '../types';
 
 test('formatFileSize formats bytes cleanly across scales', () => {
   assert.equal(formatFileSize(512), '512 B');
@@ -89,18 +89,68 @@ test('validateAppForm catches missing required fields and invalid extensions', (
 });
 
 test('filterAppsLocal filters by category and keyword without mutating input', () => {
-  const originalFirst = SEED_APPS[0].id;
-  const games = filterAppsLocal(SEED_APPS, '', 'Games');
+  const base = {
+    version: 'v1.0.0',
+    fileSizeLabel: '10.0 MB',
+    releaseDate: '2026-11-01',
+    minAndroid: 'Android 9.0+',
+    releaseNotes: '',
+    iconUrl: '',
+    accentColor: 'cyan' as const,
+    apkFileName: 'app.apk',
+    downloadFileName: 'app.apk',
+    sha256: 'a'.repeat(64),
+    downloads: 100,
+    featured: false,
+    published: true,
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z',
+  };
+  const sampleApps: AppRelease[] = [
+    {
+      ...base,
+      id: 'app-vault',
+      slug: 'app-vault',
+      name: 'Vault Tool',
+      packageId: 'com.zenthionix.vault',
+      category: 'Utilities & Security',
+      fileSizeBytes: 15_000_000,
+      description: 'Offline password vault and authenticator.',
+    },
+    {
+      ...base,
+      id: 'app-game',
+      slug: 'app-game',
+      name: 'Runner',
+      packageId: 'com.zenthionix.runner',
+      category: 'Games',
+      fileSizeBytes: 36_000_000,
+      description: 'Fast arcade runner game.',
+    },
+    {
+      ...base,
+      id: 'app-notes',
+      slug: 'app-notes',
+      name: 'Notes',
+      packageId: 'com.zenthionix.notes',
+      category: 'Developer Tools',
+      fileSizeBytes: 8_000_000,
+      description: 'Lightweight markdown scratchpad.',
+    },
+  ];
+
+  const originalFirst = sampleApps[0].id;
+  const games = filterAppsLocal(sampleApps, '', 'Games');
   assert.equal(games.length, 1);
-  assert.equal(games[0].id, 'vectordash');
+  assert.equal(games[0].id, 'app-game');
 
-  const queryHit = filterAppsLocal(SEED_APPS, 'password vault', 'All');
+  const queryHit = filterAppsLocal(sampleApps, 'password vault', 'All');
   assert.equal(queryHit.length, 1);
-  assert.equal(queryHit[0].id, 'vaultpulse');
+  assert.equal(queryHit[0].id, 'app-vault');
 
-  const sortedSmallest = filterAppsLocal(SEED_APPS, '', 'All', 'size');
-  assert.equal(sortedSmallest[0].id, 'gridnote-pro');
-  assert.equal(SEED_APPS[0].id, originalFirst);
+  const sortedSmallest = filterAppsLocal(sampleApps, '', 'All', 'size');
+  assert.equal(sortedSmallest[0].id, 'app-notes');
+  assert.equal(sampleApps[0].id, originalFirst);
 });
 
 test('formatReleaseDate and getAppInitials produce crisp labels', () => {

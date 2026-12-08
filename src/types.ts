@@ -67,7 +67,7 @@ export interface Stage3DSettings {
 }
 
 export const DEFAULT_STAGE_3D_SETTINGS: Stage3DSettings = {
-  appId: 'faizoworld',
+  appId: '',
   finish: 'obsidian',
   exploded: 0,
   cameraPreset: 'angle',
@@ -142,3 +142,85 @@ export interface PublicAppReview {
   comment: string;
   createdAt: string;
 }
+
+export interface FaqItem {
+  id: string;
+  question: string;
+  answer: string;
+}
+
+export interface InstallStepItem {
+  id: string;
+  title: string;
+  body: string;
+}
+
+export interface LegalPolicySection {
+  id: string;
+  title: string;
+  body: string;
+}
+
+export interface SiteVisibilitySettings {
+  showShowcase: boolean;
+  showStatsStrip: boolean;
+  showServices: boolean;
+  showFaq: boolean;
+  showAbout: boolean;
+}
+
+export interface SiteContentSettings {
+  brand: {
+    name: string;
+    tagline: string;
+    footerCopyright: string;
+    pageTitleSuffix: string;
+  };
+  visibility: SiteVisibilitySettings;
+  hero: {
+    eyebrow: string;
+    headline: string;
+    subtitle: string;
+    releaseNotesLabel: string;
+    installGuideLabel: string;
+  };
+  catalog: {
+    heading: string;
+    subtitle: string;
+    installBannerTitle: string;
+    installBannerSubtitle: string;
+  };
+  servicesSection: {
+    eyebrow: string;
+    heading: string;
+    subtitle: string;
+    ctaLabel: string;
+    authNoticeTitle: string;
+    authNoticeBody: string;
+    customInquiryLabel: string;
+  };
+  faq: {
+    eyebrow: string;
+    heading: string;
+    subtitle: string;
+    items: FaqItem[];
+  };
+  about: {
+    heading: string;
+    name: string;
+    avatarUrl: string;
+    bioLines: string[];
+  };
+  installGuide: {
+    badge: string;
+    title: string;
+    intro: string;
+    steps: InstallStepItem[];
+  };
+  legal: {
+    effectiveLabel: string;
+    privacySections: LegalPolicySection[];
+    securitySections: LegalPolicySection[];
+  };
+}
+

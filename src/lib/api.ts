@@ -1,6 +1,7 @@
 import type {
   AppRelease,
   AuthStatus,
+  CyberService,
   InquiryContactMethod,
   InquiryStatus,
   InquiryUrgency,
@@ -8,8 +9,10 @@ import type {
   SemanticMatch,
   ServiceInquiry,
   SiteContactSettings,
+  SiteContentSettings,
   Stage3DSettings,
 } from '../types';
+import type { CyberServiceInput } from '../utils/serviceHelpers';
 
 function authHeaders(token: string | null): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
@@ -295,5 +298,101 @@ export async function deleteAdminInquiry(id: string, token: string): Promise<voi
   });
   await parseJsonResponse<{ ok: boolean }>(resp);
 }
+
+// ---------------- CYBERSECURITY SERVICES ----------------
+
+export async function fetchPublicServices(): Promise<CyberService[]> {
+  const resp = await fetch('/api/services');
+  const data = await parseJsonResponse<{ services: CyberService[] }>(resp);
+  return data.services;
+}
+
+export async function createAdminService(
+  input: CyberServiceInput,
+  token: string,
+): Promise<{ service: CyberService; services: CyberService[] }> {
+  const resp = await fetch('/api/admin/services', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(input),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function updateAdminService(
+  id: string,
+  input: CyberServiceInput,
+  token: string,
+): Promise<{ service: CyberService; services: CyberService[] }> {
+  const resp = await fetch(`/api/admin/services/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(input),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function deleteAdminService(id: string, token: string): Promise<CyberService[]> {
+  const resp = await fetch(`/api/admin/services/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: authHeaders(token),
+  });
+  const data = await parseJsonResponse<{ ok: boolean; services: CyberService[] }>(resp);
+  return data.services;
+}
+
+// ---------------- A-Z SITE CONTENT CMS ----------------
+
+export async function fetchSiteContent(): Promise<SiteContentSettings> {
+  const resp = await fetch('/api/site-content');
+  const data = await parseJsonResponse<{ content: SiteContentSettings }>(resp);
+  return data.content;
+}
+
+export async function updateSiteContent(
+  content: SiteContentSettings,
+  token: string,
+): Promise<SiteContentSettings> {
+  const resp = await fetch('/api/admin/site-content', {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(content),
+  });
+  const data = await parseJsonResponse<{ content: SiteContentSettings }>(resp);
+  return data.content;
+}
+
+export async function resetSiteContent(token: string): Promise<SiteContentSettings> {
+  const resp = await fetch('/api/admin/site-content/reset', {
+    method: 'POST',
+    headers: authHeaders(token),
+  });
+  const data = await parseJsonResponse<{ content: SiteContentSettings }>(resp);
+  return data.content;
+}
+
+export async function uploadAdminAvatar(
+  file: File,
+  token: string,
+): Promise<{ avatarUrl: string; content: SiteContentSettings }> {
+  const form = new FormData();
+  form.append('avatar', file);
+  const resp = await fetch('/api/admin/site-content/avatar', {
+    method: 'POST',
+    headers: authHeaders(token),
+    body: form,
+  });
+  return parseJsonResponse(resp);
+}
+
 
 

@@ -1,11 +1,15 @@
 import { useState } from 'react';
 import { ArrowLeft, Menu, Moon, Search, Sun, X } from 'lucide-react';
+import type { SiteVisibilitySettings } from '../types';
+import { DEFAULT_SITE_CONTENT } from '../data/defaultSiteContent';
 import type { ResolvedTheme } from '../utils/theme';
 
 interface HeaderProps {
   currentRoute: 'store' | 'admin';
   resolvedTheme: ResolvedTheme;
   isSystemTheme: boolean;
+  brandName?: string;
+  visibility?: SiteVisibilitySettings;
   onToggleTheme: () => void;
   onNavigate: (route: 'store' | 'admin') => void;
   onJumpToSection: (sectionId: string) => void;
@@ -50,6 +54,8 @@ export function Header({
   currentRoute,
   resolvedTheme,
   isSystemTheme,
+  brandName = DEFAULT_SITE_CONTENT.brand.name,
+  visibility = DEFAULT_SITE_CONTENT.visibility,
   onToggleTheme,
   onNavigate,
   onJumpToSection,
@@ -83,7 +89,7 @@ export function Header({
           className="inline-flex items-center gap-2.5 font-display text-lg font-bold tracking-tight text-slate-900 transition-opacity hover:opacity-90 whitespace-nowrap shrink-0 dark:text-slate-50"
         >
           <BrandMark />
-          <span>ZenthioniX</span>
+          <span>{brandName || DEFAULT_SITE_CONTENT.brand.name}</span>
         </a>
 
         {/* Zone 2: Clean single-line text nav links */}
@@ -98,20 +104,24 @@ export function Header({
           >
             Apps
           </button>
-          <button
-            type="button"
-            onClick={() => onJumpToSection('services')}
-            className="underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:hover:text-white"
-          >
-            Services
-          </button>
-          <button
-            type="button"
-            onClick={() => onJumpToSection('showcase')}
-            className="underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:hover:text-white"
-          >
-            3D Stage
-          </button>
+          {visibility.showServices && (
+            <button
+              type="button"
+              onClick={() => onJumpToSection('services')}
+              className="underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:hover:text-white"
+            >
+              Services
+            </button>
+          )}
+          {visibility.showShowcase && (
+            <button
+              type="button"
+              onClick={() => onJumpToSection('showcase')}
+              className="underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:hover:text-white"
+            >
+              3D Stage
+            </button>
+          )}
           <button
             type="button"
             onClick={onOpenInstallGuide}
@@ -119,13 +129,15 @@ export function Header({
           >
             Install Guide
           </button>
-          <button
-            type="button"
-            onClick={() => onJumpToSection('about')}
-            className="underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:hover:text-white"
-          >
-            About Me
-          </button>
+          {visibility.showAbout && (
+            <button
+              type="button"
+              onClick={() => onJumpToSection('about')}
+              className="underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:hover:text-white"
+            >
+              About Me
+            </button>
+          )}
           <a
             href="/admin"
             onClick={(e) => {
@@ -202,20 +214,24 @@ export function Header({
             >
               Apps
             </button>
-            <button
-              type="button"
-              onClick={() => handleNavClick(() => onJumpToSection('services'))}
-              className="flex min-h-[44px] items-center rounded-lg px-3 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/70"
-            >
-              Cyber Services
-            </button>
-            <button
-              type="button"
-              onClick={() => handleNavClick(() => onJumpToSection('showcase'))}
-              className="flex min-h-[44px] items-center rounded-lg px-3 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/70"
-            >
-              3D Stage
-            </button>
+            {visibility.showServices && (
+              <button
+                type="button"
+                onClick={() => handleNavClick(() => onJumpToSection('services'))}
+                className="flex min-h-[44px] items-center rounded-lg px-3 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/70"
+              >
+                Cyber Services
+              </button>
+            )}
+            {visibility.showShowcase && (
+              <button
+                type="button"
+                onClick={() => handleNavClick(() => onJumpToSection('showcase'))}
+                className="flex min-h-[44px] items-center rounded-lg px-3 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/70"
+              >
+                3D Stage
+              </button>
+            )}
             <button
               type="button"
               onClick={() => handleNavClick(onFocusSearch)}
@@ -230,13 +246,15 @@ export function Header({
             >
               Install Guide
             </button>
-            <button
-              type="button"
-              onClick={() => handleNavClick(() => onJumpToSection('about'))}
-              className="flex min-h-[44px] items-center rounded-lg px-3 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/70"
-            >
-              About Me
-            </button>
+            {visibility.showAbout && (
+              <button
+                type="button"
+                onClick={() => handleNavClick(() => onJumpToSection('about'))}
+                className="flex min-h-[44px] items-center rounded-lg px-3 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/70"
+              >
+                About Me
+              </button>
+            )}
             <a
               href="/admin"
               onClick={(e) => {

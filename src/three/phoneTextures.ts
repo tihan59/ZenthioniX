@@ -285,7 +285,76 @@ export function drawPhoneScreenCanvas(
   ctx.textAlign = 'center';
   ctx.fillText('ZenthioniX Store', w / 2, 106);
 
-  if (!app) return;
+  if (!app) {
+    const iconSize = 188;
+    const iconX = (w - iconSize) / 2;
+    const iconY = 210;
+
+    // Studio monogram squircle
+    const grad = ctx.createLinearGradient(iconX, iconY, iconX + iconSize, iconY + iconSize);
+    grad.addColorStop(0, '#131d3a');
+    grad.addColorStop(1, '#0a0f21');
+    ctx.fillStyle = grad;
+    drawRoundedRect(ctx, iconX, iconY, iconSize, iconSize, 42);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.45)';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    // Clean Z mark
+    ctx.strokeStyle = '#f8fafc';
+    ctx.lineWidth = 14;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(iconX + 52, iconY + 58);
+    ctx.lineTo(iconX + iconSize - 52, iconY + 58);
+    ctx.lineTo(iconX + 54, iconY + iconSize - 58);
+    ctx.lineTo(iconX + iconSize - 52, iconY + iconSize - 58);
+    ctx.stroke();
+
+    ctx.fillStyle = '#22d3ee';
+    ctx.beginPath();
+    ctx.arc(iconX + iconSize - 52, iconY + 58, 10, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f97316';
+    ctx.beginPath();
+    ctx.arc(iconX + 54, iconY + iconSize - 58, 10, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '700 42px "Bricolage Grotesque", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('ZenthioniX', w / 2, 476);
+
+    ctx.fillStyle = '#22d3ee';
+    ctx.font = '500 20px "JetBrains Mono", monospace';
+    ctx.fillText('Official APK Store', w / 2, 518);
+
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.14)';
+    ctx.fillRect(72, 566, w - 144, 1.5);
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '400 21px "Plus Jakarta Sans", system-ui, sans-serif';
+    ctx.fillText('New signed releases', w / 2, 624);
+    ctx.fillText('coming soon.', w / 2, 658);
+
+    ctx.fillStyle = 'rgba(17, 22, 42, 0.9)';
+    drawRoundedRect(ctx, 76, 738, w - 152, 64, 16);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.25)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '500 18px "JetBrains Mono", monospace';
+    ctx.fillText('SHA-256 Verified Builds', w / 2, 777);
+
+    // Home gesture pill
+    ctx.fillStyle = 'rgba(226, 232, 240, 0.45)';
+    drawRoundedRect(ctx, w / 2 - 64, h - 24, 128, 6, 3);
+    ctx.fill();
+    return;
+  }
 
   // App icon squircle frame
   const iconSize = 188;

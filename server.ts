@@ -8,6 +8,7 @@ import multer from 'multer';
 import { GoogleGenAI } from '@google/genai';
 import { SEED_APPS } from './src/data/seedApps.ts';
 import { CYBER_SERVICES } from './src/data/cyberServices.ts';
+import { cloneDefaultSiteContent } from './src/data/defaultSiteContent.ts';
 import {
   buildApkDownloadFilename,
   formatFileSize,
@@ -33,6 +34,13 @@ import {
   injectSeoMetaIntoHtml,
   normalizeSiteUrl,
 } from './src/utils/seo.ts';
+import {
+  MAX_CYBER_SERVICES,
+  isValidCyberServiceRecord,
+  slugifyServiceId,
+  validateCyberServiceInput,
+} from './src/utils/serviceHelpers.ts';
+import { sanitizeSiteContent } from './src/utils/siteContentHelpers.ts';
 import { buildSampleApkBuffer } from './src/server/apkZip.ts';
 import {
   DEFAULT_CONTACT_SETTINGS,
@@ -41,11 +49,13 @@ import {
   type AppRelease,
   type CameraPreset,
   type ChassisFinish,
+  type CyberService,
   type InquiryContactMethod,
   type InquiryStatus,
   type InquiryUrgency,
   type ServiceInquiry,
   type SiteContactSettings,
+  type SiteContentSettings,
   type Stage3DSettings,
 } from './src/types.ts';
 
@@ -60,6 +70,7 @@ const STORAGE_DIR = path.resolve(__dirname, 'storage');
 const APKS_DIR = path.resolve(STORAGE_DIR, 'apks');
 const ICONS_DIR = path.resolve(STORAGE_DIR, 'icons');
 const SCREENSHOTS_DIR = path.resolve(STORAGE_DIR, 'screenshots');
+const BRANDING_DIR = path.resolve(STORAGE_DIR, 'branding');
 const ASSETS_IMAGES_DIR = path.resolve(__dirname, 'src', 'assets', 'images');
 const DIST_IMAGES_DIR = path.resolve(__dirname, 'dist', 'src', 'assets', 'images');
 const CATALOG_FILE = path.resolve(DATA_DIR, 'catalog.json');
@@ -67,6 +78,8 @@ const ADMIN_AUTH_FILE = path.resolve(DATA_DIR, 'admin-auth.json');
 const SETTINGS_FILE = path.resolve(DATA_DIR, 'site-settings.json');
 const STAGE_3D_FILE = path.resolve(DATA_DIR, 'stage-3d.json');
 const INQUIRIES_FILE = path.resolve(DATA_DIR, 'inquiries.json');
+const SERVICES_FILE = path.resolve(DATA_DIR, 'services.json');
+const SITE_CONTENT_FILE = path.resolve(DATA_DIR, 'site-content.json');
 const FIREBASE_CONFIG_FILE = path.resolve(__dirname, 'firebase-applet-config.json');
 
 const BOOTSTRAP_ADMIN_USERNAME = (
@@ -85,7 +98,7 @@ const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 const SAFE_BASENAME_RE = /^[a-zA-Z0-9._-]+$/;
 
 // Ensure directories exist
-for (const dir of [DATA_DIR, STORAGE_DIR, APKS_DIR, ICONS_DIR, SCREENSHOTS_DIR]) {
+for (const dir of [DATA_DIR, STORAGE_DIR, APKS_DIR, ICONS_DIR, SCREENSHOTS_DIR, BRANDING_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
@@ -353,6 +366,14 @@ const uploadSearchImage = multer({
   storage: multer.memoryStorage(),
   limits: {
     fileSize: 4 * 1024 * 1024,
+    files: 1,
+  },
+});
+
+const uploadBrandingImage = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_ICON_BYTES,
     files: 1,
   },
 });
@@ -748,6 +769,33 @@ async function createServer() {
             : null;
     if (!mime) {
       res.status(400).json({ error: 'Invalid screenshot type.' });
+      return;
+    }
+    res.setHeader('Content-Type', mime);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    fs.createReadStream(resolved).pipe(res);
+  });
+
+  // Serve uploaded branding / profile images safely with confined path check
+  app.get('/api/branding/:filename', (req, res) => {
+    const filename = req.params.filename;
+    const resolved = resolveConfinedPath(BRANDING_DIR, filename);
+    if (!resolved || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Image not found.' });
+      return;
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    const mime =
+      ext === '.png'
+        ? 'image/png'
+        : ext === '.webp'
+          ? 'image/webp'
+          : ext === '.jpg' || ext === '.jpeg'
+            ? 'image/jpeg'
+            : null;
+    if (!mime) {
+      res.status(400).json({ error: 'Invalid image type.' });
       return;
     }
     res.setHeader('Content-Type', mime);
@@ -1588,6 +1636,175 @@ async function createServer() {
     fs.renameSync(tmpPath, INQUIRIES_FILE);
   };
 
+  // ---------------- CYBERSECURITY SERVICES CRUD ----------------
+
+  const loadServices = (): CyberService[] => {
+    try {
+      if (!fs.existsSync(SERVICES_FILE)) {
+        return CYBER_SERVICES.map((s) => ({ ...s }));
+      }
+      const parsed = JSON.parse(fs.readFileSync(SERVICES_FILE, 'utf8'));
+      if (!Array.isArray(parsed)) return CYBER_SERVICES.map((s) => ({ ...s }));
+      return parsed.filter(isValidCyberServiceRecord);
+    } catch {
+      return CYBER_SERVICES.map((s) => ({ ...s }));
+    }
+  };
+
+  const saveServices = (items: CyberService[]): void => {
+    const tmpPath = `${SERVICES_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(items, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, SERVICES_FILE);
+  };
+
+  app.get('/api/services', (_req, res) => {
+    res.json({ services: loadServices() });
+  });
+
+  app.post('/api/admin/services', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const validated = validateCyberServiceInput(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const existing = loadServices();
+    if (existing.length >= MAX_CYBER_SERVICES) {
+      res.status(400).json({ error: `Maximum ${MAX_CYBER_SERVICES} services allowed.` });
+      return;
+    }
+    const id = slugifyServiceId(
+      validated.value.title,
+      existing.map((s) => s.id),
+    );
+    const created: CyberService = { id, ...validated.value };
+    const next = [...existing, created];
+    saveServices(next);
+    res.status(201).json({ service: created, services: next });
+  });
+
+  app.put('/api/admin/services/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const targetId = req.params.id;
+    const validated = validateCyberServiceInput(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const existing = loadServices();
+    const idx = existing.findIndex((s) => s.id === targetId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Service not found.' });
+      return;
+    }
+    const updated: CyberService = { id: targetId, ...validated.value };
+    existing[idx] = updated;
+    saveServices(existing);
+    res.json({ service: updated, services: existing });
+  });
+
+  app.delete('/api/admin/services/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const targetId = req.params.id;
+    const existing = loadServices();
+    const idx = existing.findIndex((s) => s.id === targetId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Service not found.' });
+      return;
+    }
+    existing.splice(idx, 1);
+    saveServices(existing);
+    res.json({ ok: true, id: targetId, services: existing });
+  });
+
+  // ---------------- A-Z SITE CONTENT CMS ----------------
+
+  const loadSiteContent = (): SiteContentSettings => {
+    try {
+      if (!fs.existsSync(SITE_CONTENT_FILE)) {
+        return cloneDefaultSiteContent();
+      }
+      const parsed = JSON.parse(fs.readFileSync(SITE_CONTENT_FILE, 'utf8'));
+      return sanitizeSiteContent(parsed, cloneDefaultSiteContent());
+    } catch {
+      return cloneDefaultSiteContent();
+    }
+  };
+
+  const saveSiteContent = (content: SiteContentSettings): void => {
+    const tmpPath = `${SITE_CONTENT_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(content, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, SITE_CONTENT_FILE);
+  };
+
+  app.get('/api/site-content', (_req, res) => {
+    res.json({ content: loadSiteContent() });
+  });
+
+  app.put('/api/admin/site-content', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const current = loadSiteContent();
+    const next = sanitizeSiteContent(req.body, current);
+    if (
+      current.about.avatarUrl.startsWith('/api/branding/') &&
+      current.about.avatarUrl !== next.about.avatarUrl
+    ) {
+      safeUnlink(BRANDING_DIR, current.about.avatarUrl.slice('/api/branding/'.length));
+    }
+    saveSiteContent(next);
+    res.json({ content: next });
+  });
+
+  app.post(
+    '/api/admin/site-content/reset',
+    requireAdmin,
+    (_req: AuthenticatedRequest, res: Response) => {
+      const current = loadSiteContent();
+      if (current.about.avatarUrl.startsWith('/api/branding/')) {
+        safeUnlink(BRANDING_DIR, current.about.avatarUrl.slice('/api/branding/'.length));
+      }
+      const fresh = cloneDefaultSiteContent();
+      saveSiteContent(fresh);
+      res.json({ content: fresh });
+    },
+  );
+
+  app.post(
+    '/api/admin/site-content/avatar',
+    requireAdmin,
+    uploadBrandingImage.single('avatar'),
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!req.file || !req.file.buffer) {
+        res.status(400).json({ error: 'Please select a PNG, JPEG, or WebP image (max 5 MB).' });
+        return;
+      }
+      const detected = detectImageMime(req.file.buffer);
+      if (!detected) {
+        res.status(400).json({ error: 'Unsupported image format. Use PNG, JPEG, or WebP.' });
+        return;
+      }
+      const ext = detected === 'image/png' ? '.png' : detected === 'image/webp' ? '.webp' : '.jpg';
+      const storedName = `avatar-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ext}`;
+      const destPath = resolveConfinedPath(BRANDING_DIR, storedName);
+      if (!destPath) {
+        res.status(500).json({ error: 'Unable to store image.' });
+        return;
+      }
+      fs.writeFileSync(destPath, req.file.buffer, { mode: 0o644 });
+
+      const current = loadSiteContent();
+      if (current.about.avatarUrl.startsWith('/api/branding/')) {
+        safeUnlink(BRANDING_DIR, current.about.avatarUrl.slice('/api/branding/'.length));
+      }
+      const avatarUrl = `/api/branding/${storedName}`;
+      const next: SiteContentSettings = {
+        ...current,
+        about: {
+          ...current.about,
+          avatarUrl,
+        },
+      };
+      saveSiteContent(next);
+      res.status(201).json({ avatarUrl, content: next });
+    },
+  );
+
   const ALLOWED_METHODS = new Set<InquiryContactMethod>(['whatsapp', 'email', 'facebook']);
   const ALLOWED_URGENCY = new Set<InquiryUrgency>(['standard', 'urgent']);
   const ALLOWED_STATUS = new Set<InquiryStatus>(['new', 'in_progress', 'replied', 'closed']);
@@ -1662,7 +1879,7 @@ async function createServer() {
       return;
     }
 
-    const matchedService = CYBER_SERVICES.find((s) => s.id === serviceId);
+    const matchedService = loadServices().find((s) => s.id === serviceId);
     const resolvedServiceId = matchedService ? matchedService.id : 'custom';
     const resolvedServiceTitle = matchedService ? matchedService.title : 'Custom Cyber Service';
 

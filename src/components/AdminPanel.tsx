@@ -12,10 +12,18 @@ import {
   Plus,
   Save,
   Shield,
+  SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react';
-import type { AppRelease, AuthStatus, ServiceInquiry, SiteContactSettings } from '../types';
+import type {
+  AppRelease,
+  AuthStatus,
+  CyberService,
+  ServiceInquiry,
+  SiteContactSettings,
+  SiteContentSettings,
+} from '../types';
 import {
   deleteAppRelease,
   fetchAdminApps,
@@ -31,12 +39,18 @@ import { formatDownloads, formatFileSize, formatReleaseDate } from '../utils/apk
 import { AppIcon } from './AppIcon';
 import { AdminAppForm } from './AdminAppForm';
 import { AdminInboxTab } from './AdminInboxTab';
+import { AdminServicesTab } from './AdminServicesTab';
+import { AdminSiteContentTab } from './AdminSiteContentTab';
 
 interface AdminPanelProps {
   authToken: string | null;
   adminUsername: string | null;
   contactSettings: SiteContactSettings;
   onContactSaved: (next: SiteContactSettings) => void;
+  services: CyberService[];
+  onServicesChanged: (next: CyberService[]) => void;
+  siteContent: SiteContentSettings;
+  onSiteContentSaved: (next: SiteContentSettings) => void;
   onAuthChange: (session: { token: string; username: string } | null) => void;
   onCatalogMutated: () => Promise<void>;
   onEdit3DStage?: () => void;
@@ -48,6 +62,10 @@ export function AdminPanel({
   adminUsername,
   contactSettings,
   onContactSaved,
+  services,
+  onServicesChanged,
+  siteContent,
+  onSiteContentSaved,
   onAuthChange,
   onCatalogMutated,
   onEdit3DStage,
@@ -64,7 +82,9 @@ export function AdminPanel({
   const [authError, setAuthError] = useState<string | null>(null);
 
   // Dashboard state
-  const [activeTab, setActiveTab] = useState<'manage' | 'upload' | 'inbox' | 'contact'>('manage');
+  const [activeTab, setActiveTab] = useState<
+    'manage' | 'upload' | 'services' | 'content' | 'inbox' | 'contact'
+  >('manage');
   const [apps, setApps] = useState<AppRelease[]>([]);
   const [appsLoading, setAppsLoading] = useState(false);
   const [appsError, setAppsError] = useState<string | null>(null);
@@ -439,42 +459,69 @@ export function AdminPanel({
       <div className="flex flex-col gap-4 border-b border-slate-200 pb-6 sm:flex-row sm:items-end sm:justify-between dark:border-slate-400/12">
         <div>
           <p className="text-xs font-semibold text-cyan-700 dark:font-medium dark:text-cyan-300">
-            ZenthioniX Release Console · @{adminUsername}
+            {siteContent.brand.name} Control Console · @{adminUsername}
           </p>
           <h1 className="mt-1.5 font-display text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-            App &amp; APK Management
+            Studio &amp; Site Management
           </h1>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex flex-wrap items-center rounded-lg border border-slate-200 bg-slate-100 p-1 dark:border-slate-400/14 dark:bg-[#0d1225]">
+          <div className="flex max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-slate-200 bg-slate-100 p-1 dark:border-slate-400/14 dark:bg-[#0d1225]">
             <button
               type="button"
               onClick={() => setActiveTab('manage')}
-              className={`min-h-[36px] rounded-md px-3.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`min-h-[36px] rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 activeTab === 'manage'
                   ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1a2240] dark:text-white dark:shadow-none'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
               }`}
             >
-              Manage Apps ({apps.length})
+              Apps ({apps.length})
             </button>
             <button
               type="button"
               onClick={() => setActiveTab('upload')}
-              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                 activeTab === 'upload'
                   ? 'bg-cyan-600 text-white dark:bg-cyan-400 dark:text-[#070913]'
                   : 'text-cyan-700 hover:bg-cyan-500/10 dark:text-cyan-300 dark:hover:bg-cyan-400/10'
               }`}
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Upload New APK</span>
+              <span>Upload APK</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('services')}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activeTab === 'services'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1a2240] dark:text-white dark:shadow-none'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              <Shield className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+              <span>Services ({services.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('content')}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activeTab === 'content'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1a2240] dark:text-white dark:shadow-none'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              <SlidersHorizontal
+                className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300"
+                aria-hidden="true"
+              />
+              <span>Site Content</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveTab('inbox')}
-              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 activeTab === 'inbox'
                   ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1a2240] dark:text-white dark:shadow-none'
                   : 'text-slate-700 hover:text-slate-950 dark:text-slate-300 dark:hover:text-white'
@@ -493,7 +540,7 @@ export function AdminPanel({
             <button
               type="button"
               onClick={() => setActiveTab('contact')}
-              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 activeTab === 'contact'
                   ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1a2240] dark:text-white dark:shadow-none'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
@@ -661,6 +708,21 @@ export function AdminPanel({
             onCancel={() => setActiveTab('manage')}
           />
         </section>
+      ) : activeTab === 'services' ? (
+        <AdminServicesTab
+          authToken={authToken}
+          services={services}
+          onServicesChanged={onServicesChanged}
+          onNotify={onNotify}
+        />
+      ) : activeTab === 'content' ? (
+        <AdminSiteContentTab
+          authToken={authToken}
+          content={siteContent}
+          onContentSaved={onSiteContentSaved}
+          onOpenServicesTab={() => setActiveTab('services')}
+          onNotify={onNotify}
+        />
       ) : activeTab === 'inbox' ? (
         <AdminInboxTab
           authToken={authToken}
@@ -919,7 +981,7 @@ export function AdminPanel({
       {/* Edit / Replace APK Modal */}
       {editingApp && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px] sm:p-6 dark:bg-[#04060d]/82"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 md:backdrop-blur-[2px] sm:p-6 dark:bg-[#04060d]/82"
           role="dialog"
           aria-modal="true"
           aria-labelledby="edit-app-title"
@@ -961,7 +1023,7 @@ export function AdminPanel({
       {/* Delete Confirmation Modal (never uses window.confirm) */}
       {confirmDeleteApp && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px] dark:bg-[#04060d]/82"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 md:backdrop-blur-[2px] dark:bg-[#04060d]/82"
           role="dialog"
           aria-modal="true"
           aria-labelledby="delete-app-title"

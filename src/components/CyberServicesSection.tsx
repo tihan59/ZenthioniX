@@ -12,7 +12,7 @@ import {
   Smartphone,
   X,
 } from 'lucide-react';
-import { CYBER_SERVICES } from '../data/cyberServices';
+import { DEFAULT_SITE_CONTENT } from '../data/defaultSiteContent';
 import { submitServiceInquiry } from '../lib/api';
 import type {
   AccentColor,
@@ -21,9 +21,13 @@ import type {
   InquiryContactMethod,
   InquiryUrgency,
   SiteContactSettings,
+  SiteContentSettings,
 } from '../types';
 
 interface CyberServicesSectionProps {
+  services: CyberService[];
+  sectionCopy?: SiteContentSettings['servicesSection'];
+  brandName?: string;
   contactSettings: SiteContactSettings;
   onNotify: (msg: string) => void;
 }
@@ -62,11 +66,14 @@ function ServiceIcon({ iconKey }: { iconKey: CyberServiceIconKey }) {
 }
 
 export function CyberServicesSection({
+  services,
+  sectionCopy = DEFAULT_SITE_CONTENT.servicesSection,
+  brandName = DEFAULT_SITE_CONTENT.brand.name,
   contactSettings,
   onNotify,
 }: CyberServicesSectionProps) {
   const [modalOpen, setModalOpen] = useState(false);
-  const [selectedServiceId, setSelectedServiceId] = useState<string>(CYBER_SERVICES[0].id);
+  const [selectedServiceId, setSelectedServiceId] = useState<string>(services[0]?.id ?? 'custom');
 
   // Request form state
   const [name, setName] = useState('');
@@ -96,8 +103,20 @@ export function CyberServicesSection({
     return () => window.removeEventListener('keydown', onKey);
   }, [modalOpen]);
 
-  const openModalForService = (service?: CyberService) => {
-    setSelectedServiceId(service ? service.id : CYBER_SERVICES[0].id);
+  // Keep selectedServiceId valid if services are edited or removed
+  useEffect(() => {
+    if (selectedServiceId === 'custom') return;
+    if (!services.some((s) => s.id === selectedServiceId)) {
+      setSelectedServiceId(services[0]?.id ?? 'custom');
+    }
+  }, [services, selectedServiceId]);
+
+  const openModalForService = (service?: CyberService, forceCustom = false) => {
+    if (forceCustom) {
+      setSelectedServiceId('custom');
+    } else {
+      setSelectedServiceId(service ? service.id : services[0]?.id ?? 'custom');
+    }
     setError(null);
     setReceipt(null);
     setModalOpen(true);
@@ -161,7 +180,7 @@ export function CyberServicesSection({
       });
 
       const chosen =
-        CYBER_SERVICES.find((s) => s.id === selectedServiceId)?.title || 'Custom Cyber Service';
+        services.find((s) => s.id === selectedServiceId)?.title || 'Custom Cyber Service';
       setReceipt({ referenceCode: res.referenceCode, serviceTitle: chosen });
       resetFormFields();
       onNotify(`Request ${res.referenceCode} sent — we will contact you as soon as possible.`);
@@ -201,18 +220,16 @@ export function CyberServicesSection({
         <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
           <div className="max-w-2xl">
             <p className="text-xs font-semibold tracking-wide text-cyan-700 dark:font-medium dark:text-cyan-300/90">
-              Authorized Security &amp; Incident Defense
+              {sectionCopy.eyebrow}
             </p>
             <h2
               id="services-heading"
               className="mt-2 font-display text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl dark:text-slate-50"
             >
-              Cybersecurity Services
+              {sectionCopy.heading}
             </h2>
             <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-              Need an audit, Android APK hardening, or recovery help? Submit a request below — your
-              message goes straight to our private inbox and we will contact you as soon as
-              possible.
+              {sectionCopy.subtitle}
             </p>
           </div>
 
@@ -222,76 +239,98 @@ export function CyberServicesSection({
             className="self-start inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-cyan-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-cyan-700 whitespace-nowrap shrink-0 md:self-auto cursor-pointer dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300"
           >
             <Send className="h-4 w-4" aria-hidden="true" />
-            <span>Request a Service</span>
+            <span>{sectionCopy.ctaLabel}</span>
           </button>
         </div>
 
-        {/* 3-Column Clean Service Grid */}
-        <div
-          data-testid="cyber-services-grid"
-          className="mt-9 grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3"
-        >
-          {CYBER_SERVICES.map((service) => (
-            <article
-              key={service.id}
-              className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-6 shadow-xs transition-colors hover:border-slate-300 dark:border-slate-400/14 dark:bg-[#0d1225] dark:shadow-none dark:hover:border-slate-300/28"
+        {/* 3-Column Clean Service Grid or Empty State */}
+        {services.length === 0 ? (
+          <div
+            data-testid="cyber-services-grid"
+            className="mt-9 rounded-xl border border-slate-200 bg-white px-6 py-12 text-center shadow-xs dark:border-slate-400/14 dark:bg-[#0d1225] dark:shadow-none"
+          >
+            <p className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+              No preset services listed right now
+            </p>
+            <p className="mx-auto mt-1.5 max-w-md text-sm text-slate-600 dark:text-slate-400">
+              Still need help with a security audit, app review, or custom request? Send a direct
+              inquiry to our inbox.
+            </p>
+            <button
+              type="button"
+              onClick={() => openModalForService(undefined, true)}
+              className="mt-5 inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-cyan-600 px-5 py-2 text-xs font-semibold text-white transition-colors hover:bg-cyan-700 cursor-pointer dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300"
             >
-              <div>
-                <div className="flex items-start justify-between gap-4">
-                  <div
-                    className={`inline-flex h-11 w-11 items-center justify-center rounded-xl border ${ACCENT_ICON_CLASS[service.accentColor]}`}
-                  >
-                    <ServiceIcon iconKey={service.iconKey} />
+              <Send className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Send Custom Inquiry</span>
+            </button>
+          </div>
+        ) : (
+          <div
+            data-testid="cyber-services-grid"
+            className="mt-9 grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3"
+          >
+            {services.map((service) => (
+              <article
+                key={service.id}
+                className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-6 shadow-xs transition-colors hover:border-slate-300 dark:border-slate-400/14 dark:bg-[#0d1225] dark:shadow-none dark:hover:border-slate-300/28"
+              >
+                <div>
+                  <div className="flex items-start justify-between gap-4">
+                    <div
+                      className={`inline-flex h-11 w-11 items-center justify-center rounded-xl border ${ACCENT_ICON_CLASS[service.accentColor]}`}
+                    >
+                      <ServiceIcon iconKey={service.iconKey} />
+                    </div>
+                    <span className="font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                      {service.turnaround}
+                    </span>
                   </div>
-                  <span className="font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
-                    {service.turnaround}
-                  </span>
+
+                  <h3 className="mt-4 font-display text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-50">
+                    {service.title}
+                  </h3>
+                  <p className={`mt-1 text-xs font-medium ${ACCENT_META_CLASS[service.accentColor]}`}>
+                    {service.scope}
+                  </p>
+
+                  <p className="mt-3 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
+                    {service.description}
+                  </p>
                 </div>
 
-                <h3 className="mt-4 font-display text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-50">
-                  {service.title}
-                </h3>
-                <p className={`mt-1 text-xs font-medium ${ACCENT_META_CLASS[service.accentColor]}`}>
-                  {service.scope}
-                </p>
-
-                <p className="mt-3 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-                  {service.description}
-                </p>
-              </div>
-
-              <div className="mt-6 border-t border-slate-100 pt-4 dark:border-slate-400/10">
-                <button
-                  type="button"
-                  onClick={() => openModalForService(service)}
-                  className="inline-flex min-h-[40px] w-full items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-800 transition-colors hover:border-cyan-500/50 hover:bg-cyan-50/60 hover:text-cyan-800 cursor-pointer dark:border-slate-400/18 dark:bg-[#111730] dark:text-slate-100 dark:hover:border-cyan-400/45 dark:hover:bg-[#111730] dark:hover:text-cyan-200"
-                >
-                  <span>Request Service</span>
-                  <ArrowUpRight
-                    className="h-4 w-4 text-cyan-600 dark:text-cyan-300 shrink-0"
-                    aria-hidden="true"
-                  />
-                </button>
-              </div>
-            </article>
-          ))}
-        </div>
+                <div className="mt-6 border-t border-slate-100 pt-4 dark:border-slate-400/10">
+                  <button
+                    type="button"
+                    onClick={() => openModalForService(service)}
+                    className="inline-flex min-h-[40px] w-full items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-800 transition-colors hover:border-cyan-500/50 hover:bg-cyan-50/60 hover:text-cyan-800 cursor-pointer dark:border-slate-400/18 dark:bg-[#111730] dark:text-slate-100 dark:hover:border-cyan-400/45 dark:hover:bg-[#111730] dark:hover:text-cyan-200"
+                  >
+                    <span>Request Service</span>
+                    <ArrowUpRight
+                      className="h-4 w-4 text-cyan-600 dark:text-cyan-300 shrink-0"
+                      aria-hidden="true"
+                    />
+                  </button>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
 
         {/* Quiet authorization & custom scope strip */}
         <div className="mt-8 flex flex-col items-start justify-between gap-4 rounded-xl border border-slate-200 bg-white px-5 py-4 text-xs text-slate-600 shadow-xs sm:flex-row sm:items-center sm:px-6 dark:border-slate-400/12 dark:bg-[#0b1022] dark:text-slate-400 dark:shadow-none">
           <p className="leading-relaxed">
             <span className="font-semibold text-slate-900 dark:font-medium dark:text-slate-200">
-              Authorized engagements only.
+              {sectionCopy.authNoticeTitle}
             </span>{' '}
-            Every audit, hardening task, and recovery request stays strictly confidential inside
-            ZenthioniX.
+            {sectionCopy.authNoticeBody}
           </p>
           <button
             type="button"
-            onClick={() => openModalForService()}
+            onClick={() => openModalForService(undefined, true)}
             className="font-semibold text-cyan-700 underline-offset-4 hover:text-cyan-800 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:text-cyan-300 dark:hover:text-cyan-200"
           >
-            Custom inquiry →
+            {sectionCopy.customInquiryLabel}
           </button>
         </div>
       </div>
@@ -311,7 +350,7 @@ export function CyberServicesSection({
             <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4 dark:border-slate-400/12">
               <div>
                 <p className="text-xs font-semibold text-cyan-700 dark:font-medium dark:text-cyan-300">
-                  ZenthioniX Cyber Defense
+                  {brandName} Cyber Defense
                 </p>
                 <h3
                   id="service-modal-title"
@@ -342,7 +381,7 @@ export function CyberServicesSection({
                   We will contact you as soon as possible.
                 </h4>
                 <p className="mx-auto mt-2.5 max-w-md text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-                  Thank you for contacting ZenthioniX regarding{' '}
+                  Thank you for contacting {brandName} regarding{' '}
                   <span className="font-semibold text-slate-900 dark:font-medium dark:text-white">
                     {receipt.serviceTitle}
                   </span>
@@ -408,7 +447,7 @@ export function CyberServicesSection({
                       onChange={(e) => setSelectedServiceId(e.target.value)}
                       className="mt-1.5 min-h-[42px] w-full rounded-lg border border-slate-300 bg-slate-50 px-3 text-sm text-slate-900 focus:border-cyan-500 focus:bg-white focus:outline-none dark:border-slate-400/18 dark:bg-[#090d1c] dark:text-slate-100 dark:focus:border-cyan-400/60 dark:focus:bg-[#090d1c]"
                     >
-                      {CYBER_SERVICES.map((s) => (
+                      {services.map((s) => (
                         <option key={s.id} value={s.id}>
                           {s.title}
                         </option>
