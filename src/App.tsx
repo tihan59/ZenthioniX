@@ -1,0 +1,859 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, ChevronUp, Loader2, Mail, ShieldCheck, X } from 'lucide-react';
+import {
+  DEFAULT_CONTACT_SETTINGS,
+  DEFAULT_STAGE_3D_SETTINGS,
+  type AppRelease,
+  type SemanticMatch,
+  type SiteContactSettings,
+  type Stage3DSettings,
+} from './types';
+import { SEED_APPS } from './data/seedApps';
+import {
+  fetchPublicApps,
+  fetchSiteSettings,
+  fetchStage3DSettings,
+  getApkDownloadUrl,
+  runSemanticSearch,
+  updateStage3DSettings,
+} from './lib/api';
+import { fetchPublishedAppsFromFirestore } from './lib/firebase';
+import { filterAppsLocal, formatDownloads, formatFileSize } from './utils/apkHelpers';
+import {
+  applyThemeToDocument,
+  getSystemPrefersDark,
+  nextThemePreference,
+  readStoredThemePreference,
+  resolveTheme,
+  writeStoredThemePreference,
+  type ThemePreference,
+} from './utils/theme';
+import { BrandMark, Header } from './components/Header';
+import { HeroShowcase3D } from './components/HeroShowcase3D';
+import { SmartSearchBar, type SearchMode, type SortOption } from './components/SmartSearchBar';
+import { AppCard } from './components/AppCard';
+import { AppDetailModal } from './components/AppDetailModal';
+import { InstallGuideModal } from './components/InstallGuideModal';
+import { AdminPanel } from './components/AdminPanel';
+import { CyberServicesSection } from './components/CyberServicesSection';
+import { FaqSection } from './components/FaqSection';
+import { LegalModal } from './components/LegalModal';
+import { AboutSection } from './components/AboutSection';
+
+function getRouteFromPath(pathname: string): 'store' | 'admin' {
+  return pathname === '/admin' || pathname.startsWith('/admin/') ? 'admin' : 'store';
+}
+
+function getSafeExternalUrl(raw: string): string | null {
+  if (!raw.trim()) return null;
+  try {
+    const u = new URL(raw.trim());
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function getWhatsAppHref(raw: string): string | null {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length < 7 || digits.length > 15) return null;
+  return `https://wa.me/${digits}`;
+}
+
+function FacebookIcon({ className = 'h-4 w-4' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className={className}>
+      <path d="M22 12.06C22 6.504 17.523 2 12 2S2 6.504 2 12.06C2 17.082 5.657 21.245 10.438 22v-7.03H7.898v-2.91h2.54V9.845c0-2.522 1.492-3.915 3.777-3.915 1.094 0 2.238.196 2.238.196v2.476h-1.26c-1.243 0-1.63.776-1.63 1.572v1.886h2.773l-.443 2.91h-2.33V22C18.343 21.245 22 17.082 22 12.06Z" />
+    </svg>
+  );
+}
+
+function WhatsAppIcon({ className = 'h-4 w-4' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className={className}>
+      <path d="M12.031 2C6.504 2 2.01 6.494 2.01 12.021c0 1.766.462 3.49 1.339 5.008L2 22l5.1-1.337a9.98 9.98 0 0 0 4.931 1.304h.004c5.526 0 10.02-4.494 10.02-10.021A9.96 9.96 0 0 0 19.12 4.86 9.95 9.95 0 0 0 12.031 2Zm5.847 14.234c-.247.694-1.434 1.326-1.989 1.41-.508.076-1.151.109-1.857-.116-.428-.136-.979-.318-1.682-.622-2.959-1.278-4.892-4.26-5.04-4.458-.148-.198-1.202-1.6-1.202-3.053 0-1.452.761-2.167 1.031-2.462.27-.296.59-.37.787-.37.197 0 .394.002.566.01.181.009.425-.069.665.507.246.593.837 2.045.911 2.193.074.148.123.321.025.519-.099.197-.148.321-.296.493-.148.173-.311.386-.444.519-.148.148-.302.309-.13.605.173.296.768 1.268 1.65 2.054 1.133 1.01 2.089 1.324 2.385 1.472.296.148.469.123.642-.074.172-.198.74-.864.938-1.16.197-.296.394-.247.665-.148.271.099 1.725.814 2.021.962.296.148.493.222.567.345.074.124.074.716-.173 1.41Z" />
+    </svg>
+  );
+}
+
+export default function App() {
+  const [route, setRoute] = useState<'store' | 'admin'>(() =>
+    getRouteFromPath(window.location.pathname),
+  );
+  const [apps, setApps] = useState<AppRelease[]>(SEED_APPS);
+  const [catalogLoading, setCatalogLoading] = useState(true);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+
+  // Selected app displayed inside the interactive Three.js phone
+  const [selected3DAppId, setSelected3DAppId] = useState<string>(SEED_APPS[0].id);
+
+  // Modals & collapsible inline guide
+  const [detailApp, setDetailApp] = useState<AppRelease | null>(null);
+  const [installGuideOpen, setInstallGuideOpen] = useState(false);
+  const [inlineGuideOpen, setInlineGuideOpen] = useState(false);
+
+  // Search & filter state
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const [searchMode, setSearchMode] = useState<SearchMode>('keyword');
+  const [query, setQuery] = useState('');
+  const [category, setCategory] = useState('All');
+  const [sortBy, setSortBy] = useState<SortOption>('featured');
+  const [imageFile, setImageFile] = useState<File | null>(null);
+
+  // Smart Search (gemini-embedding-2) state
+  const [semanticMatches, setSemanticMatches] = useState<SemanticMatch[] | null>(null);
+  const [semanticModeResult, setSemanticModeResult] = useState<
+    'text' | 'image' | 'multimodal' | null
+  >(null);
+  const [semanticLoading, setSemanticLoading] = useState(false);
+  const [semanticError, setSemanticError] = useState<string | null>(null);
+
+  // Footer contact & social settings loaded from server
+  const [contactSettings, setContactSettings] = useState<SiteContactSettings>(
+    DEFAULT_CONTACT_SETTINGS,
+  );
+
+  // Admin-configured 3D hero stage defaults loaded from server
+  const [stageSettings, setStageSettings] = useState<Stage3DSettings>(DEFAULT_STAGE_3D_SETTINGS);
+  const [legalTab, setLegalTab] = useState<'privacy' | 'security' | null>(null);
+
+  // Memory-only admin session (never persisted to localStorage / sessionStorage)
+  const [adminSession, setAdminSession] = useState<{
+    token: string;
+    username: string;
+  } | null>(null);
+  const isAdmin = Boolean(adminSession?.token);
+
+  // Light / Dark theme state (follows device/mobile system preference automatically by default)
+  const [themePreference, setThemePreference] = useState<ThemePreference>(() =>
+    readStoredThemePreference(),
+  );
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() => getSystemPrefersDark());
+  const resolvedTheme = resolveTheme(themePreference, systemPrefersDark);
+
+  useEffect(() => {
+    applyThemeToDocument(resolvedTheme);
+  }, [resolvedTheme]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const handleChange = (event: MediaQueryListEvent) => {
+      setSystemPrefersDark(event.matches);
+    };
+    setSystemPrefersDark(mq.matches);
+    mq.addEventListener('change', handleChange);
+    return () => mq.removeEventListener('change', handleChange);
+  }, []);
+
+  const handleToggleTheme = useCallback(() => {
+    const next = nextThemePreference(resolvedTheme, systemPrefersDark);
+    setThemePreference(next);
+    writeStoredThemePreference(next);
+  }, [resolvedTheme, systemPrefersDark]);
+
+  // Quiet single-line notification toast
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number>(0);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 4200);
+  }, []);
+
+  // Load published catalog from Express API (and check Firestore mirror gracefully)
+  const loadPublicCatalog = useCallback(async () => {
+    setCatalogLoading(true);
+    setCatalogError(null);
+    try {
+      const serverApps = await fetchPublicApps();
+      let merged = serverApps;
+
+      // Read-only Firestore check when available (non-blocking)
+      try {
+        const fsApps = await fetchPublishedAppsFromFirestore();
+        if (fsApps.length > 0) {
+          const existingIds = new Set(serverApps.map((a) => a.id));
+          const extra = fsApps.filter((a) => !existingIds.has(a.id));
+          if (extra.length > 0) {
+            merged = [...serverApps, ...extra];
+          }
+        }
+      } catch {
+        // Keep Express catalog if Firestore rules reject empty unauthenticated check or offline
+      }
+
+      setApps(merged);
+      setSelected3DAppId((prev) =>
+        merged.some((a) => a.id === prev) ? prev : merged[0]?.id || '',
+      );
+    } catch (err) {
+      setCatalogError(err instanceof Error ? err.message : 'Unable to refresh catalog.');
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPublicCatalog();
+    void fetchSiteSettings()
+      .then((s) => setContactSettings(s))
+      .catch(() => undefined);
+    void fetchStage3DSettings()
+      .then((stage) => {
+        setStageSettings(stage);
+        if (stage.appId) {
+          setSelected3DAppId(stage.appId);
+        }
+      })
+      .catch(() => undefined);
+  }, [loadPublicCatalog]);
+
+  // Browser back/forward SPA navigation
+  useEffect(() => {
+    const onPopState = () => {
+      setRoute(getRouteFromPath(window.location.pathname));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigate = useCallback((target: 'store' | 'admin') => {
+    const targetPath = target === 'admin' ? '/admin' : '/';
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, '', targetPath);
+    }
+    setRoute(target);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const jumpToSection = useCallback(
+    (sectionId: string) => {
+      if (route !== 'store') {
+        navigate('store');
+        window.setTimeout(() => {
+          document.getElementById(sectionId)?.scrollIntoView({ behavior: 'smooth' });
+        }, 80);
+      } else {
+        document.getElementById(sectionId)?.scrollIntoView({ behavior: 'smooth' });
+      }
+    },
+    [route, navigate],
+  );
+
+  const focusSearch = useCallback(() => {
+    jumpToSection('catalog');
+    window.setTimeout(() => {
+      searchInputRef.current?.focus();
+    }, 240);
+  }, [jumpToSection]);
+
+  // Direct APK download (no external redirect, exact sanitized filename)
+  const handleDirectDownload = useCallback(
+    (app: AppRelease) => {
+      const url = getApkDownloadUrl(app.id);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = app.downloadFileName;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+
+      // Optimistically bump download counter in UI
+      setApps((prev) =>
+        prev.map((item) =>
+          item.id === app.id ? { ...item, downloads: (item.downloads || 0) + 1 } : item,
+        ),
+      );
+      setDetailApp((prev) =>
+        prev && prev.id === app.id
+          ? { ...prev, downloads: (prev.downloads || 0) + 1 }
+          : prev,
+      );
+      showToast(`Downloading ${app.downloadFileName} (${app.fileSizeLabel})…`);
+    },
+    [showToast],
+  );
+
+  const handlePreviewIn3D = useCallback(
+    (app: AppRelease) => {
+      if (!isAdmin) return;
+      setSelected3DAppId(app.id);
+      document.getElementById('showcase')?.scrollIntoView({ behavior: 'smooth' });
+    },
+    [isAdmin],
+  );
+
+  const handleSaveStage3D = useCallback(
+    async (next: Stage3DSettings) => {
+      if (!adminSession?.token) return;
+      try {
+        const saved = await updateStage3DSettings(next, adminSession.token);
+        setStageSettings(saved);
+        showToast('Saved 3D stage settings for all visitors.');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Unable to save 3D stage settings.');
+      }
+    },
+    [adminSession?.token, showToast],
+  );
+
+  const handleSubmitSemantic = useCallback(async () => {
+    if (!query.trim() && !imageFile) return;
+    setSemanticLoading(true);
+    setSemanticError(null);
+    try {
+      const result = await runSemanticSearch({
+        query: query.trim() || undefined,
+        category,
+        imageFile,
+      });
+      setSemanticMatches(result.matches);
+      setSemanticModeResult(result.mode);
+    } catch (err) {
+      setSemanticError(err instanceof Error ? err.message : 'Smart Match search failed.');
+      setSemanticMatches(null);
+      setSemanticModeResult(null);
+    } finally {
+      setSemanticLoading(false);
+    }
+  }, [query, category, imageFile]);
+
+  const handleSearchModeChange = (mode: SearchMode) => {
+    setSearchMode(mode);
+    setSemanticError(null);
+    if (mode === 'keyword') {
+      setSemanticMatches(null);
+      setSemanticModeResult(null);
+      setImageFile(null);
+    }
+  };
+
+  const handleClearSearch = () => {
+    setQuery('');
+    setCategory('All');
+    setImageFile(null);
+    setSemanticMatches(null);
+    setSemanticModeResult(null);
+    setSemanticError(null);
+  };
+
+  // Reset any unsaved 3D app selection when admin signs out
+  useEffect(() => {
+    if (!isAdmin && stageSettings.appId) {
+      setSelected3DAppId(stageSettings.appId);
+    }
+  }, [isAdmin, stageSettings.appId]);
+
+  const selected3DApp = useMemo(() => {
+    const activeId = isAdmin ? selected3DAppId : stageSettings.appId;
+    return apps.find((a) => a.id === activeId) || apps[0] || null;
+  }, [apps, isAdmin, selected3DAppId, stageSettings.appId]);
+
+  const displayedItems = useMemo(() => {
+    if (searchMode === 'semantic' && semanticMatches !== null) {
+      const liveMap = new Map(apps.map((a) => [a.id, a]));
+      return semanticMatches
+        .filter((m) => category === 'All' || m.app.category === category)
+        .map((m) => ({
+          app: liveMap.get(m.appId) || m.app,
+          score: m.score,
+        }));
+    }
+    const effectiveQuery = searchMode === 'semantic' ? '' : query;
+    return filterAppsLocal(apps, effectiveQuery, category, sortBy).map((app) => ({
+      app,
+      score: undefined as number | undefined,
+    }));
+  }, [apps, category, query, searchMode, semanticMatches, sortBy]);
+
+  const totalDownloads = useMemo(
+    () => apps.reduce((sum, a) => sum + (a.downloads || 0), 0),
+    [apps],
+  );
+  const avgSizeBytes = useMemo(() => {
+    if (apps.length === 0) return 0;
+    return apps.reduce((sum, a) => sum + (a.fileSizeBytes || 0), 0) / apps.length;
+  }, [apps]);
+  const latestReleaseDate = useMemo(() => {
+    if (apps.length === 0) return '—';
+    return [...apps].sort((a, b) => b.releaseDate.localeCompare(a.releaseDate))[0].releaseDate;
+  }, [apps]);
+
+  return (
+    <div className="min-h-screen bg-[#f8fafc] text-slate-900 flex flex-col transition-colors duration-200 dark:bg-[#070913] dark:text-slate-100">
+      <Header
+        currentRoute={route}
+        resolvedTheme={resolvedTheme}
+        isSystemTheme={themePreference === 'system'}
+        onToggleTheme={handleToggleTheme}
+        onNavigate={navigate}
+        onJumpToSection={jumpToSection}
+        onOpenInstallGuide={() => setInstallGuideOpen(true)}
+        onFocusSearch={focusSearch}
+      />
+
+      {route === 'admin' ? (
+        <div className="flex-1">
+          <AdminPanel
+            authToken={adminSession?.token || null}
+            adminUsername={adminSession?.username || null}
+            contactSettings={contactSettings}
+            onContactSaved={setContactSettings}
+            onAuthChange={setAdminSession}
+            onCatalogMutated={loadPublicCatalog}
+            onEdit3DStage={() => jumpToSection('showcase')}
+            onNotify={showToast}
+          />
+        </div>
+      ) : (
+        <main className="flex-1">
+          {/* Full-Bleed Three.js 3D Studio Showcase (controls restricted to Admin) */}
+          <HeroShowcase3D
+            apps={apps}
+            selectedApp={selected3DApp}
+            theme={resolvedTheme}
+            isAdmin={isAdmin}
+            stageSettings={stageSettings}
+            onSaveStage={isAdmin ? handleSaveStage3D : undefined}
+            onSelectApp={(a) => {
+              if (isAdmin) setSelected3DAppId(a.id);
+            }}
+            onDownloadApp={handleDirectDownload}
+            onOpenInstallGuide={() => setInstallGuideOpen(true)}
+            onInspectDetails={(a) => setDetailApp(a)}
+          />
+
+          {/* Clean Full-Width 4-Column Storefront Proof Strip below the Hero */}
+          <section
+            aria-label="Release overview"
+            className="border-b border-slate-200 bg-white transition-colors duration-200 dark:border-slate-400/12 dark:bg-[#090d1b]"
+          >
+            <dl className="mx-auto grid max-w-[1280px] grid-cols-2 divide-x divide-y divide-slate-200 sm:grid-cols-4 sm:divide-y-0 dark:divide-slate-400/10">
+              <div className="px-5 py-5 sm:px-8">
+                <dt className="text-xs text-slate-500">Published Releases</dt>
+                <dd className="mt-1 font-mono text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                  {apps.length}
+                </dd>
+              </div>
+              <div className="px-5 py-5 sm:px-8">
+                <dt className="text-xs text-slate-500">Direct Downloads</dt>
+                <dd className="mt-1 font-mono text-xl font-semibold tabular-nums text-cyan-700 dark:text-cyan-300">
+                  {formatDownloads(totalDownloads)}
+                </dd>
+              </div>
+              <div className="px-5 py-5 sm:px-8">
+                <dt className="text-xs text-slate-500">Average APK Size</dt>
+                <dd className="mt-1 font-mono text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                  {formatFileSize(avgSizeBytes)}
+                </dd>
+              </div>
+              <div className="px-5 py-5 sm:px-8">
+                <dt className="text-xs text-slate-500">Latest Build</dt>
+                <dd className="mt-1 font-mono text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                  {latestReleaseDate}
+                </dd>
+              </div>
+            </dl>
+          </section>
+
+          {/* Official App Store Grid Section */}
+          <section
+            id="catalog"
+            aria-labelledby="catalog-heading"
+            className="scroll-mt-16 mx-auto max-w-[1280px] px-5 py-12 sm:px-8 sm:py-16"
+          >
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+              <div>
+                <h2
+                  id="catalog-heading"
+                  className="font-display text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl dark:text-slate-50"
+                >
+                  Published Android Apps
+                </h2>
+                <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
+                  One-click direct APK downloads hosted by ZenthioniX — zero external redirects or
+                  third-party wrappers.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInstallGuideOpen(true)}
+                className="self-start text-xs font-medium text-cyan-700 underline-offset-4 hover:text-cyan-800 hover:underline sm:self-auto whitespace-nowrap cursor-pointer dark:text-cyan-300 dark:hover:text-cyan-200"
+              >
+                Full installation guide
+              </button>
+            </div>
+
+            {/* Search, Multimodal Smart Match & Category Toolbar */}
+            <div className="mt-7">
+              <SmartSearchBar
+                inputRef={searchInputRef}
+                searchMode={searchMode}
+                onSearchModeChange={handleSearchModeChange}
+                query={query}
+                onQueryChange={(val) => {
+                  setQuery(val);
+                  if (searchMode === 'semantic' && !val.trim() && !imageFile) {
+                    setSemanticMatches(null);
+                    setSemanticModeResult(null);
+                  }
+                }}
+                category={category}
+                onCategoryChange={setCategory}
+                sortBy={sortBy}
+                onSortByChange={setSortBy}
+                imageFile={imageFile}
+                onImageFileChange={setImageFile}
+                onSubmitSemantic={handleSubmitSemantic}
+                semanticLoading={semanticLoading}
+                semanticError={semanticError}
+                semanticActive={searchMode === 'semantic' && semanticMatches !== null}
+                semanticResultMode={semanticModeResult}
+                onClearAll={handleClearSearch}
+                resultCount={displayedItems.length}
+                totalCount={apps.length}
+              />
+            </div>
+
+            {/* Collapsible "How to Install APK" Quick Banner */}
+            <div className="mt-6 rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-400/14 dark:bg-[#0b1022] dark:shadow-none">
+              <button
+                type="button"
+                onClick={() => setInlineGuideOpen((prev) => !prev)}
+                aria-expanded={inlineGuideOpen}
+                aria-controls="inline-install-guide"
+                className="flex min-h-[48px] w-full items-center justify-between gap-4 px-5 py-3 text-left text-xs sm:text-sm cursor-pointer"
+              >
+                <span className="flex items-center gap-2.5 text-slate-800 font-medium dark:text-slate-200">
+                  <ShieldCheck
+                    className="h-4 w-4 shrink-0 text-cyan-600 dark:text-cyan-300"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    How to install an APK ·{' '}
+                    <span className="font-normal text-slate-500 dark:text-slate-400">
+                      Official signed builds directly from ZenthioniX
+                    </span>
+                  </span>
+                </span>
+                {inlineGuideOpen ? (
+                  <ChevronUp
+                    className="h-4 w-4 shrink-0 text-slate-500 dark:text-slate-400"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <ChevronDown
+                    className="h-4 w-4 shrink-0 text-slate-500 dark:text-slate-400"
+                    aria-hidden="true"
+                  />
+                )}
+              </button>
+              {inlineGuideOpen && (
+                <div
+                  id="inline-install-guide"
+                  className="grid grid-cols-1 gap-4 border-t border-slate-200 px-5 py-4 text-xs leading-relaxed text-slate-600 sm:grid-cols-3 dark:border-slate-400/12 dark:text-slate-300"
+                >
+                  <div>
+                    <p className="font-semibold text-slate-900 dark:text-slate-100">
+                      1. Tap Download APK
+                    </p>
+                    <p className="mt-1 text-slate-600 dark:text-slate-400">
+                      Your device immediately saves the clean package file (e.g.{' '}
+                      <span className="font-mono text-slate-800 dark:text-slate-300">
+                        FaizoWorld-v1.4.2.apk
+                      </span>
+                      ).
+                    </p>
+                  </div>
+                  <div>
+                    <p className="font-semibold text-slate-900 dark:text-slate-100">
+                      2. Allow unknown sources
+                    </p>
+                    <p className="mt-1 text-slate-600 dark:text-slate-400">
+                      If Android prompts you, open Settings and enable “Allow from this source” for
+                      your browser.
+                    </p>
+                  </div>
+                  <div>
+                    <p className="font-semibold text-slate-900 dark:text-slate-100">
+                      3. Open &amp; install
+                    </p>
+                    <p className="mt-1 text-slate-600 dark:text-slate-400">
+                      Tap the downloaded file in your Downloads folder or notification bar to
+                      install.
+                    </p>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {catalogError && (
+              <p
+                role="alert"
+                className="mt-6 rounded-lg border border-orange-300 bg-orange-50 px-4 py-3 text-xs text-orange-800 dark:border-orange-400/35 dark:bg-orange-500/10 dark:text-orange-200"
+              >
+                {catalogError}
+              </p>
+            )}
+
+            {/* App Cards Grid */}
+            {catalogLoading && apps.length === 0 ? (
+              <div className="mt-10 flex items-center justify-center py-16 text-sm text-slate-500 dark:text-slate-400">
+                <Loader2
+                  className="mr-2.5 h-4 w-4 animate-spin text-cyan-600 dark:text-cyan-300"
+                  aria-hidden="true"
+                />
+                Loading official releases…
+              </div>
+            ) : displayedItems.length === 0 ? (
+              <div className="mt-8 rounded-xl border border-slate-200 bg-white px-6 py-14 text-center shadow-xs dark:border-slate-400/14 dark:bg-[#0d1225] dark:shadow-none">
+                <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
+                  No matching apps found
+                </h3>
+                <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
+                  Try another keyword, clear your category filter, or switch to Smart Match to
+                  search by meaning.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleClearSearch}
+                  className="mt-5 inline-flex min-h-[40px] items-center rounded-lg border border-cyan-600/35 bg-cyan-50 px-4 py-2 text-xs font-semibold text-cyan-800 hover:bg-cyan-100 cursor-pointer dark:border-cyan-400/40 dark:bg-cyan-400/12 dark:text-cyan-200 dark:hover:bg-cyan-400/20"
+                >
+                  Show all {apps.length} apps
+                </button>
+              </div>
+            ) : (
+              <div
+                data-testid="app-catalog-grid"
+                className="mt-8 grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3"
+              >
+                {displayedItems.map(({ app, score }) => (
+                  <AppCard
+                    key={app.id}
+                    app={app}
+                    similarityScore={score}
+                    isSelectedIn3D={isAdmin && selected3DApp?.id === app.id}
+                    canControl3D={isAdmin}
+                    onDownload={handleDirectDownload}
+                    onOpenDetails={(a) => setDetailApp(a)}
+                    onPreviewIn3D={handlePreviewIn3D}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Authorized Cybersecurity Services & Client Request Section */}
+          <CyberServicesSection contactSettings={contactSettings} onNotify={showToast} />
+
+          {/* Frequently Asked Questions & Policy Shortcuts */}
+          <FaqSection
+            onOpenLegal={(tab) => setLegalTab(tab)}
+            onOpenInstallGuide={() => setInstallGuideOpen(true)}
+          />
+
+          {/* Minimal Founder About Me Section */}
+          <AboutSection />
+        </main>
+      )}
+
+      {/* Clean Minimal Footer with ZenthioniX Contact & Social Icons */}
+      <footer className="border-t border-slate-200 bg-slate-100 transition-colors duration-200 dark:border-slate-400/12 dark:bg-[#060811]">
+        <div className="mx-auto max-w-[1280px] px-5 py-8 sm:px-8">
+          <div className="flex flex-col items-start justify-between gap-6 border-b border-slate-200 pb-6 md:flex-row md:items-center dark:border-slate-400/10">
+            <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-600 dark:text-slate-300">
+              <BrandMark />
+              <span className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                ZenthioniX
+              </span>
+              <span aria-hidden="true" className="text-slate-400 dark:text-slate-600">
+                ·
+              </span>
+              <span className="text-slate-600 dark:text-slate-400">
+                Official Apps &amp; Projects by ZenthioniX
+              </span>
+            </div>
+
+            {/* Social & Contact Icon Links */}
+            <nav
+              aria-label="ZenthioniX contact and social links"
+              className="flex flex-wrap items-center gap-2.5 text-xs"
+            >
+              {(() => {
+                const safeFb = getSafeExternalUrl(contactSettings.facebookUrl);
+                if (safeFb) {
+                  return (
+                    <a
+                      href={safeFb}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      aria-label="ZenthioniX Facebook Page"
+                      className="inline-flex min-h-[38px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 transition-colors hover:border-sky-500/50 hover:text-sky-700 dark:border-slate-400/14 dark:bg-[#0b1022] dark:text-slate-300 dark:hover:border-sky-400/45 dark:hover:text-sky-300"
+                    >
+                      <FacebookIcon className="h-4 w-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                      <span>Facebook</span>
+                    </a>
+                  );
+                }
+                return (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      showToast('Add your Facebook page URL in Admin → Contact.')
+                    }
+                    aria-label="ZenthioniX Facebook Page (configure in Admin)"
+                    className="inline-flex min-h-[38px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 transition-colors hover:border-sky-500/50 hover:text-sky-700 cursor-pointer dark:border-slate-400/14 dark:bg-[#0b1022] dark:text-slate-300 dark:hover:border-sky-400/45 dark:hover:text-sky-300"
+                  >
+                    <FacebookIcon className="h-4 w-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                    <span>Facebook</span>
+                  </button>
+                );
+              })()}
+
+              {(() => {
+                const waHref = getWhatsAppHref(contactSettings.whatsappNumber);
+                if (waHref) {
+                  return (
+                    <a
+                      href={waHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      aria-label={`WhatsApp ZenthioniX at ${contactSettings.whatsappNumber}`}
+                      className="inline-flex min-h-[38px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 transition-colors hover:border-emerald-500/50 hover:text-emerald-700 dark:border-slate-400/14 dark:bg-[#0b1022] dark:text-slate-300 dark:hover:border-emerald-400/45 dark:hover:text-emerald-300"
+                    >
+                      <WhatsAppIcon className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <span className="font-mono tabular-nums">
+                        {contactSettings.whatsappNumber}
+                      </span>
+                    </a>
+                  );
+                }
+                return (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      showToast('Add your WhatsApp number in Admin → Contact.')
+                    }
+                    aria-label="ZenthioniX WhatsApp (configure in Admin)"
+                    className="inline-flex min-h-[38px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 transition-colors hover:border-emerald-500/50 hover:text-emerald-700 cursor-pointer dark:border-slate-400/14 dark:bg-[#0b1022] dark:text-slate-300 dark:hover:border-emerald-400/45 dark:hover:text-emerald-300"
+                  >
+                    <WhatsAppIcon className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <span>WhatsApp</span>
+                  </button>
+                );
+              })()}
+
+              {contactSettings.email ? (
+                <a
+                  href={`mailto:${contactSettings.email}`}
+                  aria-label={`Email ZenthioniX at ${contactSettings.email}`}
+                  className="inline-flex min-h-[38px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 transition-colors hover:border-cyan-500/50 hover:text-cyan-700 dark:border-slate-400/14 dark:bg-[#0b1022] dark:text-slate-300 dark:hover:border-cyan-400/45 dark:hover:text-cyan-300"
+                >
+                  <Mail
+                    className="h-4 w-4 text-cyan-600 dark:text-cyan-300 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span className="break-all sm:break-normal">{contactSettings.email}</span>
+                </a>
+              ) : null}
+            </nav>
+          </div>
+
+          <div className="mt-5 flex flex-col items-start justify-between gap-3 text-xs text-slate-500 sm:flex-row sm:items-center">
+            <span>© {new Date().getFullYear()} ZenthioniX Studio</span>
+            <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+              <button
+                type="button"
+                onClick={() => setInstallGuideOpen(true)}
+                className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
+              >
+                How to Install APK
+              </button>
+              <button
+                type="button"
+                onClick={() => jumpToSection('faq')}
+                className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
+              >
+                FAQ
+              </button>
+              <button
+                type="button"
+                onClick={() => setLegalTab('privacy')}
+                className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
+              >
+                Privacy Policy
+              </button>
+              <button
+                type="button"
+                onClick={() => setLegalTab('security')}
+                className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
+              >
+                Security &amp; Terms
+              </button>
+              <button
+                type="button"
+                onClick={() => jumpToSection('about')}
+                className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
+              >
+                About Me
+              </button>
+              <a
+                href="/admin"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate('admin');
+                }}
+                className="transition-colors hover:text-slate-900 dark:hover:text-slate-200"
+              >
+                Admin
+              </a>
+            </div>
+          </div>
+        </div>
+      </footer>
+
+      {/* Detail, Install Guide & Legal Policy Modals */}
+      <AppDetailModal
+        app={detailApp}
+        canControl3D={isAdmin}
+        onClose={() => setDetailApp(null)}
+        onDownload={handleDirectDownload}
+        onPreviewIn3D={handlePreviewIn3D}
+        onSelectApp={(a) => setDetailApp(a)}
+        onOpenInstallGuide={() => setInstallGuideOpen(true)}
+        onNotify={showToast}
+      />
+
+      <InstallGuideModal open={installGuideOpen} onClose={() => setInstallGuideOpen(false)} />
+
+      <LegalModal
+        activeTab={legalTab}
+        contactEmail={contactSettings.email}
+        onChangeTab={(tab) => setLegalTab(tab)}
+        onClose={() => setLegalTab(null)}
+      />
+
+      {/* Quiet Toast Feedback */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 right-5 z-50 flex max-w-sm items-center gap-3 rounded-xl border border-cyan-500/35 bg-white px-4 py-3 text-xs font-medium text-slate-900 shadow-2xl dark:border-cyan-400/35 dark:bg-[#0e152c] dark:text-slate-100"
+        >
+          <span className="flex-1 leading-snug">{toast}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            aria-label="Dismiss notification"
+            className="text-slate-500 hover:text-slate-900 cursor-pointer dark:text-slate-400 dark:hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,8 @@
+{
+  "name": "ZenthioniX",
+  "description": "Official Apps & Projects by ZenthioniX — browse dark-mode Android releases, inspect builds in an interactive 3D stage, match apps with semantic search, and download signed APK packages directly.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

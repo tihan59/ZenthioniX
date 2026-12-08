@@ -1,0 +1,836 @@
+import { type FormEvent, useEffect, useState } from 'react';
+import {
+  Box,
+  Check,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  Info,
+  Loader2,
+  MessageSquare,
+  Network,
+  Send,
+  Star,
+  X,
+} from 'lucide-react';
+import type { AppRelease, PublicAppReview, SemanticMatch } from '../types';
+import { fetchPublicAppReviews, fetchSimilarApps, submitAppFeedback } from '../lib/api';
+import { formatDownloads, formatReleaseDate } from '../utils/apkHelpers';
+import {
+  FEEDBACK_MAX_CHARS,
+  FEEDBACK_MAX_EMAIL,
+  FEEDBACK_MAX_NAME,
+  validateAppFeedback,
+} from '../utils/feedbackHelpers';
+import { isSafeScreenshotUrl } from '../utils/reviewHelpers';
+import { AppIcon } from './AppIcon';
+
+interface AppDetailModalProps {
+  app: AppRelease | null;
+  canControl3D: boolean;
+  onClose: () => void;
+  onDownload: (app: AppRelease) => void;
+  onPreviewIn3D: (app: AppRelease) => void;
+  onSelectApp: (app: AppRelease) => void;
+  onOpenInstallGuide: () => void;
+  onNotify?: (message: string) => void;
+}
+
+export function AppDetailModal({
+  app,
+  canControl3D,
+  onClose,
+  onDownload,
+  onPreviewIn3D,
+  onSelectApp,
+  onOpenInstallGuide,
+  onNotify,
+}: AppDetailModalProps) {
+  const [copiedHash, setCopiedHash] = useState(false);
+  const [similar, setSimilar] = useState<SemanticMatch[] | null>(null);
+  const [similarLoading, setSimilarLoading] = useState(false);
+  const [similarError, setSimilarError] = useState<string | null>(null);
+
+  const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+
+  // Public admin-approved reviews
+  const [publicReviews, setPublicReviews] = useState<PublicAppReview[]>([]);
+  const [reviewSummary, setReviewSummary] = useState<{
+    totalCount: number;
+    ratedCount: number;
+    averageRating: number | null;
+  }>({ totalCount: 0, ratedCount: 0, averageRating: null });
+  const [reviewsLoading, setReviewsLoading] = useState(false);
+
+  // Comment / review form state
+  const [reviewerName, setReviewerName] = useState('');
+  const [reviewerEmail, setReviewerEmail] = useState('');
+  const [rating, setRating] = useState<number>(0);
+  const [comment, setComment] = useState('');
+  const [honeypot, setHoneypot] = useState('');
+  const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [feedbackReceipt, setFeedbackReceipt] = useState<string | null>(null);
+
+  const safeScreenshots = (app?.screenshots ?? []).filter(isSafeScreenshotUrl);
+
+  useEffect(() => {
+    setSimilar(null);
+    setSimilarError(null);
+    setCopiedHash(false);
+    setLightboxIdx(null);
+    setReviewerName('');
+    setReviewerEmail('');
+    setRating(0);
+    setComment('');
+    setHoneypot('');
+    setFeedbackError(null);
+    setFeedbackReceipt(null);
+    setPublicReviews([]);
+    setReviewSummary({ totalCount: 0, ratedCount: 0, averageRating: null });
+
+    if (!app?.id) return;
+    let cancelled = false;
+    setReviewsLoading(true);
+    void fetchPublicAppReviews(app.id)
+      .then((res) => {
+        if (cancelled) return;
+        setPublicReviews(res.reviews);
+        setReviewSummary(res.summary);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setPublicReviews([]);
+      })
+      .finally(() => {
+        if (!cancelled) setReviewsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [app?.id]);
+
+  useEffect(() => {
+    if (!app) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (lightboxIdx !== null && safeScreenshots.length > 0) {
+        if (e.key === 'Escape') {
+          setLightboxIdx(null);
+          return;
+        }
+        if (e.key === 'ArrowRight') {
+          setLightboxIdx((prev) =>
+            prev === null ? null : (prev + 1) % safeScreenshots.length,
+          );
+          return;
+        }
+        if (e.key === 'ArrowLeft') {
+          setLightboxIdx((prev) =>
+            prev === null ? null : (prev - 1 + safeScreenshots.length) % safeScreenshots.length,
+          );
+          return;
+        }
+      }
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [app, lightboxIdx, safeScreenshots.length, onClose]);
+
+  if (!app) return null;
+
+  const handleCopySha = async () => {
+    try {
+      await navigator.clipboard.writeText(app.sha256);
+      setCopiedHash(true);
+      window.setTimeout(() => setCopiedHash(false), 1800);
+    } catch {
+      setCopiedHash(false);
+    }
+  };
+
+  const handleFindSimilar = async () => {
+    setSimilarLoading(true);
+    setSimilarError(null);
+    try {
+      const res = await fetchSimilarApps(app.id);
+      setSimilar(res.matches);
+    } catch (err) {
+      setSimilarError(err instanceof Error ? err.message : 'Unable to compute similar apps.');
+    } finally {
+      setSimilarLoading(false);
+    }
+  };
+
+  const handleSubmitFeedback = async (e: FormEvent) => {
+    e.preventDefault();
+    const check = validateAppFeedback({
+      comment,
+      name: reviewerName,
+      email: reviewerEmail,
+      rating: rating > 0 ? rating : undefined,
+    });
+    if (!check.ok) {
+      setFeedbackError(check.error);
+      return;
+    }
+
+    setFeedbackSubmitting(true);
+    setFeedbackError(null);
+    try {
+      const res = await submitAppFeedback(app.id, {
+        comment: check.value.comment,
+        name: reviewerName.trim() || undefined,
+        email: check.value.email || undefined,
+        rating: check.value.rating,
+        website: honeypot || undefined,
+      });
+      setFeedbackReceipt(res.referenceCode);
+      setComment('');
+      setReviewerName('');
+      setReviewerEmail('');
+      setRating(0);
+      setHoneypot('');
+      onNotify?.(`Feedback received (${res.referenceCode}) — thank you!`);
+    } catch (err) {
+      setFeedbackError(
+        err instanceof Error ? err.message : 'Unable to send feedback. Please try again.',
+      );
+    } finally {
+      setFeedbackSubmitting(false);
+    }
+  };
+
+  const remainingChars = FEEDBACK_MAX_CHARS - comment.length;
+
+  const noteLines = app.releaseNotes
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[•\-*]\s*/, '').trim())
+    .filter(Boolean);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px] sm:p-6 dark:bg-[#04060d]/82"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="app-detail-title"
+      onClick={onClose}
+    >
+      <div
+        className="relative max-h-[90vh] w-full max-w-[680px] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl sm:p-8 dark:border-slate-400/20 dark:bg-[#0d1225]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close app details"
+          className="absolute right-5 top-5 inline-flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-600 transition-colors hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900 cursor-pointer dark:border-slate-400/18 dark:bg-[#131932] dark:text-slate-300 dark:hover:border-slate-300/35 dark:hover:text-white"
+        >
+          <X className="h-5 w-5" aria-hidden="true" />
+        </button>
+
+        {/* Header summary */}
+        <div className="flex flex-col gap-4 pr-12 sm:flex-row sm:items-center">
+          <AppIcon
+            name={app.name}
+            iconUrl={app.iconUrl}
+            accentColor={app.accentColor}
+            cropScale={app.iconCropScale}
+            sizeClass="h-20 w-20"
+            radiusClass="rounded-[18px]"
+            textSizeClass="text-2xl"
+          />
+          <div className="min-w-0">
+            <h2
+              id="app-detail-title"
+              className="font-display text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl dark:text-slate-50"
+            >
+              {app.name}
+            </h2>
+            <p className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-slate-500 dark:text-slate-400">
+              <span className="font-mono font-medium text-cyan-700 dark:text-cyan-300">
+                {app.version}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{app.category}</span>
+              <span aria-hidden="true">·</span>
+              <span>Official ZenthioniX Build</span>
+            </p>
+            <p className="mt-1 truncate font-mono text-xs text-slate-500">{app.packageId}</p>
+          </div>
+        </div>
+
+        {/* Clean 4-column specs row */}
+        <dl className="mt-6 grid grid-cols-2 gap-4 border-y border-slate-200 py-4 sm:grid-cols-4 dark:border-slate-400/12">
+          <div>
+            <dt className="text-xs text-slate-500">APK Size</dt>
+            <dd className="mt-1 font-mono text-sm font-medium tabular-nums text-slate-900 dark:text-slate-100">
+              {app.fileSizeLabel}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-slate-500">Released</dt>
+            <dd className="mt-1 text-sm font-medium text-slate-900 dark:text-slate-100">
+              {formatReleaseDate(app.releaseDate)}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-slate-500">Requires</dt>
+            <dd className="mt-1 text-sm font-medium text-slate-900 dark:text-slate-100">
+              {app.minAndroid}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-slate-500">Downloads</dt>
+            <dd className="mt-1 font-mono text-sm font-medium tabular-nums text-slate-900 dark:text-slate-100">
+              {formatDownloads(app.downloads)}
+            </dd>
+          </div>
+        </dl>
+
+        {/* Primary download CTA */}
+        <div className="mt-6 flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={() => onDownload(app)}
+            className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-lg bg-cyan-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-cyan-700 whitespace-nowrap cursor-pointer dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300"
+          >
+            <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>Download {app.downloadFileName}</span>
+          </button>
+          {canControl3D && (
+            <button
+              type="button"
+              onClick={() => {
+                onPreviewIn3D(app);
+                onClose();
+              }}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm font-medium text-slate-800 transition-colors hover:border-cyan-500/50 hover:bg-slate-100 hover:text-slate-950 whitespace-nowrap cursor-pointer dark:border-slate-400/20 dark:bg-[#131932] dark:text-slate-200 dark:hover:border-cyan-400/40 dark:hover:text-white"
+            >
+              <Box className="h-4 w-4 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+              <span>Inspect in 3D</span>
+            </button>
+          )}
+        </div>
+
+        <p className="mt-2.5 flex items-center justify-between gap-4 text-xs text-slate-500">
+          <span>
+            Served as{' '}
+            <span className="font-mono text-slate-700 dark:text-slate-400">
+              application/vnd.android.package-archive
+            </span>
+            {app.isSampleBuild ? ' (sample stub until replaced in Admin)' : ''}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onOpenInstallGuide();
+            }}
+            className="inline-flex shrink-0 items-center gap-1 text-cyan-700 hover:text-cyan-800 hover:underline cursor-pointer dark:text-cyan-300/90 dark:hover:text-cyan-200"
+          >
+            <Info className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Install guide</span>
+          </button>
+        </p>
+
+        {/* App Screenshots Gallery (shown whenever screenshots are uploaded by Admin) */}
+        {safeScreenshots.length > 0 && (
+          <div className="mt-6">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Screenshots
+              </h3>
+              <span className="font-mono text-[11px] tabular-nums text-slate-500">
+                {safeScreenshots.length} image{safeScreenshots.length === 1 ? '' : 's'}
+              </span>
+            </div>
+            <div className="mt-2.5 flex gap-3 overflow-x-auto pb-2">
+              {safeScreenshots.map((url, idx) => (
+                <button
+                  key={url}
+                  type="button"
+                  onClick={() => setLightboxIdx(idx)}
+                  aria-label={`Open ${app.name} screenshot ${idx + 1} full screen`}
+                  className="group relative h-52 w-32 shrink-0 overflow-hidden rounded-xl border border-slate-200 bg-slate-100 transition-transform duration-150 hover:-translate-y-0.5 cursor-pointer dark:border-slate-400/18 dark:bg-[#090d1c]"
+                >
+                  <img
+                    src={url}
+                    alt={`${app.name} screenshot ${idx + 1}`}
+                    loading="lazy"
+                    className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+                  />
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Description */}
+        <div className="mt-6">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            About this app
+          </h3>
+          <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
+            {app.description}
+          </p>
+        </div>
+
+        {/* Release notes */}
+        {noteLines.length > 0 && (
+          <div className="mt-6">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              What&apos;s new in {app.version}
+            </h3>
+            <ul className="mt-2 space-y-1.5 text-sm text-slate-600 dark:text-slate-300">
+              {noteLines.map((line, idx) => (
+                <li key={idx} className="flex items-start gap-2.5">
+                  <span
+                    aria-hidden="true"
+                    className="mt-2 h-1 w-1 shrink-0 rounded-full bg-cyan-600 dark:bg-cyan-400"
+                  />
+                  <span>{line}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {/* SHA-256 verification digest */}
+        <div className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-400/12">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+              SHA-256 package checksum
+            </span>
+            <button
+              type="button"
+              onClick={handleCopySha}
+              className="inline-flex items-center gap-1 text-xs font-medium text-cyan-700 hover:text-cyan-800 cursor-pointer dark:text-cyan-300 dark:hover:text-cyan-200"
+            >
+              {copiedHash ? (
+                <>
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+          </div>
+          <p className="mt-1.5 break-all font-mono text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+            {app.sha256}
+          </p>
+        </div>
+
+        {/* Comments & Reviews -> delivered directly to Admin Inbox */}
+        <section
+          aria-labelledby="app-feedback-heading"
+          className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-400/12"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3
+                id="app-feedback-heading"
+                className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100"
+              >
+                <MessageSquare
+                  className="h-4 w-4 text-cyan-600 dark:text-cyan-300"
+                  aria-hidden="true"
+                />
+                <span>Comments &amp; Reviews</span>
+                {reviewSummary.totalCount > 0 && (
+                  <span className="font-mono text-xs font-normal tabular-nums text-slate-500 dark:text-slate-400">
+                    ({reviewSummary.totalCount})
+                  </span>
+                )}
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                Reviews go to our admin inbox first and appear publicly once approved.
+              </p>
+            </div>
+            {reviewSummary.averageRating !== null && (
+              <div
+                className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold tabular-nums text-amber-600 dark:text-amber-300"
+                aria-label={`Average rating ${reviewSummary.averageRating} out of 5`}
+              >
+                <Star className="h-3.5 w-3.5 fill-amber-400 text-amber-400" aria-hidden="true" />
+                <span>{reviewSummary.averageRating.toFixed(1)}</span>
+                <span className="font-normal text-slate-500 dark:text-slate-400">
+                  / 5 ({reviewSummary.ratedCount})
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Approved Public Reviews List */}
+          {reviewsLoading ? (
+            <div className="mt-4 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              <span>Loading approved reviews…</span>
+            </div>
+          ) : publicReviews.length > 0 ? (
+            <ul className="mt-4 space-y-2.5" aria-label="Approved user reviews">
+              {publicReviews.map((rev) => (
+                <li
+                  key={rev.id}
+                  className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-400/12 dark:bg-[#090d1c]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        {rev.authorName}
+                      </span>
+                      {rev.appVersion && (
+                        <span className="font-mono text-[11px] text-slate-500">
+                          {rev.appVersion}
+                        </span>
+                      )}
+                      {typeof rev.rating === 'number' && (
+                        <span
+                          className="inline-flex items-center gap-0.5 text-amber-500"
+                          aria-label={`${rev.rating} out of 5 stars`}
+                        >
+                          {[1, 2, 3, 4, 5].map((n) => (
+                            <Star
+                              key={n}
+                              className={`h-3 w-3 ${
+                                n <= rev.rating!
+                                  ? 'fill-amber-400 text-amber-400'
+                                  : 'text-slate-300 dark:text-slate-700'
+                              }`}
+                              aria-hidden="true"
+                            />
+                          ))}
+                        </span>
+                      )}
+                    </div>
+                    <time
+                      dateTime={rev.createdAt}
+                      className="font-mono text-[11px] tabular-nums text-slate-500"
+                    >
+                      {formatReleaseDate(rev.createdAt.slice(0, 10))}
+                    </time>
+                  </div>
+                  <p className="mt-2 whitespace-pre-wrap text-xs leading-relaxed text-slate-700 dark:text-slate-300">
+                    {rev.comment}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+              No public reviews yet — be the first to share feedback below.
+            </p>
+          )}
+
+          {feedbackReceipt ? (
+            <div
+              role="status"
+              className="mt-4 rounded-xl border border-cyan-500/35 bg-cyan-50 p-4 dark:border-cyan-400/30 dark:bg-cyan-400/8"
+            >
+              <div className="flex items-start gap-3">
+                <CheckCircle2
+                  className="mt-0.5 h-5 w-5 shrink-0 text-cyan-700 dark:text-cyan-300"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Thank you! Your feedback has been sent.
+                  </p>
+                  <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
+                    Reference ID:{' '}
+                    <span className="font-mono font-semibold text-cyan-700 dark:text-cyan-300">
+                      {feedbackReceipt}
+                    </span>{' '}
+                    · Delivered to our admin inbox. Approved reviews appear publicly here.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setFeedbackReceipt(null)}
+                    className="mt-3 text-xs font-medium text-cyan-700 underline-offset-4 hover:text-cyan-800 hover:underline cursor-pointer dark:text-cyan-300 dark:hover:text-cyan-200"
+                  >
+                    Write another comment
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <form onSubmit={handleSubmitFeedback} noValidate className="mt-4 space-y-3.5">
+              {/* Hidden honeypot for automated spam bots */}
+              <div className="sr-only" aria-hidden="true">
+                <label htmlFor="feedback-website">Website</label>
+                <input
+                  id="feedback-website"
+                  type="text"
+                  tabIndex={-1}
+                  autoComplete="off"
+                  value={honeypot}
+                  onChange={(e) => setHoneypot(e.target.value)}
+                />
+              </div>
+
+              {/* Optional star rating */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Rating (optional)
+                </span>
+                <div className="flex items-center gap-1" role="group" aria-label="App star rating">
+                  {[1, 2, 3, 4, 5].map((star) => {
+                    const active = star <= rating;
+                    return (
+                      <button
+                        key={star}
+                        type="button"
+                        aria-label={`Rate ${star} ${star === 1 ? 'star' : 'stars'}`}
+                        aria-pressed={rating === star}
+                        onClick={() => setRating((prev) => (prev === star ? 0 : star))}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-amber-500 cursor-pointer dark:text-slate-500 dark:hover:bg-slate-400/10 dark:hover:text-amber-300"
+                      >
+                        <Star
+                          className={`h-4 w-4 ${
+                            active
+                              ? 'fill-amber-400 text-amber-400'
+                              : 'text-slate-400 dark:text-slate-500'
+                          }`}
+                          aria-hidden="true"
+                        />
+                      </button>
+                    );
+                  })}
+                  {rating > 0 && (
+                    <span className="ml-1.5 font-mono text-xs tabular-nums text-amber-600 dark:text-amber-300">
+                      {rating}/5
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Optional Name & Email */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="feedback-name" className="sr-only">
+                    Your name (optional)
+                  </label>
+                  <input
+                    id="feedback-name"
+                    type="text"
+                    maxLength={FEEDBACK_MAX_NAME}
+                    value={reviewerName}
+                    onChange={(e) => setReviewerName(e.target.value)}
+                    placeholder="Your name (optional)"
+                    className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-slate-50 px-3.5 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:bg-white focus:outline-none dark:border-slate-400/18 dark:bg-[#090d1c] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-cyan-400/60 dark:focus:bg-[#090d1c]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="feedback-email" className="sr-only">
+                    Email for a reply (optional)
+                  </label>
+                  <input
+                    id="feedback-email"
+                    type="email"
+                    maxLength={FEEDBACK_MAX_EMAIL}
+                    value={reviewerEmail}
+                    onChange={(e) => setReviewerEmail(e.target.value)}
+                    placeholder="Email for reply (optional)"
+                    className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-slate-50 px-3.5 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:bg-white focus:outline-none dark:border-slate-400/18 dark:bg-[#090d1c] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-cyan-400/60 dark:focus:bg-[#090d1c]"
+                  />
+                </div>
+              </div>
+
+              {/* Character-limited Comment Textarea */}
+              <div>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="feedback-comment"
+                    className="text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Your comment or review
+                  </label>
+                  <span
+                    aria-live="polite"
+                    className={`font-mono text-[11px] tabular-nums ${
+                      remainingChars <= 50
+                        ? 'text-orange-700 dark:text-orange-300'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {comment.length} / {FEEDBACK_MAX_CHARS}
+                  </span>
+                </div>
+                <textarea
+                  id="feedback-comment"
+                  rows={3}
+                  maxLength={FEEDBACK_MAX_CHARS}
+                  value={comment}
+                  onChange={(e) => {
+                    setComment(e.target.value.slice(0, FEEDBACK_MAX_CHARS));
+                    if (feedbackError) setFeedbackError(null);
+                  }}
+                  placeholder={`Write your feedback, bug report, or review for ${app.name}…`}
+                  className="w-full resize-y rounded-lg border border-slate-300 bg-slate-50 px-3.5 py-2.5 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:bg-white focus:outline-none dark:border-slate-400/18 dark:bg-[#090d1c] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-cyan-400/60 dark:focus:bg-[#090d1c]"
+                />
+              </div>
+
+              {feedbackError && (
+                <p
+                  role="alert"
+                  className="rounded-lg border border-orange-300 bg-orange-50 px-3.5 py-2 text-xs text-orange-800 dark:border-orange-400/35 dark:bg-orange-500/10 dark:text-orange-200"
+                >
+                  {feedbackError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-[11px] text-slate-500">
+                  {remainingChars} characters remaining
+                </span>
+                <button
+                  type="submit"
+                  disabled={feedbackSubmitting}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-cyan-600 px-5 py-2 text-xs font-semibold text-white transition-colors hover:bg-cyan-700 disabled:opacity-60 whitespace-nowrap cursor-pointer dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300"
+                >
+                  {feedbackSubmitting ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>{feedbackSubmitting ? 'Submitting…' : 'Submit'}</span>
+                </button>
+              </div>
+            </form>
+          )}
+        </section>
+
+        {/* Semantic Similar Apps powered by Gemini Embedding 2 */}
+        <div className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-400/12">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Similar releases
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Ranked by multimodal cosine similarity across descriptions and icons.
+              </p>
+            </div>
+            {!similar && (
+              <button
+                type="button"
+                onClick={handleFindSimilar}
+                disabled={similarLoading}
+                className="inline-flex min-h-[38px] items-center gap-2 rounded-lg border border-violet-300 bg-violet-50 px-3.5 py-1.5 text-xs font-medium text-violet-800 transition-colors hover:bg-violet-100 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer dark:border-violet-400/35 dark:bg-violet-500/12 dark:text-violet-200 dark:hover:bg-violet-500/20"
+              >
+                {similarLoading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Network className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{similarLoading ? 'Matching…' : 'Find similar'}</span>
+              </button>
+            )}
+          </div>
+
+          {similarError && (
+            <p className="mt-3 rounded-lg border border-orange-300 bg-orange-50 px-3.5 py-2.5 text-xs text-orange-800 dark:border-orange-400/30 dark:bg-orange-500/10 dark:text-orange-200">
+              {similarError}
+            </p>
+          )}
+
+          {similar && similar.length > 0 && (
+            <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              {similar.map((m) => (
+                <button
+                  key={m.appId}
+                  type="button"
+                  onClick={() => onSelectApp(m.app)}
+                  className="flex items-center gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-left transition-colors hover:border-violet-400 hover:bg-white cursor-pointer dark:border-slate-400/14 dark:bg-[#121831] dark:hover:border-violet-400/40"
+                >
+                  <AppIcon
+                    name={m.app.name}
+                    iconUrl={m.app.iconUrl}
+                    accentColor={m.app.accentColor}
+                    cropScale={m.app.iconCropScale}
+                    sizeClass="h-10 w-10"
+                    radiusClass="rounded-[10px]"
+                    textSizeClass="text-xs"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      {m.app.name}
+                    </p>
+                    <p className="truncate font-mono text-[11px] tabular-nums text-violet-700 dark:text-violet-300">
+                      {Math.round(m.score * 100)}% match
+                    </p>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Fullscreen Screenshot Lightbox */}
+      {lightboxIdx !== null && safeScreenshots[lightboxIdx] && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/90 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${app.name} screenshot viewer`}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setLightboxIdx(null);
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxIdx(null)}
+            aria-label="Close screenshot viewer"
+            className="absolute right-4 top-4 inline-flex h-10 w-10 items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20 cursor-pointer"
+          >
+            <X className="h-5 w-5" aria-hidden="true" />
+          </button>
+
+          {safeScreenshots.length > 1 && (
+            <button
+              type="button"
+              onClick={() =>
+                setLightboxIdx(
+                  (lightboxIdx - 1 + safeScreenshots.length) % safeScreenshots.length,
+                )
+              }
+              aria-label="Previous screenshot"
+              className="absolute left-4 top-1/2 -translate-y-1/2 inline-flex h-10 w-10 items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20 cursor-pointer"
+            >
+              <ChevronLeft className="h-5 w-5" aria-hidden="true" />
+            </button>
+          )}
+
+          <figure className="flex max-h-[86vh] max-w-[90vw] flex-col items-center">
+            <img
+              src={safeScreenshots[lightboxIdx]}
+              alt={`${app.name} screenshot ${lightboxIdx + 1}`}
+              className="max-h-[80vh] max-w-full rounded-xl border border-white/15 object-contain shadow-2xl"
+            />
+            <figcaption className="mt-3 font-mono text-xs tabular-nums text-slate-300">
+              {lightboxIdx + 1} / {safeScreenshots.length}
+            </figcaption>
+          </figure>
+
+          {safeScreenshots.length > 1 && (
+            <button
+              type="button"
+              onClick={() => setLightboxIdx((lightboxIdx + 1) % safeScreenshots.length)}
+              aria-label="Next screenshot"
+              className="absolute right-4 top-1/2 -translate-y-1/2 inline-flex h-10 w-10 items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20 cursor-pointer"
+            >
+              <ChevronRight className="h-5 w-5" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,1888 @@
+import 'dotenv/config';
+import express, { type Request, type Response, type NextFunction } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import multer from 'multer';
+import { GoogleGenAI } from '@google/genai';
+import { SEED_APPS } from './src/data/seedApps.ts';
+import { CYBER_SERVICES } from './src/data/cyberServices.ts';
+import {
+  buildApkDownloadFilename,
+  formatFileSize,
+  isSafeIconUrl,
+  isValidApkFilename,
+  isValidCategory,
+  normalizeVersion,
+  slugifyAppName,
+  validateAppForm,
+} from './src/utils/apkHelpers.ts';
+import { buildAppEmbeddingText, rankBySimilarity } from './src/utils/similarity.ts';
+import { validateAppFeedback } from './src/utils/feedbackHelpers.ts';
+import {
+  MAX_SCREENSHOTS,
+  MAX_SCREENSHOT_BYTES,
+  filterPublicReviewsForApp,
+  reconcileKeptScreenshots,
+  summarizeReviewRatings,
+} from './src/utils/reviewHelpers.ts';
+import { buildSampleApkBuffer } from './src/server/apkZip.ts';
+import {
+  DEFAULT_CONTACT_SETTINGS,
+  DEFAULT_STAGE_3D_SETTINGS,
+  type AccentColor,
+  type AppRelease,
+  type CameraPreset,
+  type ChassisFinish,
+  type InquiryContactMethod,
+  type InquiryStatus,
+  type InquiryUrgency,
+  type ServiceInquiry,
+  type SiteContactSettings,
+  type Stage3DSettings,
+} from './src/types.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+const DATA_DIR = path.resolve(__dirname, 'data');
+const STORAGE_DIR = path.resolve(__dirname, 'storage');
+const APKS_DIR = path.resolve(STORAGE_DIR, 'apks');
+const ICONS_DIR = path.resolve(STORAGE_DIR, 'icons');
+const SCREENSHOTS_DIR = path.resolve(STORAGE_DIR, 'screenshots');
+const ASSETS_IMAGES_DIR = path.resolve(__dirname, 'src', 'assets', 'images');
+const DIST_IMAGES_DIR = path.resolve(__dirname, 'dist', 'src', 'assets', 'images');
+const CATALOG_FILE = path.resolve(DATA_DIR, 'catalog.json');
+const ADMIN_AUTH_FILE = path.resolve(DATA_DIR, 'admin-auth.json');
+const SETTINGS_FILE = path.resolve(DATA_DIR, 'site-settings.json');
+const STAGE_3D_FILE = path.resolve(DATA_DIR, 'stage-3d.json');
+const INQUIRIES_FILE = path.resolve(DATA_DIR, 'inquiries.json');
+const FIREBASE_CONFIG_FILE = path.resolve(__dirname, 'firebase-applet-config.json');
+
+const BOOTSTRAP_ADMIN_USERNAME = (
+  process.env.ADMIN_USERNAME ||
+  process.env.ADMIN_EMAIL ||
+  'zenthionix'
+)
+  .trim()
+  .toLowerCase();
+
+const USERNAME_RE = /^[a-zA-Z0-9._-]{3,32}$/;
+const APK_MIME = 'application/vnd.android.package-archive';
+const MAX_APK_BYTES = 250 * 1024 * 1024; // 250 MB
+const MAX_ICON_BYTES = 5 * 1024 * 1024; // 5 MB
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const SAFE_BASENAME_RE = /^[a-zA-Z0-9._-]+$/;
+
+// Ensure directories exist
+for (const dir of [DATA_DIR, STORAGE_DIR, APKS_DIR, ICONS_DIR, SCREENSHOTS_DIR]) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+// Read Firebase projectId for ID token verification if provisioned
+let firebaseProjectId = '';
+try {
+  if (fs.existsSync(FIREBASE_CONFIG_FILE)) {
+    const raw = JSON.parse(fs.readFileSync(FIREBASE_CONFIG_FILE, 'utf8'));
+    if (typeof raw?.projectId === 'string') {
+      firebaseProjectId = raw.projectId;
+    }
+  }
+} catch {
+  firebaseProjectId = '';
+}
+
+// Ephemeral HMAC key fallback when SESSION_SECRET is unset
+const SESSION_SECRET = process.env.SESSION_SECRET
+  ? Buffer.from(process.env.SESSION_SECRET, 'utf8')
+  : crypto.randomBytes(32);
+
+interface StoredAdminAuth {
+  username: string;
+  salt: string;
+  hash: string;
+  claimedAt: string;
+}
+
+interface ActiveSession {
+  username: string;
+  expiresAt: number;
+}
+
+const activeSessions = new Map<string, ActiveSession>();
+
+// Lightweight IP rate limiter for auth routes
+const authAttempts = new Map<string, { count: number; resetAt: number }>();
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_MAX_ATTEMPTS = 20;
+
+function checkAuthRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const entry = authAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    authAttempts.set(ip, { count: 1, resetAt: now + AUTH_WINDOW_MS });
+    return true;
+  }
+  if (entry.count >= AUTH_MAX_ATTEMPTS) return false;
+  entry.count += 1;
+  return true;
+}
+
+function constantTimeStringEqual(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const digestB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+function hashPassword(password: string, saltHex?: string): { salt: string; hash: string } {
+  const salt = saltHex || crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return { salt, hash: derived };
+}
+
+function verifyPassword(password: string, stored: StoredAdminAuth): boolean {
+  const derived = crypto.scryptSync(password, stored.salt, 64);
+  const expected = Buffer.from(stored.hash, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function readStoredAdminAuth(): StoredAdminAuth | null {
+  try {
+    if (!fs.existsSync(ADMIN_AUTH_FILE)) return null;
+    const data = JSON.parse(fs.readFileSync(ADMIN_AUTH_FILE, 'utf8'));
+    const rawUser =
+      typeof data?.username === 'string'
+        ? data.username
+        : typeof data?.email === 'string'
+          ? data.email
+          : '';
+    if (
+      data &&
+      rawUser &&
+      typeof data.salt === 'string' &&
+      typeof data.hash === 'string'
+    ) {
+      return {
+        username: rawUser,
+        salt: data.salt,
+        hash: data.hash,
+        claimedAt: typeof data.claimedAt === 'string' ? data.claimedAt : '',
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function isEnvAdminConfigured(): boolean {
+  return Boolean(process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim().length > 0);
+}
+
+function mintSessionToken(username: string): string {
+  const id = crypto.randomBytes(24).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(id).digest('base64url');
+  const token = `${id}.${sig}`;
+  activeSessions.set(token, { username, expiresAt: Date.now() + SESSION_TTL_MS });
+  return token;
+}
+
+function verifyServerSessionToken(token: string): ActiveSession | null {
+  if (!token || !token.includes('.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [id, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(id).digest('base64url');
+  if (!constantTimeStringEqual(sig, expectedSig)) return null;
+  const session = activeSessions.get(token);
+  if (!session) return null;
+  if (session.expiresAt <= Date.now()) {
+    activeSessions.delete(token);
+    return null;
+  }
+  return session;
+}
+
+interface AuthenticatedRequest extends Request {
+  adminUsername?: string;
+  authProvider?: 'server';
+}
+
+function resolveAdminAuth(
+  req: Request,
+): { username: string; provider: 'server' } | null {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return null;
+  const token = header.slice('Bearer '.length).trim();
+  if (!token) return null;
+
+  const serverSession = verifyServerSessionToken(token);
+  if (serverSession) {
+    return { username: serverSession.username, provider: 'server' };
+  }
+
+  return null;
+}
+
+function requireAdmin(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction,
+): void {
+  const authResult = resolveAdminAuth(req);
+  if (!authResult) {
+    res.status(401).json({ error: 'Admin authentication required.' });
+    return;
+  }
+  req.adminUsername = authResult.username;
+  req.authProvider = authResult.provider;
+  next();
+}
+
+// Persistent catalog storage (seeded once with realistic ZenthioniX apps including FaizoWorld)
+function loadCatalog(): AppRelease[] {
+  try {
+    if (fs.existsSync(CATALOG_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(CATALOG_FILE, 'utf8'));
+      if (Array.isArray(parsed)) {
+        return parsed as AppRelease[];
+      }
+    }
+  } catch (err) {
+    console.error('Failed to read catalog.json, initializing seed catalog:', err);
+  }
+  const initial = SEED_APPS.map((item) => ({ ...item }));
+  saveCatalog(initial);
+  return initial;
+}
+
+function saveCatalog(apps: AppRelease[]): void {
+  const tmpFile = `${CATALOG_FILE}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(apps, null, 2), 'utf8');
+  fs.renameSync(tmpFile, CATALOG_FILE);
+}
+
+// Path confinement helper
+function resolveConfinedPath(baseDir: string, unsafeFilename: string): string | null {
+  const base = path.basename(unsafeFilename);
+  if (!base || !SAFE_BASENAME_RE.test(base)) return null;
+  const resolved = path.resolve(baseDir, base);
+  if (!resolved.startsWith(baseDir + path.sep)) return null;
+  return resolved;
+}
+
+// Inspect magic bytes for uploaded images (PNG, JPEG, WebP)
+function detectImageMime(buf: Buffer): 'image/png' | 'image/jpeg' | 'image/webp' | null {
+  if (buf.length < 12) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return 'image/png';
+  }
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
+
+function extensionForImageMime(mime: 'image/png' | 'image/jpeg' | 'image/webp'): string {
+  if (mime === 'image/png') return '.png';
+  if (mime === 'image/webp') return '.webp';
+  return '.jpg';
+}
+
+function computeFileSha256(filePath: string): string {
+  const hash = crypto.createHash('sha256');
+  const data = fs.readFileSync(filePath);
+  hash.update(data);
+  return hash.digest('hex');
+}
+
+function safeUnlink(baseDir: string, filename: string): void {
+  const target = resolveConfinedPath(baseDir, filename);
+  if (target && fs.existsSync(target)) {
+    try {
+      fs.unlinkSync(target);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
+// Multer setup (temp storage inside storage/apks or memory for small search images)
+const uploadDisk = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      cb(null, STORAGE_DIR);
+    },
+    filename: (_req, _file, cb) => {
+      cb(null, `tmp-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`);
+    },
+  }),
+  limits: {
+    fileSize: MAX_APK_BYTES,
+    files: 2 + MAX_SCREENSHOTS,
+  },
+});
+
+const uploadSearchImage = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 4 * 1024 * 1024,
+    files: 1,
+  },
+});
+
+function cleanupTempFiles(files?: Record<string, Express.Multer.File[]>): void {
+  if (!files) return;
+  for (const list of Object.values(files)) {
+    for (const f of list) {
+      if (f.path && fs.existsSync(f.path)) {
+        try {
+          fs.unlinkSync(f.path);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+}
+
+// Server-side Gemini client for gemini-embedding-2
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || !apiKey.trim()) {
+    throw new Error(
+      'GEMINI_API_KEY is not configured. Add it in Settings > Secrets to enable Smart Search.',
+    );
+  }
+  return new GoogleGenAI({
+    apiKey: apiKey.trim(),
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+// Normalize / combine one or more returned embedding vectors into a single unit vector
+function extractNormalizedVector(
+  embeddings: Array<{ values?: number[] }> | undefined,
+): number[] {
+  if (!embeddings || embeddings.length === 0) {
+    throw new Error('Embedding response was empty.');
+  }
+  const valid = embeddings
+    .map((e) => e.values)
+    .filter((v): v is number[] => Array.isArray(v) && v.length > 0);
+  if (valid.length === 0) {
+    throw new Error('Embedding response did not contain numeric vectors.');
+  }
+  const dim = valid[0].length;
+  const combined = new Array<number>(dim).fill(0);
+  for (const vec of valid) {
+    if (vec.length !== dim) continue;
+    for (let i = 0; i < dim; i++) {
+      combined[i] += vec[i];
+    }
+  }
+  let normSq = 0;
+  for (let i = 0; i < dim; i++) {
+    normSq += combined[i] * combined[i];
+  }
+  const norm = Math.sqrt(normSq);
+  if (norm > 0) {
+    for (let i = 0; i < dim; i++) {
+      combined[i] /= norm;
+    }
+  }
+  return combined;
+}
+
+// Read an app's icon bytes safely for multimodal gemini-embedding-2 indexing
+function readAppIconForEmbedding(
+  iconUrl: string,
+): { data: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' } | null {
+  if (!iconUrl || !isSafeIconUrl(iconUrl)) return null;
+  let resolved: string | null = null;
+  if (iconUrl.startsWith('/src/assets/images/')) {
+    const filename = iconUrl.slice('/src/assets/images/'.length);
+    resolved =
+      resolveConfinedPath(ASSETS_IMAGES_DIR, filename) ||
+      resolveConfinedPath(DIST_IMAGES_DIR, filename);
+    if (resolved && !fs.existsSync(resolved)) {
+      resolved = resolveConfinedPath(DIST_IMAGES_DIR, filename);
+    }
+  } else if (iconUrl.startsWith('/api/icons/')) {
+    const filename = iconUrl.slice('/api/icons/'.length);
+    resolved = resolveConfinedPath(ICONS_DIR, filename);
+  }
+  if (!resolved || !fs.existsSync(resolved)) return null;
+  try {
+    const stats = fs.statSync(resolved);
+    if (stats.size > 2 * 1024 * 1024) return null;
+    const buf = fs.readFileSync(resolved);
+    const mimeType = detectImageMime(buf);
+    if (!mimeType) return null;
+    return { data: buf.toString('base64'), mimeType };
+  } catch {
+    return null;
+  }
+}
+
+// In-memory embedding cache keyed by appId
+const embeddingCache = new Map<string, { fingerprint: string; vector: number[] }>();
+
+async function embedMultimodalContent(
+  ai: GoogleGenAI,
+  text?: string,
+  image?: { data: string; mimeType: string } | null,
+): Promise<number[]> {
+  const parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [];
+  if (text && text.trim().length > 0) {
+    parts.push({ text: text.trim() });
+  }
+  if (image) {
+    parts.push({
+      inlineData: {
+        data: image.data,
+        mimeType: image.mimeType,
+      },
+    });
+  }
+  if (parts.length === 0) {
+    throw new Error('Provide a text query or an image to compute embeddings.');
+  }
+
+  const result = await ai.models.embedContent({
+    model: 'gemini-embedding-2',
+    contents: { parts },
+  });
+
+  return extractNormalizedVector(result.embeddings);
+}
+
+async function getAppEmbedding(ai: GoogleGenAI, app: AppRelease): Promise<number[]> {
+  const fingerprint = `${app.updatedAt}|${app.name}|${app.version}|${app.category}|${app.description}|${app.iconUrl}`;
+  const cached = embeddingCache.get(app.id);
+  if (cached && cached.fingerprint === fingerprint) {
+    return cached.vector;
+  }
+
+  const text = buildAppEmbeddingText(app);
+  const iconData = readAppIconForEmbedding(app.iconUrl);
+  const vector = await embedMultimodalContent(ai, text, iconData);
+  embeddingCache.set(app.id, { fingerprint, vector });
+  return vector;
+}
+
+function formatGeminiError(err: unknown): { status: number; message: string } {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (raw.includes('GEMINI_API_KEY is not configured')) {
+    return { status: 503, message: raw };
+  }
+  if (raw.includes('403') || raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID')) {
+    return {
+      status: 403,
+      message: 'Gemini API key was rejected. Please verify your key in Settings > Secrets.',
+    };
+  }
+  if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) {
+    return {
+      status: 429,
+      message: 'Embedding quota temporarily exceeded. Please retry shortly or check your API tier in Settings > Secrets.',
+    };
+  }
+  if (raw.includes('404') || raw.includes('NOT_FOUND')) {
+    return {
+      status: 404,
+      message: 'The gemini-embedding-2 model returned not found for this API key.',
+    };
+  }
+  return { status: 502, message: `Smart search error: ${raw}` };
+}
+
+function sanitizeAccent(raw: unknown): AccentColor {
+  if (raw === 'cyan' || raw === 'violet' || raw === 'orange') return raw;
+  return 'cyan';
+}
+
+function parseBool(raw: unknown, fallback: boolean): boolean {
+  if (typeof raw === 'boolean') return raw;
+  if (raw === 'true' || raw === '1') return true;
+  if (raw === 'false' || raw === '0') return false;
+  return fallback;
+}
+
+async function createServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '2mb' }));
+
+  // Basic security headers (never block iframe embedding via X-Frame-Options)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // Initialize catalog once at startup
+  loadCatalog();
+
+  // ---------------- AUTH ROUTES ----------------
+
+  app.get('/api/auth/status', (req, res) => {
+    const envManaged = isEnvAdminConfigured();
+    const stored = readStoredAdminAuth();
+    const configured = envManaged || Boolean(stored);
+    const current = resolveAdminAuth(req);
+    res.json({
+      configured,
+      needsSetup: !configured,
+      envManaged,
+      authenticated: Boolean(current),
+      username: current?.username || null,
+      authProvider: current?.provider || null,
+    });
+  });
+
+  // One-time first-run admin setup when ADMIN_PASSWORD env var is unset and unclaimed
+  app.post('/api/auth/setup', (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (!checkAuthRateLimit(ip)) {
+      res.status(429).json({ error: 'Too many authentication attempts. Try again later.' });
+      return;
+    }
+
+    if (isEnvAdminConfigured() || readStoredAdminAuth()) {
+      res.status(409).json({
+        error: 'Admin account is already configured. Public sign-up is disabled.',
+      });
+      return;
+    }
+
+    const username =
+      typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!USERNAME_RE.test(username)) {
+      res.status(400).json({
+        error: 'Username must be 3–32 characters using letters, numbers, dots, hyphens, or underscores.',
+      });
+      return;
+    }
+    if (password.length < 8 || password.length > 128) {
+      res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+      return;
+    }
+
+    const { salt, hash } = hashPassword(password);
+    const record: StoredAdminAuth = {
+      username,
+      salt,
+      hash,
+      claimedAt: new Date().toISOString(),
+    };
+
+    try {
+      // Atomic exclusive create (`wx`) prevents race-condition double claims
+      fs.writeFileSync(ADMIN_AUTH_FILE, JSON.stringify(record, null, 2), {
+        encoding: 'utf8',
+        flag: 'wx',
+        mode: 0o600,
+      });
+    } catch {
+      res.status(409).json({
+        error: 'Admin account was already configured. Please sign in.',
+      });
+      return;
+    }
+
+    const token = mintSessionToken(username);
+    res.status(201).json({ token, username, authProvider: 'server' });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (!checkAuthRateLimit(ip)) {
+      res.status(429).json({ error: 'Too many login attempts. Please wait and try again.' });
+      return;
+    }
+
+    const username =
+      typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!username || !password) {
+      res.status(400).json({ error: 'Username and password are required.' });
+      return;
+    }
+
+    // process.env.ADMIN_PASSWORD always overrides claimed fallback hash
+    if (isEnvAdminConfigured()) {
+      const envPassword = process.env.ADMIN_PASSWORD!.trim();
+      const userOk = constantTimeStringEqual(username, BOOTSTRAP_ADMIN_USERNAME);
+      const passOk = constantTimeStringEqual(password, envPassword);
+      if (!userOk || !passOk) {
+        res.status(401).json({ error: 'Invalid admin username or password.' });
+        return;
+      }
+      const token = mintSessionToken(BOOTSTRAP_ADMIN_USERNAME);
+      res.json({ token, username: BOOTSTRAP_ADMIN_USERNAME, authProvider: 'server' });
+      return;
+    }
+
+    const stored = readStoredAdminAuth();
+    if (!stored) {
+      res.status(409).json({
+        error: 'No admin account has been set up yet. Complete the first-run setup above.',
+      });
+      return;
+    }
+
+    const userOk = constantTimeStringEqual(username, stored.username.toLowerCase());
+    const passOk = verifyPassword(password, stored);
+    if (!userOk || !passOk) {
+      res.status(401).json({ error: 'Invalid admin username or password.' });
+      return;
+    }
+
+    const token = mintSessionToken(stored.username);
+    res.json({ token, username: stored.username, authProvider: 'server' });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const header = req.headers.authorization;
+    if (header && header.startsWith('Bearer ')) {
+      const token = header.slice('Bearer '.length).trim();
+      activeSessions.delete(token);
+    }
+    res.json({ ok: true });
+  });
+
+  // ---------------- PUBLIC CATALOG & FILE ROUTES ----------------
+
+  app.get('/api/apps', (_req, res) => {
+    const apps = loadCatalog().filter((a) => a.published);
+    res.json({ apps });
+  });
+
+  app.get('/api/apps/:id', (req, res) => {
+    const id = req.params.id;
+    const found = loadCatalog().find((a) => (a.id === id || a.slug === id) && a.published);
+    if (!found) {
+      res.status(404).json({ error: 'App not found.' });
+      return;
+    }
+    res.json({ app: found });
+  });
+
+  // Serve uploaded icons safely with confined path check
+  app.get('/api/icons/:filename', (req, res) => {
+    const filename = req.params.filename;
+    const resolved = resolveConfinedPath(ICONS_DIR, filename);
+    if (!resolved || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Icon not found.' });
+      return;
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    const mime =
+      ext === '.png'
+        ? 'image/png'
+        : ext === '.webp'
+          ? 'image/webp'
+          : ext === '.jpg' || ext === '.jpeg'
+            ? 'image/jpeg'
+            : null;
+    if (!mime) {
+      res.status(400).json({ error: 'Invalid icon type.' });
+      return;
+    }
+    res.setHeader('Content-Type', mime);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    fs.createReadStream(resolved).pipe(res);
+  });
+
+  // Serve uploaded app screenshots safely with confined path check
+  app.get('/api/screenshots/:filename', (req, res) => {
+    const filename = req.params.filename;
+    const resolved = resolveConfinedPath(SCREENSHOTS_DIR, filename);
+    if (!resolved || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Screenshot not found.' });
+      return;
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    const mime =
+      ext === '.png'
+        ? 'image/png'
+        : ext === '.webp'
+          ? 'image/webp'
+          : ext === '.jpg' || ext === '.jpeg'
+            ? 'image/jpeg'
+            : null;
+    if (!mime) {
+      res.status(400).json({ error: 'Invalid screenshot type.' });
+      return;
+    }
+    res.setHeader('Content-Type', mime);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    fs.createReadStream(resolved).pipe(res);
+  });
+
+  // Direct APK file download with proper Android MIME type & Content-Disposition
+  app.get('/api/apks/:id/download', async (req, res) => {
+    const id = req.params.id;
+    const apps = loadCatalog();
+    const index = apps.findIndex((a) => a.id === id || a.slug === id);
+    if (index === -1) {
+      res.status(404).json({ error: 'APK release not found.' });
+      return;
+    }
+
+    const appRecord = apps[index];
+    if (!appRecord.published) {
+      const admin = await resolveAdminAuth(req);
+      if (!admin) {
+        res.status(404).json({ error: 'APK release not found.' });
+        return;
+      }
+    }
+
+    const cleanDownloadName = buildApkDownloadFilename(appRecord.name, appRecord.version);
+
+    // Increment persistent download counter
+    apps[index] = {
+      ...appRecord,
+      downloads: (Number(appRecord.downloads) || 0) + 1,
+    };
+    saveCatalog(apps);
+
+    res.setHeader('Content-Type', APK_MIME);
+    res.setHeader('Content-Disposition', `attachment; filename="${cleanDownloadName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+
+    // Serve real uploaded APK binary if present in storage/apks
+    const storedPath = resolveConfinedPath(APKS_DIR, appRecord.apkFileName);
+    if (storedPath && fs.existsSync(storedPath)) {
+      const stat = fs.statSync(storedPath);
+      res.setHeader('Content-Length', String(stat.size));
+      fs.createReadStream(storedPath).pipe(res);
+      return;
+    }
+
+    // Otherwise serve a spec-compliant PKZIP sample APK archive immediately
+    const sampleBuf = buildSampleApkBuffer({
+      name: appRecord.name,
+      packageId: appRecord.packageId,
+      version: appRecord.version,
+      category: appRecord.category,
+      releaseDate: appRecord.releaseDate,
+      minAndroid: appRecord.minAndroid,
+      description: appRecord.description,
+      releaseNotes: appRecord.releaseNotes,
+    });
+    res.setHeader('Content-Length', String(sampleBuf.length));
+    res.end(sampleBuf);
+  });
+
+  // ---------------- GEMINI EMBEDDING 2 SMART SEARCH ----------------
+
+  app.post(
+    '/api/search/semantic',
+    uploadSearchImage.single('image'),
+    async (req: Request, res: Response) => {
+      try {
+        const queryText =
+          typeof req.body?.query === 'string' ? req.body.query.trim().slice(0, 400) : '';
+        const categoryFilter =
+          typeof req.body?.category === 'string' ? req.body.category.trim() : 'All';
+
+        let imagePayload: { data: string; mimeType: string } | null = null;
+        if (req.file) {
+          const detected = detectImageMime(req.file.buffer);
+          if (!detected) {
+            res.status(400).json({
+              error: 'Unsupported image format. Upload a PNG, JPEG, or WebP screenshot/icon.',
+            });
+            return;
+          }
+          imagePayload = {
+            data: req.file.buffer.toString('base64'),
+            mimeType: detected,
+          };
+        }
+
+        if (!queryText && !imagePayload) {
+          res.status(400).json({ error: 'Enter a search query or upload an image to match apps.' });
+          return;
+        }
+
+        const ai = getGeminiClient();
+        const publishedApps = loadCatalog().filter((a) => {
+          if (!a.published) return false;
+          if (categoryFilter && categoryFilter !== 'All' && a.category !== categoryFilter) {
+            return false;
+          }
+          return true;
+        });
+
+        if (publishedApps.length === 0) {
+          res.json({
+            model: 'gemini-embedding-2',
+            mode: imagePayload && queryText ? 'multimodal' : imagePayload ? 'image' : 'text',
+            matches: [],
+          });
+          return;
+        }
+
+        const [queryVector, ...appVectors] = await Promise.all([
+          embedMultimodalContent(ai, queryText || undefined, imagePayload),
+          ...publishedApps.map((item) => getAppEmbedding(ai, item)),
+        ]);
+
+        const ranked = rankBySimilarity(
+          queryVector,
+          publishedApps.map((item, idx) => ({ item, vector: appVectors[idx] })),
+        );
+
+        res.json({
+          model: 'gemini-embedding-2',
+          mode: imagePayload && queryText ? 'multimodal' : imagePayload ? 'image' : 'text',
+          matches: ranked.map((r) => ({
+            appId: r.item.id,
+            score: Number(r.score.toFixed(4)),
+            app: r.item,
+          })),
+        });
+      } catch (err) {
+        const formatted = formatGeminiError(err);
+        res.status(formatted.status).json({ error: formatted.message });
+      }
+    },
+  );
+
+  app.get('/api/search/similar/:id', async (req: Request, res: Response) => {
+    try {
+      const targetId = req.params.id;
+      const publishedApps = loadCatalog().filter((a) => a.published);
+      const target = publishedApps.find((a) => a.id === targetId || a.slug === targetId);
+      if (!target) {
+        res.status(404).json({ error: 'App not found.' });
+        return;
+      }
+      const others = publishedApps.filter((a) => a.id !== target.id);
+      if (others.length === 0) {
+        res.json({ model: 'gemini-embedding-2', matches: [] });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      const [targetVec, ...otherVecs] = await Promise.all([
+        getAppEmbedding(ai, target),
+        ...others.map((o) => getAppEmbedding(ai, o)),
+      ]);
+
+      const ranked = rankBySimilarity(
+        targetVec,
+        others.map((item, idx) => ({ item, vector: otherVecs[idx] })),
+        { limit: 3 },
+      );
+
+      res.json({
+        model: 'gemini-embedding-2',
+        matches: ranked.map((r) => ({
+          appId: r.item.id,
+          score: Number(r.score.toFixed(4)),
+          app: r.item,
+        })),
+      });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // ---------------- PROTECTED ADMIN ROUTES ----------------
+
+  app.get('/api/admin/apps', requireAdmin, (_req, res) => {
+    res.json({ apps: loadCatalog() });
+  });
+
+  app.post(
+    '/api/apps',
+    requireAdmin,
+    uploadDisk.fields([
+      { name: 'apk', maxCount: 1 },
+      { name: 'icon', maxCount: 1 },
+      { name: 'screenshots', maxCount: MAX_SCREENSHOTS },
+    ]),
+    (req: AuthenticatedRequest, res: Response) => {
+      const files = req.files as Record<string, Express.Multer.File[]> | undefined;
+      const storedScreenshotNames: string[] = [];
+      try {
+        const apkFile = files?.apk?.[0];
+        const iconFile = files?.icon?.[0];
+        const screenshotFiles = files?.screenshots ?? [];
+
+        const name = String(req.body?.name ?? '').trim();
+        const rawVersion = String(req.body?.version ?? '').trim();
+        const category = String(req.body?.category ?? '').trim();
+        const description = String(req.body?.description ?? '').trim();
+        const releaseNotes = String(req.body?.releaseNotes ?? '').trim().slice(0, 2500);
+        const releaseDate =
+          String(req.body?.releaseDate ?? '').trim() || new Date().toISOString().slice(0, 10);
+        const minAndroid =
+          String(req.body?.minAndroid ?? 'Android 9.0+').trim().slice(0, 32) || 'Android 9.0+';
+        const rawPackageId = String(req.body?.packageId ?? '').trim();
+        const accentColor = sanitizeAccent(req.body?.accentColor);
+        const featured = parseBool(req.body?.featured, false);
+        const published = parseBool(req.body?.published, true);
+
+        const validation = validateAppForm({
+          name,
+          version: rawVersion,
+          category,
+          description,
+          releaseDate,
+          packageId: rawPackageId || undefined,
+          requireApk: true,
+          apkFilename: apkFile?.originalname ?? null,
+        });
+
+        if (!validation.valid || !apkFile) {
+          cleanupTempFiles(files);
+          res.status(400).json({
+            error: Object.values(validation.errors)[0] || 'Invalid app form submission.',
+            fieldErrors: validation.errors,
+          });
+          return;
+        }
+
+        if (!isValidCategory(category)) {
+          cleanupTempFiles(files);
+          res.status(400).json({ error: 'Invalid category.' });
+          return;
+        }
+
+        if (!isValidApkFilename(apkFile.originalname)) {
+          cleanupTempFiles(files);
+          res.status(400).json({ error: 'Only .apk Android package files are accepted.' });
+          return;
+        }
+
+        const version = normalizeVersion(rawVersion);
+        const apps = loadCatalog();
+        const baseSlug = slugifyAppName(name);
+        let slug = baseSlug;
+        let suffix = 2;
+        while (apps.some((a) => a.id === slug || a.slug === slug)) {
+          slug = `${baseSlug}-${suffix++}`;
+        }
+
+        const packageId =
+          rawPackageId || `com.zenthionix.${slug.replace(/[^a-z0-9]/g, '') || 'app'}`;
+
+        // Validate and move icon if uploaded
+        let iconUrl = '';
+        if (iconFile) {
+          if (iconFile.size > MAX_ICON_BYTES) {
+            cleanupTempFiles(files);
+            res.status(400).json({ error: 'App icon must be 5 MB or smaller.' });
+            return;
+          }
+          const iconBuf = fs.readFileSync(iconFile.path);
+          const mime = detectImageMime(iconBuf);
+          if (!mime) {
+            cleanupTempFiles(files);
+            res.status(400).json({ error: 'App icon must be a valid PNG, JPEG, or WebP image.' });
+            return;
+          }
+          const storedIconName = `${slug}-${Date.now()}${extensionForImageMime(mime)}`;
+          const iconDest = resolveConfinedPath(ICONS_DIR, storedIconName);
+          if (!iconDest) {
+            cleanupTempFiles(files);
+            res.status(400).json({ error: 'Invalid icon destination filename.' });
+            return;
+          }
+          fs.renameSync(iconFile.path, iconDest);
+          iconUrl = `/api/icons/${storedIconName}`;
+        }
+
+        // Validate and store optional app screenshots (max 6, PNG/JPEG/WebP, 5 MB each)
+        const screenshots: string[] = [];
+        for (const shot of screenshotFiles.slice(0, MAX_SCREENSHOTS)) {
+          if (shot.size > MAX_SCREENSHOT_BYTES) {
+            for (const f of storedScreenshotNames) safeUnlink(SCREENSHOTS_DIR, f);
+            cleanupTempFiles(files);
+            res.status(400).json({ error: 'Each screenshot must be 5 MB or smaller.' });
+            return;
+          }
+          const shotBuf = fs.readFileSync(shot.path);
+          const shotMime = detectImageMime(shotBuf);
+          if (!shotMime) {
+            for (const f of storedScreenshotNames) safeUnlink(SCREENSHOTS_DIR, f);
+            cleanupTempFiles(files);
+            res.status(400).json({
+              error: 'Screenshots must be valid PNG, JPEG, or WebP images.',
+            });
+            return;
+          }
+          const storedShotName = `${slug}-shot-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${extensionForImageMime(shotMime)}`;
+          const shotDest = resolveConfinedPath(SCREENSHOTS_DIR, storedShotName);
+          if (!shotDest) {
+            for (const f of storedScreenshotNames) safeUnlink(SCREENSHOTS_DIR, f);
+            cleanupTempFiles(files);
+            res.status(400).json({ error: 'Invalid screenshot destination filename.' });
+            return;
+          }
+          fs.renameSync(shot.path, shotDest);
+          storedScreenshotNames.push(storedShotName);
+          screenshots.push(`/api/screenshots/${storedShotName}`);
+        }
+
+        // Move APK into confined storage/apks
+        const downloadFileName = buildApkDownloadFilename(name, version);
+        const storedApkName = `${slug}-${Date.now()}.apk`;
+        const apkDest = resolveConfinedPath(APKS_DIR, storedApkName);
+        if (!apkDest) {
+          for (const f of storedScreenshotNames) safeUnlink(SCREENSHOTS_DIR, f);
+          cleanupTempFiles(files);
+          res.status(400).json({ error: 'Invalid APK storage filename.' });
+          return;
+        }
+        fs.renameSync(apkFile.path, apkDest);
+
+        const sha256 = computeFileSha256(apkDest);
+        const fileSizeBytes = apkFile.size;
+        const fileSizeLabel = formatFileSize(fileSizeBytes);
+        const now = new Date().toISOString();
+
+        const created: AppRelease = {
+          id: slug,
+          name,
+          slug,
+          packageId,
+          version,
+          fileSizeBytes,
+          fileSizeLabel,
+          category,
+          releaseDate,
+          minAndroid,
+          description,
+          releaseNotes,
+          iconUrl,
+          ...(screenshots.length > 0 ? { screenshots } : {}),
+          accentColor,
+          apkFileName: storedApkName,
+          downloadFileName,
+          sha256,
+          downloads: 0,
+          featured,
+          published,
+          isSampleBuild: false,
+          hasCustomApk: true,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        apps.unshift(created);
+        saveCatalog(apps);
+        embeddingCache.delete(created.id);
+
+        res.status(201).json({ app: created });
+      } catch (err) {
+        for (const f of storedScreenshotNames) safeUnlink(SCREENSHOTS_DIR, f);
+        cleanupTempFiles(files);
+        console.error('Upload app error:', err);
+        res.status(500).json({ error: 'Failed to publish app release.' });
+      }
+    },
+  );
+
+  app.put(
+    '/api/apps/:id',
+    requireAdmin,
+    uploadDisk.fields([
+      { name: 'apk', maxCount: 1 },
+      { name: 'icon', maxCount: 1 },
+      { name: 'screenshots', maxCount: MAX_SCREENSHOTS },
+    ]),
+    (req: AuthenticatedRequest, res: Response) => {
+      const files = req.files as Record<string, Express.Multer.File[]> | undefined;
+      const newlyStoredShots: string[] = [];
+      try {
+        const id = req.params.id;
+        const apps = loadCatalog();
+        const idx = apps.findIndex((a) => a.id === id);
+        if (idx === -1) {
+          cleanupTempFiles(files);
+          res.status(404).json({ error: 'App not found.' });
+          return;
+        }
+
+        const existing = apps[idx];
+        const apkFile = files?.apk?.[0];
+        const iconFile = files?.icon?.[0];
+        const screenshotFiles = files?.screenshots ?? [];
+
+        const name = String(req.body?.name ?? existing.name).trim();
+        const rawVersion = String(req.body?.version ?? existing.version).trim();
+        const category = String(req.body?.category ?? existing.category).trim();
+        const description = String(req.body?.description ?? existing.description).trim();
+        const releaseNotes = String(req.body?.releaseNotes ?? existing.releaseNotes)
+          .trim()
+          .slice(0, 2500);
+        const releaseDate = String(req.body?.releaseDate ?? existing.releaseDate).trim();
+        const minAndroid = String(req.body?.minAndroid ?? existing.minAndroid)
+          .trim()
+          .slice(0, 32);
+        const packageId = String(req.body?.packageId ?? existing.packageId).trim();
+        const accentColor =
+          req.body?.accentColor !== undefined
+            ? sanitizeAccent(req.body.accentColor)
+            : existing.accentColor;
+        const featured = parseBool(req.body?.featured, existing.featured);
+        const published = parseBool(req.body?.published, existing.published);
+        const clearIcon = parseBool(req.body?.clearIcon, false);
+
+        const validation = validateAppForm({
+          name,
+          version: rawVersion,
+          category,
+          description,
+          releaseDate,
+          packageId,
+          requireApk: false,
+          apkFilename: apkFile?.originalname ?? null,
+        });
+
+        if (!validation.valid) {
+          cleanupTempFiles(files);
+          res.status(400).json({
+            error: Object.values(validation.errors)[0] || 'Invalid app update data.',
+            fieldErrors: validation.errors,
+          });
+          return;
+        }
+
+        if (!isValidCategory(category)) {
+          cleanupTempFiles(files);
+          res.status(400).json({ error: 'Invalid category.' });
+          return;
+        }
+
+        const version = normalizeVersion(rawVersion);
+        let iconUrl = existing.iconUrl;
+        let iconCropScale = existing.iconCropScale;
+
+        if (clearIcon) {
+          if (existing.iconUrl.startsWith('/api/icons/')) {
+            safeUnlink(ICONS_DIR, existing.iconUrl.slice('/api/icons/'.length));
+          }
+          iconUrl = '';
+          iconCropScale = undefined;
+        }
+
+        if (iconFile) {
+          if (iconFile.size > MAX_ICON_BYTES) {
+            cleanupTempFiles(files);
+            res.status(400).json({ error: 'App icon must be 5 MB or smaller.' });
+            return;
+          }
+          const iconBuf = fs.readFileSync(iconFile.path);
+          const mime = detectImageMime(iconBuf);
+          if (!mime) {
+            cleanupTempFiles(files);
+            res.status(400).json({ error: 'App icon must be a valid PNG, JPEG, or WebP image.' });
+            return;
+          }
+          const storedIconName = `${existing.slug}-${Date.now()}${extensionForImageMime(mime)}`;
+          const iconDest = resolveConfinedPath(ICONS_DIR, storedIconName);
+          if (!iconDest) {
+            cleanupTempFiles(files);
+            res.status(400).json({ error: 'Invalid icon destination filename.' });
+            return;
+          }
+          fs.renameSync(iconFile.path, iconDest);
+          if (existing.iconUrl.startsWith('/api/icons/')) {
+            safeUnlink(ICONS_DIR, existing.iconUrl.slice('/api/icons/'.length));
+          }
+          iconUrl = `/api/icons/${storedIconName}`;
+          iconCropScale = undefined;
+        }
+
+        let apkFileName = existing.apkFileName;
+        let fileSizeBytes = existing.fileSizeBytes;
+        let fileSizeLabel = existing.fileSizeLabel;
+        let sha256 = existing.sha256;
+        let isSampleBuild = existing.isSampleBuild;
+        let hasCustomApk = existing.hasCustomApk;
+
+        if (apkFile) {
+          if (!isValidApkFilename(apkFile.originalname)) {
+            cleanupTempFiles(files);
+            res.status(400).json({ error: 'Only .apk Android package files are accepted.' });
+            return;
+          }
+          const newStoredApk = `${existing.slug}-${Date.now()}.apk`;
+          const apkDest = resolveConfinedPath(APKS_DIR, newStoredApk);
+          if (!apkDest) {
+            cleanupTempFiles(files);
+            res.status(400).json({ error: 'Invalid APK destination filename.' });
+            return;
+          }
+          fs.renameSync(apkFile.path, apkDest);
+          if (existing.hasCustomApk) {
+            safeUnlink(APKS_DIR, existing.apkFileName);
+          }
+          apkFileName = newStoredApk;
+          fileSizeBytes = apkFile.size;
+          fileSizeLabel = formatFileSize(fileSizeBytes);
+          sha256 = computeFileSha256(apkDest);
+          isSampleBuild = false;
+          hasCustomApk = true;
+        }
+
+        // Reconcile existing screenshots (strictly intersected with this app's owned URLs)
+        let parsedKeep: unknown = undefined;
+        if (typeof req.body?.keepScreenshots === 'string' && req.body.keepScreenshots.trim()) {
+          try {
+            parsedKeep = JSON.parse(req.body.keepScreenshots);
+          } catch {
+            cleanupTempFiles(files);
+            res.status(400).json({ error: 'Invalid screenshot list format.' });
+            return;
+          }
+        }
+        const { kept: keptScreenshots, removed: removedScreenshots } = reconcileKeptScreenshots(
+          existing.screenshots ?? [],
+          parsedKeep,
+        );
+        const remainingSlots = Math.max(0, MAX_SCREENSHOTS - keptScreenshots.length);
+        if (screenshotFiles.length > remainingSlots) {
+          cleanupTempFiles(files);
+          res.status(400).json({
+            error: `You can keep up to ${MAX_SCREENSHOTS} screenshots per app.`,
+          });
+          return;
+        }
+
+        const addedScreenshots: string[] = [];
+        for (const shot of screenshotFiles) {
+          if (shot.size > MAX_SCREENSHOT_BYTES) {
+            for (const f of newlyStoredShots) safeUnlink(SCREENSHOTS_DIR, f);
+            cleanupTempFiles(files);
+            res.status(400).json({ error: 'Each screenshot must be 5 MB or smaller.' });
+            return;
+          }
+          const shotBuf = fs.readFileSync(shot.path);
+          const shotMime = detectImageMime(shotBuf);
+          if (!shotMime) {
+            for (const f of newlyStoredShots) safeUnlink(SCREENSHOTS_DIR, f);
+            cleanupTempFiles(files);
+            res.status(400).json({
+              error: 'Screenshots must be valid PNG, JPEG, or WebP images.',
+            });
+            return;
+          }
+          const storedShotName = `${existing.slug}-shot-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${extensionForImageMime(shotMime)}`;
+          const shotDest = resolveConfinedPath(SCREENSHOTS_DIR, storedShotName);
+          if (!shotDest) {
+            for (const f of newlyStoredShots) safeUnlink(SCREENSHOTS_DIR, f);
+            cleanupTempFiles(files);
+            res.status(400).json({ error: 'Invalid screenshot destination filename.' });
+            return;
+          }
+          fs.renameSync(shot.path, shotDest);
+          newlyStoredShots.push(storedShotName);
+          addedScreenshots.push(`/api/screenshots/${storedShotName}`);
+        }
+
+        const nextScreenshots = [...keptScreenshots, ...addedScreenshots];
+        for (const remUrl of removedScreenshots) {
+          if (remUrl.startsWith('/api/screenshots/')) {
+            safeUnlink(SCREENSHOTS_DIR, remUrl.slice('/api/screenshots/'.length));
+          }
+        }
+
+        const updated: AppRelease = {
+          ...existing,
+          name,
+          packageId,
+          version,
+          category,
+          description,
+          releaseNotes,
+          releaseDate,
+          minAndroid,
+          accentColor,
+          featured,
+          published,
+          iconUrl,
+          iconCropScale,
+          screenshots: nextScreenshots,
+          apkFileName,
+          downloadFileName: buildApkDownloadFilename(name, version),
+          fileSizeBytes,
+          fileSizeLabel,
+          sha256,
+          isSampleBuild,
+          hasCustomApk,
+          updatedAt: new Date().toISOString(),
+        };
+
+        apps[idx] = updated;
+        saveCatalog(apps);
+        embeddingCache.delete(updated.id);
+
+        res.json({ app: updated });
+      } catch (err) {
+        for (const f of newlyStoredShots) safeUnlink(SCREENSHOTS_DIR, f);
+        cleanupTempFiles(files);
+        console.error('Update app error:', err);
+        res.status(500).json({ error: 'Failed to update app release.' });
+      }
+    },
+  );
+
+  app.delete('/api/apps/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const id = req.params.id;
+    const apps = loadCatalog();
+    const idx = apps.findIndex((a) => a.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'App not found.' });
+      return;
+    }
+
+    const [removed] = apps.splice(idx, 1);
+    saveCatalog(apps);
+    embeddingCache.delete(removed.id);
+
+    if (removed.hasCustomApk) {
+      safeUnlink(APKS_DIR, removed.apkFileName);
+    }
+    if (removed.iconUrl.startsWith('/api/icons/')) {
+      safeUnlink(ICONS_DIR, removed.iconUrl.slice('/api/icons/'.length));
+    }
+    for (const shotUrl of removed.screenshots ?? []) {
+      if (shotUrl.startsWith('/api/screenshots/')) {
+        safeUnlink(SCREENSHOTS_DIR, shotUrl.slice('/api/screenshots/'.length));
+      }
+    }
+
+    res.json({ ok: true, id: removed.id });
+  });
+
+  // Public & admin-managed footer contact / social links
+  const loadSiteSettings = (): SiteContactSettings => {
+    try {
+      if (!fs.existsSync(SETTINGS_FILE)) return { ...DEFAULT_CONTACT_SETTINGS };
+      const parsed = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+      return {
+        facebookUrl: typeof parsed?.facebookUrl === 'string' ? parsed.facebookUrl : '',
+        whatsappNumber: typeof parsed?.whatsappNumber === 'string' ? parsed.whatsappNumber : '',
+        email:
+          typeof parsed?.email === 'string' ? parsed.email : DEFAULT_CONTACT_SETTINGS.email,
+      };
+    } catch {
+      return { ...DEFAULT_CONTACT_SETTINGS };
+    }
+  };
+
+  app.get('/api/settings', (_req: Request, res: Response) => {
+    res.json({ settings: loadSiteSettings() });
+  });
+
+  app.put('/api/admin/settings', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawFb = typeof body.facebookUrl === 'string' ? body.facebookUrl.trim() : '';
+    const rawWa = typeof body.whatsappNumber === 'string' ? body.whatsappNumber.trim() : '';
+    const rawEmail = typeof body.email === 'string' ? body.email.trim() : '';
+
+    if (rawFb.length > 240) {
+      res.status(400).json({ error: 'Facebook page URL is too long.' });
+      return;
+    }
+    let normalizedFb = '';
+    if (rawFb) {
+      const candidate = /^https?:\/\//i.test(rawFb) ? rawFb : `https://${rawFb}`;
+      try {
+        const parsedUrl = new URL(candidate);
+        if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+          res.status(400).json({ error: 'Facebook URL must use http or https.' });
+          return;
+        }
+        normalizedFb = parsedUrl.toString();
+      } catch {
+        res.status(400).json({ error: 'Enter a valid Facebook page URL (e.g. https://facebook.com/YourPage).' });
+        return;
+      }
+    }
+
+    if (rawWa.length > 32) {
+      res.status(400).json({ error: 'WhatsApp number is too long.' });
+      return;
+    }
+    if (rawWa) {
+      if (!/^[+\d\s\-()]+$/.test(rawWa)) {
+        res.status(400).json({ error: 'WhatsApp number may only include digits, +, spaces, and dashes.' });
+        return;
+      }
+      const digits = rawWa.replace(/\D/g, '');
+      if (digits.length < 7 || digits.length > 15) {
+        res.status(400).json({ error: 'Enter a valid WhatsApp number with country code (7–15 digits).' });
+        return;
+      }
+    }
+
+    if (rawEmail.length > 160) {
+      res.status(400).json({ error: 'Email address is too long.' });
+      return;
+    }
+    if (rawEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+      res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
+    }
+
+    const nextSettings: SiteContactSettings = {
+      facebookUrl: normalizedFb,
+      whatsappNumber: rawWa,
+      email: rawEmail,
+    };
+
+    const tmpPath = `${SETTINGS_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(nextSettings, null, 2), 'utf8');
+    fs.renameSync(tmpPath, SETTINGS_FILE);
+
+    res.json({ settings: nextSettings });
+  });
+
+  // Public read + admin-only update for the hero 3D phone stage configuration
+  const ALLOWED_FINISHES = new Set<ChassisFinish>(['obsidian', 'indigo', 'copper']);
+  const ALLOWED_CAMERA_PRESETS = new Set<CameraPreset>(['angle', 'front', 'rear', 'top']);
+
+  const loadStage3DSettings = (): Stage3DSettings => {
+    try {
+      if (!fs.existsSync(STAGE_3D_FILE)) return { ...DEFAULT_STAGE_3D_SETTINGS };
+      const parsed = JSON.parse(fs.readFileSync(STAGE_3D_FILE, 'utf8'));
+      const finish: ChassisFinish = ALLOWED_FINISHES.has(parsed?.finish)
+        ? parsed.finish
+        : DEFAULT_STAGE_3D_SETTINGS.finish;
+      const cameraPreset: CameraPreset = ALLOWED_CAMERA_PRESETS.has(parsed?.cameraPreset)
+        ? parsed.cameraPreset
+        : DEFAULT_STAGE_3D_SETTINGS.cameraPreset;
+      const rawExp = Number(parsed?.exploded);
+      const exploded = Number.isFinite(rawExp)
+        ? Math.min(100, Math.max(0, Math.round(rawExp)))
+        : DEFAULT_STAGE_3D_SETTINGS.exploded;
+      const appId =
+        typeof parsed?.appId === 'string' && parsed.appId.trim().length <= 80
+          ? parsed.appId.trim()
+          : DEFAULT_STAGE_3D_SETTINGS.appId;
+      return { appId, finish, exploded, cameraPreset };
+    } catch {
+      return { ...DEFAULT_STAGE_3D_SETTINGS };
+    }
+  };
+
+  app.get('/api/stage-3d', (_req: Request, res: Response) => {
+    res.json({ stage: loadStage3DSettings() });
+  });
+
+  app.put('/api/admin/stage-3d', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawAppId = typeof body.appId === 'string' ? body.appId.trim() : '';
+    const rawFinish = typeof body.finish === 'string' ? body.finish.trim() : '';
+    const rawPreset = typeof body.cameraPreset === 'string' ? body.cameraPreset.trim() : '';
+    const rawExploded = Number(body.exploded);
+
+    if (!ALLOWED_FINISHES.has(rawFinish as ChassisFinish)) {
+      res.status(400).json({ error: 'Invalid chassis finish.' });
+      return;
+    }
+    if (!ALLOWED_CAMERA_PRESETS.has(rawPreset as CameraPreset)) {
+      res.status(400).json({ error: 'Invalid camera angle preset.' });
+      return;
+    }
+    if (!Number.isFinite(rawExploded) || rawExploded < 0 || rawExploded > 100) {
+      res.status(400).json({ error: 'Exploded layer value must be between 0 and 100.' });
+      return;
+    }
+    if (rawAppId.length > 80 || (rawAppId && !loadCatalog().some((a) => a.id === rawAppId))) {
+      res.status(400).json({ error: 'Selected app was not found in the catalog.' });
+      return;
+    }
+
+    const nextStage: Stage3DSettings = {
+      appId: rawAppId || DEFAULT_STAGE_3D_SETTINGS.appId,
+      finish: rawFinish as ChassisFinish,
+      exploded: Math.round(rawExploded),
+      cameraPreset: rawPreset as CameraPreset,
+    };
+
+    const tmpPath = `${STAGE_3D_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(nextStage, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, STAGE_3D_FILE);
+
+    res.json({ stage: nextStage });
+  });
+
+  // ---------------- CYBERSECURITY SERVICE INQUIRIES (PUBLIC SUBMIT + ADMIN INBOX) ----------------
+  const inquiryAttempts = new Map<string, { count: number; resetAt: number }>();
+  const INQUIRY_WINDOW_MS = 15 * 60 * 1000;
+  const INQUIRY_MAX_PER_WINDOW = 10;
+
+  const checkInquiryRateLimit = (ip: string): boolean => {
+    const now = Date.now();
+    const entry = inquiryAttempts.get(ip);
+    if (!entry || entry.resetAt <= now) {
+      inquiryAttempts.set(ip, { count: 1, resetAt: now + INQUIRY_WINDOW_MS });
+      return true;
+    }
+    if (entry.count >= INQUIRY_MAX_PER_WINDOW) return false;
+    entry.count += 1;
+    return true;
+  };
+
+  const loadInquiries = (): ServiceInquiry[] => {
+    try {
+      if (!fs.existsSync(INQUIRIES_FILE)) return [];
+      const parsed = JSON.parse(fs.readFileSync(INQUIRIES_FILE, 'utf8'));
+      return Array.isArray(parsed) ? (parsed as ServiceInquiry[]) : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const saveInquiries = (items: ServiceInquiry[]): void => {
+    const tmpPath = `${INQUIRIES_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(items, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, INQUIRIES_FILE);
+  };
+
+  const ALLOWED_METHODS = new Set<InquiryContactMethod>(['whatsapp', 'email', 'facebook']);
+  const ALLOWED_URGENCY = new Set<InquiryUrgency>(['standard', 'urgent']);
+  const ALLOWED_STATUS = new Set<InquiryStatus>(['new', 'in_progress', 'replied', 'closed']);
+
+  app.post('/api/inquiries', (req: Request, res: Response) => {
+    const ip = req.ip || 'unknown';
+    if (!checkInquiryRateLimit(ip)) {
+      res.status(429).json({
+        error: 'Too many requests sent recently. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+
+    // Silent honeypot for automated spam bots
+    if (typeof body.companyWebsite === 'string' && body.companyWebsite.trim().length > 0) {
+      res.status(201).json({
+        ok: true,
+        referenceCode: `ZX-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+        message: 'Thank you! Your request has been received. We will contact you as soon as possible.',
+      });
+      return;
+    }
+
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    const rawMethod = typeof body.contactMethod === 'string' ? body.contactMethod.trim() : 'whatsapp';
+    const contactMethod: InquiryContactMethod = ALLOWED_METHODS.has(rawMethod as InquiryContactMethod)
+      ? (rawMethod as InquiryContactMethod)
+      : 'whatsapp';
+    const contactValue = typeof body.contactValue === 'string' ? body.contactValue.trim() : '';
+    const serviceId = typeof body.serviceId === 'string' ? body.serviceId.trim() : '';
+    const targetScope = typeof body.targetScope === 'string' ? body.targetScope.trim() : '';
+    const rawUrgency = typeof body.urgency === 'string' ? body.urgency.trim() : 'standard';
+    const urgency: InquiryUrgency = ALLOWED_URGENCY.has(rawUrgency as InquiryUrgency)
+      ? (rawUrgency as InquiryUrgency)
+      : 'standard';
+    const message = typeof body.message === 'string' ? body.message.trim() : '';
+    const authorized = body.authorized === true;
+
+    if (name.length < 2 || name.length > 80) {
+      res.status(400).json({ error: 'Please enter your name (2–80 characters).' });
+      return;
+    }
+    if (contactValue.length < 4 || contactValue.length > 160) {
+      res.status(400).json({ error: 'Please enter a valid WhatsApp number, email, or Facebook link.' });
+      return;
+    }
+    if (contactMethod === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactValue)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (contactMethod === 'whatsapp') {
+      const digits = contactValue.replace(/\D/g, '');
+      if (!/^[+\d\s\-()]+$/.test(contactValue) || digits.length < 7 || digits.length > 15) {
+        res.status(400).json({ error: 'Please enter a valid WhatsApp number (7–15 digits).' });
+        return;
+      }
+    }
+    if (targetScope.length > 200) {
+      res.status(400).json({ error: 'Target site/app field is too long (max 200 characters).' });
+      return;
+    }
+    if (message.length < 10 || message.length > 2000) {
+      res.status(400).json({ error: 'Please describe your issue or request (10–2000 characters).' });
+      return;
+    }
+    if (!authorized) {
+      res.status(400).json({
+        error: 'Please confirm that you own or have authorized permission for this request.',
+      });
+      return;
+    }
+
+    const matchedService = CYBER_SERVICES.find((s) => s.id === serviceId);
+    const resolvedServiceId = matchedService ? matchedService.id : 'custom';
+    const resolvedServiceTitle = matchedService ? matchedService.title : 'Custom Cyber Service';
+
+    const nowIso = new Date().toISOString();
+    const referenceCode = `ZX-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const entry: ServiceInquiry = {
+      id: `inq_${crypto.randomBytes(8).toString('hex')}`,
+      referenceCode,
+      kind: 'service',
+      name,
+      contactMethod,
+      contactValue,
+      serviceId: resolvedServiceId,
+      serviceTitle: resolvedServiceTitle,
+      targetScope,
+      urgency,
+      message,
+      status: 'new',
+      adminNote: '',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const existing = loadInquiries();
+    existing.unshift(entry);
+    // Keep file bounded to last 500 inquiries
+    saveInquiries(existing.slice(0, 500));
+
+    res.status(201).json({
+      ok: true,
+      referenceCode,
+      message:
+        'Thank you! Your request has been received. We will contact you as soon as possible.',
+    });
+  });
+
+  // Public app comment/review submission -> lands directly in the Admin Inbox
+  app.post('/api/apps/:id/feedback', (req: Request, res: Response) => {
+    const ip = req.ip || 'unknown';
+    if (!checkInquiryRateLimit(ip)) {
+      res.status(429).json({
+        error: 'Too many submissions sent recently. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
+    const appId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    const appRecord = loadCatalog().find((a) => a.id === appId && a.published);
+    if (!appRecord) {
+      res.status(404).json({ error: 'App not found.' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+
+    // Silent honeypot for automated spam bots
+    if (typeof body.website === 'string' && body.website.trim().length > 0) {
+      res.status(201).json({
+        ok: true,
+        referenceCode: `FB-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+        message: 'Thank you for your feedback! Your review has been sent to our inbox.',
+      });
+      return;
+    }
+
+    const validated = validateAppFeedback({
+      comment: body.comment,
+      name: body.name,
+      email: body.email,
+      rating: body.rating,
+    });
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const referenceCode = `FB-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const hasEmail = validated.value.email.length > 0;
+    const entry: ServiceInquiry = {
+      id: `fb_${crypto.randomBytes(8).toString('hex')}`,
+      referenceCode,
+      kind: 'app_review',
+      name: validated.value.name,
+      contactMethod: hasEmail ? 'email' : 'none',
+      contactValue: hasEmail ? validated.value.email : '',
+      serviceId: `app_review:${appRecord.id}`,
+      serviceTitle: `App Review — ${appRecord.name}`,
+      targetScope: `${appRecord.name} ${appRecord.version} (${appRecord.packageId})`,
+      appId: appRecord.id,
+      appName: appRecord.name,
+      appVersion: appRecord.version,
+      ...(validated.value.rating !== undefined ? { rating: validated.value.rating } : {}),
+      urgency: 'standard',
+      message: validated.value.comment,
+      status: 'new',
+      adminNote: '',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const existing = loadInquiries();
+    existing.unshift(entry);
+    saveInquiries(existing.slice(0, 500));
+
+    res.status(201).json({
+      ok: true,
+      referenceCode,
+      message: 'Thank you for your feedback! Your review has been sent to our inbox.',
+    });
+  });
+
+  // Public read-only endpoint returning strictly admin-approved app reviews (zero PII)
+  app.get('/api/apps/:id/reviews', (req: Request, res: Response) => {
+    const appId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    const appRecord = loadCatalog().find((a) => a.id === appId && a.published);
+    if (!appRecord) {
+      res.status(404).json({ error: 'App not found.' });
+      return;
+    }
+    const reviews = filterPublicReviewsForApp(loadInquiries(), appRecord.id);
+    const summary = summarizeReviewRatings(reviews);
+    res.json({ reviews, summary });
+  });
+
+  app.get('/api/admin/inquiries', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+    const items = loadInquiries().sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const unreadCount = items.filter((i) => i.status === 'new').length;
+    res.json({ inquiries: items, unreadCount });
+  });
+
+  app.patch('/api/admin/inquiries/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const id = req.params.id;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const items = loadInquiries();
+    const idx = items.findIndex((i) => i.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Inquiry not found.' });
+      return;
+    }
+
+    const next = { ...items[idx] };
+    if (typeof body.status === 'string') {
+      if (!ALLOWED_STATUS.has(body.status as InquiryStatus)) {
+        res.status(400).json({ error: 'Invalid inquiry status.' });
+        return;
+      }
+      next.status = body.status as InquiryStatus;
+    }
+    if (typeof body.adminNote === 'string') {
+      if (body.adminNote.length > 1000) {
+        res.status(400).json({ error: 'Admin note is too long (max 1000 characters).' });
+        return;
+      }
+      next.adminNote = body.adminNote.trim();
+    }
+    if (body.isPublic !== undefined) {
+      if (typeof body.isPublic !== 'boolean') {
+        res.status(400).json({ error: 'isPublic must be a boolean.' });
+        return;
+      }
+      if (next.kind !== 'app_review') {
+        res.status(400).json({
+          error: 'Only app reviews can be published publicly. Service requests stay strictly private.',
+        });
+        return;
+      }
+      next.isPublic = body.isPublic;
+      next.approvedAt = body.isPublic ? new Date().toISOString() : undefined;
+    }
+    next.updatedAt = new Date().toISOString();
+
+    items[idx] = next;
+    saveInquiries(items);
+    res.json({ inquiry: next });
+  });
+
+  app.delete('/api/admin/inquiries/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const id = req.params.id;
+    const items = loadInquiries();
+    const idx = items.findIndex((i) => i.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Inquiry not found.' });
+      return;
+    }
+    items.splice(idx, 1);
+    saveInquiries(items);
+    res.json({ ok: true, id });
+  });
+
+  // Multer error handler so oversized uploads return clear JSON errors
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({ error: 'Uploaded file exceeds maximum allowed size limit.' });
+        return;
+      }
+      res.status(400).json({ error: `Upload error: ${err.message}` });
+      return;
+    }
+    next(err);
+  });
+
+  // ---------------- VITE / STATIC SPA SERVING ----------------
+
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`ZenthioniX server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+createServer().catch((err) => {
+  console.error('Fatal startup error:', err);
+  process.exit(1);
+});

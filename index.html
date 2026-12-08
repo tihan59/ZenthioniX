@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ZenthioniX — Official Android Apps &amp; APK Store</title>
+    <meta
+      name="description"
+      content="Official Apps &amp; Projects by ZenthioniX — browse Android releases, inspect builds in an interactive 3D stage, match apps with semantic search, and download signed APK packages directly."
+    />
+    <meta property="og:title" content="ZenthioniX — Official Android Apps &amp; APK Store" />
+    <meta
+      property="og:description"
+      content="Official Apps &amp; Projects by ZenthioniX — browse Android releases, inspect builds in an interactive 3D stage, match apps with semantic search, and download signed APK packages directly."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#f8fafc" />
+    <script>
+      (function () {
+        try {
+          var stored = localStorage.getItem('zenthionix-theme');
+          var prefersDark =
+            window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var isDark = stored === 'dark' || (stored !== 'light' && prefersDark);
+          var root = document.documentElement;
+          root.classList.toggle('dark', isDark);
+          root.style.colorScheme = isDark ? 'dark' : 'light';
+          root.dataset.theme = isDark ? 'dark' : 'light';
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', isDark ? '#070913' : '#f8fafc');
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-[#f8fafc] text-slate-900 dark:bg-[#070913] dark:text-slate-100 antialiased selection:bg-cyan-500/20 selection:text-cyan-900 dark:selection:bg-cyan-400/25 dark:selection:text-cyan-200 transition-colors duration-200">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

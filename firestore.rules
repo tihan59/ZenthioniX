@@ -1,0 +1,209 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'zenthionixhelp@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() ||
+        (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isValidCategory(cat) {
+      return cat in [
+        'Social & Worlds',
+        'Utilities & Security',
+        'Productivity',
+        'Audio & Media',
+        'Games',
+        'Developer Tools',
+        'Lifestyle'
+      ];
+    }
+
+    function isValidAccent(color) {
+      return color in ['cyan', 'violet', 'orange'];
+    }
+
+    function isValidAppRelease(data) {
+      return data.keys().hasAll([
+        'name',
+        'slug',
+        'packageId',
+        'version',
+        'fileSizeBytes',
+        'fileSizeLabel',
+        'category',
+        'releaseDate',
+        'minAndroid',
+        'description',
+        'releaseNotes',
+        'iconUrl',
+        'accentColor',
+        'apkFileName',
+        'downloadFileName',
+        'sha256',
+        'downloads',
+        'featured',
+        'published',
+        'ownerId',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'name',
+        'slug',
+        'packageId',
+        'version',
+        'fileSizeBytes',
+        'fileSizeLabel',
+        'category',
+        'releaseDate',
+        'minAndroid',
+        'description',
+        'releaseNotes',
+        'iconUrl',
+        'accentColor',
+        'apkFileName',
+        'downloadFileName',
+        'sha256',
+        'downloads',
+        'featured',
+        'published',
+        'ownerId',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+      data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 80 &&
+        data.slug.matches('^[a-z0-9\\-]+$') &&
+      data.packageId is string && data.packageId.size() >= 3 && data.packageId.size() <= 120 &&
+        data.packageId.matches('^[a-zA-Z0-9._]+$') &&
+      data.version is string && data.version.size() >= 2 && data.version.size() <= 32 &&
+        data.version.matches('^v?[0-9]+\\.[0-9]+(\\.[0-9]+)?(-[a-zA-Z0-9.]+)?$') &&
+      data.fileSizeBytes is number && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 524288000 &&
+      data.fileSizeLabel is string && data.fileSizeLabel.size() >= 2 && data.fileSizeLabel.size() <= 24 &&
+      data.category is string && data.category.size() <= 40 && isValidCategory(data.category) &&
+      data.releaseDate is string && data.releaseDate.size() == 10 &&
+        data.releaseDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+      data.minAndroid is string && data.minAndroid.size() >= 3 && data.minAndroid.size() <= 32 &&
+      data.description is string && data.description.size() >= 4 && data.description.size() <= 600 &&
+      data.releaseNotes is string && data.releaseNotes.size() <= 2500 &&
+      data.iconUrl is string && data.iconUrl.size() <= 300 &&
+        (data.iconUrl == '' || data.iconUrl.matches('^/(src/assets/images|api/icons)/[a-zA-Z0-9._\\-]+$')) &&
+      data.accentColor is string && data.accentColor.size() <= 16 && isValidAccent(data.accentColor) &&
+      data.apkFileName is string && data.apkFileName.size() >= 5 && data.apkFileName.size() <= 160 &&
+        data.apkFileName.matches('^[a-zA-Z0-9._\\-]+\\.apk$') &&
+      data.downloadFileName is string && data.downloadFileName.size() >= 5 && data.downloadFileName.size() <= 160 &&
+        data.downloadFileName.matches('^[a-zA-Z0-9._\\-]+\\.apk$') &&
+      data.sha256 is string && data.sha256.size() >= 16 && data.sha256.size() <= 64 &&
+        data.sha256.matches('^[a-fA-F0-9]+$') &&
+      data.downloads is number && data.downloads >= 0 &&
+      data.featured is bool &&
+      data.published is bool &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['role', 'grantedBy', 'createdAt']) &&
+        data.keys().hasOnly(['role', 'grantedBy', 'createdAt']) &&
+        data.role is string && data.role.size() == 5 && data.role == 'admin' &&
+        data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128 &&
+        data.grantedBy == request.auth.uid &&
+        data.createdAt is timestamp;
+    }
+
+    // Android App Release Catalog
+    match /apps/{appId} {
+      allow get: if isValidId(appId) && (existing().published == true || isAdmin());
+      allow list: if existing().published == true || isAdmin();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(appId) &&
+        isValidAppRelease(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+
+      allow update: if isVerifiedUser() &&
+        isValidId(appId) &&
+        isValidAppRelease(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'slug',
+              'packageId',
+              'version',
+              'fileSizeBytes',
+              'fileSizeLabel',
+              'category',
+              'releaseDate',
+              'minAndroid',
+              'description',
+              'releaseNotes',
+              'iconUrl',
+              'accentColor',
+              'apkFileName',
+              'downloadFileName',
+              'sha256',
+              'downloads',
+              'featured',
+              'published',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(appId) && isAdmin();
+    }
+
+    // Trusted Admin Roster
+    match /admins/{adminUid} {
+      allow get: if isVerifiedUser() &&
+        isValidId(adminUid) &&
+        (request.auth.uid == adminUid || isBootstrapAdmin());
+      allow list: if false;
+      allow create: if isBootstrapAdmin() &&
+        isValidId(adminUid) &&
+        isValidAdminRecord(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isBootstrapAdmin() && isValidId(adminUid) && adminUid != request.auth.uid;
+    }
+  }
+}

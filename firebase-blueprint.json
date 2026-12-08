@@ -1,0 +1,204 @@
+{
+  "entities": {
+    "AppRelease": {
+      "title": "AppRelease",
+      "description": "Published or draft Android application release and APK metadata hosted on ZenthioniX.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Display name of the Android app.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "slug": {
+          "type": "string",
+          "description": "URL-safe identifier for the app.",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-z0-9\\-]+$"
+        },
+        "packageId": {
+          "type": "string",
+          "description": "Android applicationId package string.",
+          "minLength": 3,
+          "maxLength": 120,
+          "pattern": "^[a-zA-Z0-9._]+$"
+        },
+        "version": {
+          "type": "string",
+          "description": "Semantic version badge such as v1.4.2.",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^v?[0-9]+\\.[0-9]+(\\.[0-9]+)?(-[a-zA-Z0-9.]+)?$"
+        },
+        "fileSizeBytes": {
+          "type": "number",
+          "description": "Exact size of the APK binary in bytes."
+        },
+        "fileSizeLabel": {
+          "type": "string",
+          "description": "Human-readable size label such as 28.4 MB.",
+          "minLength": 2,
+          "maxLength": 24
+        },
+        "category": {
+          "type": "string",
+          "description": "Primary app store category.",
+          "enum": [
+            "Social & Worlds",
+            "Utilities & Security",
+            "Productivity",
+            "Audio & Media",
+            "Games",
+            "Developer Tools",
+            "Lifestyle"
+          ]
+        },
+        "releaseDate": {
+          "type": "string",
+          "description": "ISO release date string (YYYY-MM-DD).",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "minAndroid": {
+          "type": "string",
+          "description": "Minimum Android OS requirement.",
+          "minLength": 3,
+          "maxLength": 32
+        },
+        "description": {
+          "type": "string",
+          "description": "Concise summary shown on app cards and search.",
+          "minLength": 4,
+          "maxLength": 600
+        },
+        "releaseNotes": {
+          "type": "string",
+          "description": "Changelog notes for the current APK version.",
+          "minLength": 0,
+          "maxLength": 2500
+        },
+        "iconUrl": {
+          "type": "string",
+          "description": "Relative URL to the app icon asset.",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "accentColor": {
+          "type": "string",
+          "description": "Primary hex accent for fallback badge and 3D phone display.",
+          "enum": ["cyan", "violet", "orange"]
+        },
+        "apkFileName": {
+          "type": "string",
+          "description": "Sanitized stored APK filename on the server.",
+          "minLength": 5,
+          "maxLength": 160,
+          "pattern": "^[a-zA-Z0-9._\\-]+\\.apk$"
+        },
+        "downloadFileName": {
+          "type": "string",
+          "description": "Clean download filename sent in Content-Disposition.",
+          "minLength": 5,
+          "maxLength": 160,
+          "pattern": "^[a-zA-Z0-9._\\-]+\\.apk$"
+        },
+        "sha256": {
+          "type": "string",
+          "description": "Hex SHA-256 checksum of the APK binary.",
+          "minLength": 16,
+          "maxLength": 64
+        },
+        "downloads": {
+          "type": "number",
+          "description": "Total recorded APK download count."
+        },
+        "featured": {
+          "type": "boolean",
+          "description": "Whether the release is highlighted in the 3D showcase."
+        },
+        "published": {
+          "type": "boolean",
+          "description": "Whether visitors can view and download this app."
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the admin who created this release.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of initial creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest modification."
+        }
+      },
+      "required": [
+        "name",
+        "slug",
+        "packageId",
+        "version",
+        "fileSizeBytes",
+        "fileSizeLabel",
+        "category",
+        "releaseDate",
+        "minAndroid",
+        "description",
+        "releaseNotes",
+        "iconUrl",
+        "accentColor",
+        "apkFileName",
+        "downloadFileName",
+        "sha256",
+        "downloads",
+        "featured",
+        "published",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted admin role membership document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["role", "grantedBy", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/apps/{appId}": {
+      "schema": {
+        "$ref": "#/entities/AppRelease"
+      },
+      "description": "Android application release catalog. Public reads restricted to published == true; writes restricted to verified admins."
+    },
+    "/admins/{adminUid}": {
+      "schema": {
+        "$ref": "#/entities/AdminRecord"
+      },
+      "description": "Trusted studio administrator roster. Self-read only; writes restricted to the verified bootstrap admin."
+    }
+  }
+}

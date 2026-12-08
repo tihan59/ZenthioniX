@@ -1,0 +1,299 @@
+import type {
+  AppRelease,
+  AuthStatus,
+  InquiryContactMethod,
+  InquiryStatus,
+  InquiryUrgency,
+  PublicAppReview,
+  SemanticMatch,
+  ServiceInquiry,
+  SiteContactSettings,
+  Stage3DSettings,
+} from '../types';
+
+function authHeaders(token: string | null): Record<string, string> {
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+async function parseJsonResponse<T>(resp: Response): Promise<T> {
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const msg =
+      typeof (data as { error?: unknown })?.error === 'string'
+        ? (data as { error: string }).error
+        : `Request failed (${resp.status})`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
+export async function fetchPublicApps(): Promise<AppRelease[]> {
+  const resp = await fetch('/api/apps');
+  const data = await parseJsonResponse<{ apps: AppRelease[] }>(resp);
+  return data.apps;
+}
+
+export async function fetchAdminApps(token: string): Promise<AppRelease[]> {
+  const resp = await fetch('/api/admin/apps', {
+    headers: authHeaders(token),
+  });
+  const data = await parseJsonResponse<{ apps: AppRelease[] }>(resp);
+  return data.apps;
+}
+
+export async function fetchAuthStatus(token: string | null): Promise<AuthStatus> {
+  const resp = await fetch('/api/auth/status', {
+    headers: authHeaders(token),
+  });
+  return parseJsonResponse<AuthStatus>(resp);
+}
+
+export async function setupInitialAdmin(
+  username: string,
+  password: string,
+): Promise<{ token: string; username: string; authProvider: 'server' }> {
+  const resp = await fetch('/api/auth/setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function loginAdmin(
+  username: string,
+  password: string,
+): Promise<{ token: string; username: string; authProvider: 'server' }> {
+  const resp = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function logoutAdmin(token: string | null): Promise<void> {
+  if (!token) return;
+  await fetch('/api/auth/logout', {
+    method: 'POST',
+    headers: authHeaders(token),
+  }).catch(() => undefined);
+}
+
+export function uploadAppWithProgress(
+  method: 'POST' | 'PUT',
+  url: string,
+  formData: FormData,
+  token: string,
+  onProgress: (percent: number) => void,
+): Promise<AppRelease> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(method, url, true);
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        const pct = Math.min(99, Math.round((event.loaded / event.total) * 100));
+        onProgress(pct);
+      }
+    };
+
+    xhr.onload = () => {
+      let body: { app?: AppRelease; error?: string } = {};
+      try {
+        body = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        body = {};
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && body.app) {
+        onProgress(100);
+        resolve(body.app);
+      } else {
+        reject(new Error(body.error || `Upload failed (${xhr.status}).`));
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(new Error('Network error while uploading APK package.'));
+    };
+
+    xhr.onabort = () => {
+      reject(new Error('Upload was cancelled.'));
+    };
+
+    xhr.send(formData);
+  });
+}
+
+export async function deleteAppRelease(id: string, token: string): Promise<void> {
+  const resp = await fetch(`/api/apps/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: authHeaders(token),
+  });
+  await parseJsonResponse<{ ok: boolean }>(resp);
+}
+
+export async function runSemanticSearch(params: {
+  query?: string;
+  category?: string;
+  imageFile?: File | null;
+}): Promise<{ model: string; mode: 'text' | 'image' | 'multimodal'; matches: SemanticMatch[] }> {
+  if (params.imageFile) {
+    const form = new FormData();
+    if (params.query) form.append('query', params.query);
+    if (params.category) form.append('category', params.category);
+    form.append('image', params.imageFile);
+    const resp = await fetch('/api/search/semantic', {
+      method: 'POST',
+      body: form,
+    });
+    return parseJsonResponse(resp);
+  }
+
+  const resp = await fetch('/api/search/semantic', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      query: params.query || '',
+      category: params.category || 'All',
+    }),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function fetchSimilarApps(
+  appId: string,
+): Promise<{ model: string; matches: SemanticMatch[] }> {
+  const resp = await fetch(`/api/search/similar/${encodeURIComponent(appId)}`);
+  return parseJsonResponse(resp);
+}
+
+export function getApkDownloadUrl(appId: string): string {
+  return `/api/apks/${encodeURIComponent(appId)}/download`;
+}
+
+export async function fetchSiteSettings(): Promise<SiteContactSettings> {
+  const resp = await fetch('/api/settings');
+  const data = await parseJsonResponse<{ settings: SiteContactSettings }>(resp);
+  return data.settings;
+}
+
+export async function updateSiteSettings(
+  settings: SiteContactSettings,
+  token: string,
+): Promise<SiteContactSettings> {
+  const resp = await fetch('/api/admin/settings', {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(settings),
+  });
+  const data = await parseJsonResponse<{ settings: SiteContactSettings }>(resp);
+  return data.settings;
+}
+
+export async function fetchStage3DSettings(): Promise<Stage3DSettings> {
+  const resp = await fetch('/api/stage-3d');
+  const data = await parseJsonResponse<{ stage: Stage3DSettings }>(resp);
+  return data.stage;
+}
+
+export async function updateStage3DSettings(
+  stage: Stage3DSettings,
+  token: string,
+): Promise<Stage3DSettings> {
+  const resp = await fetch('/api/admin/stage-3d', {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(stage),
+  });
+  const data = await parseJsonResponse<{ stage: Stage3DSettings }>(resp);
+  return data.stage;
+}
+
+export async function submitServiceInquiry(payload: {
+  name: string;
+  contactMethod: InquiryContactMethod;
+  contactValue: string;
+  serviceId: string;
+  targetScope?: string;
+  urgency: InquiryUrgency;
+  message: string;
+  authorized: boolean;
+  companyWebsite?: string; // honeypot
+}): Promise<{ ok: boolean; referenceCode: string; message: string }> {
+  const resp = await fetch('/api/inquiries', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function submitAppFeedback(
+  appId: string,
+  payload: {
+    comment: string;
+    name?: string;
+    email?: string;
+    rating?: number;
+    website?: string; // honeypot
+  },
+): Promise<{ ok: boolean; referenceCode: string; message: string }> {
+  const resp = await fetch(`/api/apps/${encodeURIComponent(appId)}/feedback`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function fetchPublicAppReviews(appId: string): Promise<{
+  reviews: PublicAppReview[];
+  summary: { totalCount: number; ratedCount: number; averageRating: number | null };
+}> {
+  const resp = await fetch(`/api/apps/${encodeURIComponent(appId)}/reviews`);
+  return parseJsonResponse(resp);
+}
+
+export async function fetchAdminInquiries(
+  token: string,
+): Promise<{ inquiries: ServiceInquiry[]; unreadCount: number }> {
+  const resp = await fetch('/api/admin/inquiries', {
+    headers: authHeaders(token),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function updateAdminInquiry(
+  id: string,
+  patch: { status?: InquiryStatus; adminNote?: string; isPublic?: boolean },
+  token: string,
+): Promise<ServiceInquiry> {
+  const resp = await fetch(`/api/admin/inquiries/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(patch),
+  });
+  const data = await parseJsonResponse<{ inquiry: ServiceInquiry }>(resp);
+  return data.inquiry;
+}
+
+export async function deleteAdminInquiry(id: string, token: string): Promise<void> {
+  const resp = await fetch(`/api/admin/inquiries/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: authHeaders(token),
+  });
+  await parseJsonResponse<{ ok: boolean }>(resp);
+}
+
+

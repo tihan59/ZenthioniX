@@ -1,0 +1,147 @@
+import { Box, ChevronRight, Download } from 'lucide-react';
+import type { AppRelease } from '../types';
+import { formatDownloads, formatReleaseDate } from '../utils/apkHelpers';
+import { AppIcon } from './AppIcon';
+
+interface AppCardProps {
+  app: AppRelease;
+  similarityScore?: number;
+  isSelectedIn3D: boolean;
+  canControl3D: boolean;
+  onDownload: (app: AppRelease) => void;
+  onOpenDetails: (app: AppRelease) => void;
+  onPreviewIn3D: (app: AppRelease) => void;
+}
+
+const ACCENT_CATEGORY_TEXT: Record<AppRelease['accentColor'], string> = {
+  cyan: 'text-cyan-700 dark:text-cyan-300',
+  violet: 'text-violet-700 dark:text-violet-300',
+  orange: 'text-orange-700 dark:text-orange-300',
+};
+
+export function AppCard({
+  app,
+  similarityScore,
+  isSelectedIn3D,
+  canControl3D,
+  onDownload,
+  onOpenDetails,
+  onPreviewIn3D,
+}: AppCardProps) {
+  const matchPct =
+    typeof similarityScore === 'number' ? Math.max(0, Math.round(similarityScore * 100)) : null;
+
+  return (
+    <article
+      className={`group flex flex-col justify-between rounded-xl border p-5 sm:p-6 bg-white shadow-xs will-change-transform transition-[transform,translate,scale,border-color,background-color,box-shadow] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] hover:shadow-[0_16px_32px_-16px_rgba(15,23,42,0.18)] motion-safe:hover:-translate-y-1 motion-safe:hover:scale-[1.015] dark:bg-[#0e1326] dark:shadow-none dark:hover:bg-[#10162c] dark:hover:shadow-[0_16px_32px_-16px_rgba(2,6,23,0.9)] ${
+        isSelectedIn3D
+          ? 'border-cyan-500/60 hover:border-cyan-600 dark:border-cyan-400/40 dark:hover:border-cyan-400/60'
+          : 'border-slate-200 hover:border-cyan-500/45 dark:border-slate-400/14 dark:hover:border-cyan-400/32'
+      }`}
+    >
+      <div>
+        {/* Top Row: Icon + Title + Unboxed Version & Size Metadata */}
+        <div className="flex items-start gap-4">
+          <div className="shrink-0 motion-safe:transition-transform motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.16,1,0.3,1)] motion-safe:group-hover:scale-[1.04]">
+            <AppIcon
+              name={app.name}
+              iconUrl={app.iconUrl}
+              accentColor={app.accentColor}
+              cropScale={app.iconCropScale}
+              sizeClass="h-16 w-16 sm:h-[70px] sm:w-[70px]"
+              radiusClass="rounded-[16px]"
+            />
+          </div>
+
+          <div className="min-w-0 flex-1 pt-0.5">
+            <div className="flex items-baseline justify-between gap-2">
+              <h3 className="truncate font-display text-lg font-semibold tracking-tight text-slate-900 sm:text-[1.2rem] dark:text-slate-50">
+                <button
+                  type="button"
+                  onClick={() => onOpenDetails(app)}
+                  className="text-left transition-colors hover:text-cyan-700 cursor-pointer dark:hover:text-cyan-300"
+                >
+                  {app.name}
+                </button>
+              </h3>
+              <span className="shrink-0 font-mono text-xs font-medium tabular-nums text-cyan-700 dark:text-cyan-300">
+                {app.version}
+              </span>
+            </div>
+
+            {/* Zero-pill quiet metadata line */}
+            <p className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+              <span className={`font-medium ${ACCENT_CATEGORY_TEXT[app.accentColor]}`}>
+                {app.category}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                {app.fileSizeLabel}
+              </span>
+            </p>
+
+            <p className="mt-1 flex flex-wrap items-center gap-x-1.5 text-xs text-slate-500">
+              <span>{formatReleaseDate(app.releaseDate)}</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono tabular-nums">{formatDownloads(app.downloads)} installs</span>
+              {matchPct !== null && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums text-violet-700 dark:text-violet-300">
+                    {matchPct}% match
+                  </span>
+                </>
+              )}
+            </p>
+          </div>
+        </div>
+
+        {/* Concise Description */}
+        <p className="mt-4 line-clamp-3 text-[14px] leading-relaxed text-slate-600 dark:text-slate-300">
+          {app.description}
+        </p>
+      </div>
+
+      {/* Footer Actions */}
+      <div className="mt-6 border-t border-slate-100 pt-4 dark:border-slate-400/10">
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => onDownload(app)}
+            aria-label={`Download ${app.name} APK`}
+            className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-2 rounded-lg bg-cyan-600 px-4 py-2 text-sm font-semibold text-white transition-all duration-150 hover:bg-cyan-700 active:scale-[0.98] whitespace-nowrap cursor-pointer dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300"
+          >
+            <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>Download APK</span>
+          </button>
+
+          {canControl3D && (
+            <button
+              type="button"
+              onClick={() => onPreviewIn3D(app)}
+              aria-label={`Preview ${app.name} in 3D`}
+              title="Preview on 3D phone (Admin)"
+              className={`inline-flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+                isSelectedIn3D
+                  ? 'border-cyan-500/60 bg-cyan-50 text-cyan-700 dark:border-cyan-400/50 dark:bg-cyan-400/12 dark:text-cyan-200'
+                  : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900 dark:border-slate-400/18 dark:bg-[#131932] dark:text-slate-300 dark:hover:border-slate-300/35 dark:hover:text-white'
+              }`}
+            >
+              <Box className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onOpenDetails(app)}
+            aria-label={`View ${app.name} details`}
+            title="Release notes & details"
+            className="inline-flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-600 transition-colors hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900 cursor-pointer dark:border-slate-400/18 dark:bg-[#131932] dark:text-slate-300 dark:hover:border-slate-300/35 dark:hover:text-white"
+          >
+            <ChevronRight className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    </article>
+  );
+}
