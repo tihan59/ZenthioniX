@@ -1,6 +1,6 @@
 {
   "name": "ZenthioniX",
-  "description": "Official Apps & Projects by ZenthioniX — browse dark-mode Android releases, inspect builds in an interactive 3D stage, match apps with semantic search, and download signed APK packages directly.",
+  "description": "Official Android apps and signed APK store by ZenthioniX. Explore FaizoWorld in 3D, verify SHA-256 checksums, and request private cybersecurity services.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

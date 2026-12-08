@@ -27,6 +27,12 @@ import {
   reconcileKeptScreenshots,
   summarizeReviewRatings,
 } from './src/utils/reviewHelpers.ts';
+import {
+  buildRobotsTxt,
+  buildSitemapXml,
+  injectSeoMetaIntoHtml,
+  normalizeSiteUrl,
+} from './src/utils/seo.ts';
 import { buildSampleApkBuffer } from './src/server/apkZip.ts';
 import {
   DEFAULT_CONTACT_SETTINGS,
@@ -1860,6 +1866,35 @@ async function createServer() {
     next(err);
   });
 
+  // ---------------- SEO ROUTES (robots.txt & sitemap.xml) ----------------
+
+  const resolvePublicSiteUrl = (): string => normalizeSiteUrl(process.env.APP_URL);
+
+  app.get('/robots.txt', (_req, res) => {
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(buildRobotsTxt(resolvePublicSiteUrl()));
+  });
+
+  app.get('/sitemap.xml', (_req, res) => {
+    const today = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(
+      buildSitemapXml(
+        resolvePublicSiteUrl(),
+        [{ path: '/', changefreq: 'weekly', priority: '1.0', lastmod: today }],
+        today
+      )
+    );
+  });
+
+  // Prevent search engines from indexing the private admin console
+  app.use(['/admin', '/admin/*'], (_req, res, next) => {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    next();
+  });
+
   // ---------------- VITE / STATIC SPA SERVING ----------------
 
   if (!IS_PROD) {
@@ -1871,9 +1906,22 @@ async function createServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    const indexHtmlPath = path.resolve(distDir, 'index.html');
+    const cachedProdHtml = fs.existsSync(indexHtmlPath)
+      ? injectSeoMetaIntoHtml(fs.readFileSync(indexHtmlPath, 'utf-8'), {
+          siteUrl: resolvePublicSiteUrl(),
+          googleVerification: process.env.GOOGLE_SITE_VERIFICATION,
+        })
+      : null;
+
+    app.use(express.static(distDir, { index: false }));
     app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distDir, 'index.html'));
+      if (cachedProdHtml) {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.send(cachedProdHtml);
+        return;
+      }
+      res.sendFile(indexHtmlPath);
     });
   }
 
