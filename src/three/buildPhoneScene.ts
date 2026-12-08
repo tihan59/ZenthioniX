@@ -93,11 +93,19 @@ function normalizePlanarUVs(geo: THREE.BufferGeometry, width: number, height: nu
  * orbital TubeGeometry trim, seamless grounded studio floor, contact shadow disc,
  * and 64 instanced architectural calibration pins.
  */
+export interface PhoneAssemblyQuality {
+  enableShadows?: boolean;
+  enableAnisotropyBrdf?: boolean;
+}
+
 export function buildPhoneAssembly(
   maxAnisotropy: number,
   isSoftwareGl: boolean,
   initialApp: AppRelease | null,
+  quality?: PhoneAssemblyQuality,
 ): PhoneAssemblyRefs {
+  const useShadows = quality?.enableShadows ?? !isSoftwareGl;
+  const useAnisoBrdf = quality?.enableAnisotropyBrdf ?? !isSoftwareGl;
   const geometries: THREE.BufferGeometry[] = [];
   const materials: THREE.Material[] = [];
   const textures: THREE.Texture[] = [];
@@ -145,7 +153,7 @@ export function buildPhoneAssembly(
   const floorMesh = new THREE.Mesh(floorGeo, floorMat);
   floorMesh.rotation.x = -Math.PI / 2;
   floorMesh.position.y = 0;
-  floorMesh.receiveShadow = !isSoftwareGl;
+  floorMesh.receiveShadow = useShadows;
   root.add(floorMesh);
 
   // 2. Soft radial contact shadow disc directly above floor (disjoint depth >= 0.015)
@@ -186,8 +194,8 @@ export function buildPhoneAssembly(
   );
   const plinthMesh = new THREE.Mesh(plinthGeo, plinthMat);
   plinthMesh.position.y = 0.02;
-  plinthMesh.receiveShadow = !isSoftwareGl;
-  plinthMesh.castShadow = !isSoftwareGl;
+  plinthMesh.receiveShadow = useShadows;
+  plinthMesh.castShadow = useShadows;
   root.add(plinthMesh);
 
   // Recessed glowing calibration ring embedded in plinth step
@@ -219,7 +227,7 @@ export function buildPhoneAssembly(
   );
   const capMesh = new THREE.Mesh(capGeo, capMat);
   capMesh.position.y = 0.312;
-  capMesh.receiveShadow = !isSoftwareGl;
+  capMesh.receiveShadow = useShadows;
   root.add(capMesh);
 
   // Subtle machined cradle risers that hold the phone upright above the plinth
@@ -313,7 +321,7 @@ export function buildPhoneAssembly(
       color: FINISH_PALETTE.obsidian.frame,
       metalness: 0.92,
       roughness: 0.24,
-      anisotropy: isSoftwareGl ? 0 : 0.72,
+      anisotropy: useAnisoBrdf ? 0.72 : 0,
       bumpMap: brushedTex,
       bumpScale: 0.006,
       clearcoat: 0.25,
@@ -379,8 +387,8 @@ export function buildPhoneAssembly(
   );
   frameGeo.translate(0, 0, -frameDepth / 2);
   const frameMesh = new THREE.Mesh(frameGeo, frameMaterial);
-  frameMesh.castShadow = !isSoftwareGl;
-  frameMesh.receiveShadow = !isSoftwareGl;
+  frameMesh.castShadow = useShadows;
+  frameMesh.receiveShadow = useShadows;
   frameLayer.add(frameMesh);
 
   // Mid-chassis solid spine

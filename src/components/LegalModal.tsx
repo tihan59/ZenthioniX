@@ -29,7 +29,7 @@ export function LegalModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 p-4 backdrop-blur-xs dark:bg-[#04060e]/82"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/65 p-4 md:backdrop-blur-xs dark:bg-[#04060e]/86"
       role="dialog"
       aria-modal="true"
       aria-labelledby="legal-modal-title"

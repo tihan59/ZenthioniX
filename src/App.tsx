@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Loader2, Mail, ShieldCheck, X } from 'lucide-react';
 import {
   DEFAULT_CONTACT_SETTINGS,
@@ -17,7 +17,6 @@ import {
   runSemanticSearch,
   updateStage3DSettings,
 } from './lib/api';
-import { fetchPublishedAppsFromFirestore } from './lib/firebase';
 import { filterAppsLocal, formatDownloads, formatFileSize } from './utils/apkHelpers';
 import {
   applyThemeToDocument,
@@ -34,11 +33,14 @@ import { SmartSearchBar, type SearchMode, type SortOption } from './components/S
 import { AppCard } from './components/AppCard';
 import { AppDetailModal } from './components/AppDetailModal';
 import { InstallGuideModal } from './components/InstallGuideModal';
-import { AdminPanel } from './components/AdminPanel';
 import { CyberServicesSection } from './components/CyberServicesSection';
 import { FaqSection } from './components/FaqSection';
 import { LegalModal } from './components/LegalModal';
 import { AboutSection } from './components/AboutSection';
+
+const AdminPanel = lazy(() =>
+  import('./components/AdminPanel').then((mod) => ({ default: mod.AdminPanel })),
+);
 
 function getRouteFromPath(pathname: string): 'store' | 'admin' {
   return pathname === '/admin' || pathname.startsWith('/admin/') ? 'admin' : 'store';
@@ -168,26 +170,27 @@ export default function App() {
     setCatalogError(null);
     try {
       const serverApps = await fetchPublicApps();
-      let merged = serverApps;
-
-      // Read-only Firestore check when available (non-blocking)
-      try {
-        const fsApps = await fetchPublishedAppsFromFirestore();
-        if (fsApps.length > 0) {
-          const existingIds = new Set(serverApps.map((a) => a.id));
-          const extra = fsApps.filter((a) => !existingIds.has(a.id));
-          if (extra.length > 0) {
-            merged = [...serverApps, ...extra];
-          }
-        }
-      } catch {
-        // Keep Express catalog if Firestore rules reject empty unauthenticated check or offline
-      }
-
-      setApps(merged);
+      setApps(serverApps);
       setSelected3DAppId((prev) =>
-        merged.some((a) => a.id === prev) ? prev : merged[0]?.id || '',
+        serverApps.some((a) => a.id === prev) ? prev : serverApps[0]?.id || '',
       );
+
+      // Only pull the heavy Firebase SDK chunk as a fallback when Express returns no apps,
+      // saving mobile visitors from downloading & parsing Firebase on every visit.
+      if (serverApps.length === 0) {
+        void import('./lib/firebase')
+          .then((mod) => mod.fetchPublishedAppsFromFirestore())
+          .then((fsApps) => {
+            if (fsApps.length === 0) return;
+            setApps(fsApps);
+            setSelected3DAppId((prev) =>
+              fsApps.some((a) => a.id === prev) ? prev : fsApps[0]?.id || '',
+            );
+          })
+          .catch(() => {
+            // Keep Express catalog if Firestore rules reject empty unauthenticated check or offline
+          });
+      }
     } catch (err) {
       setCatalogError(err instanceof Error ? err.message : 'Unable to refresh catalog.');
     } finally {
@@ -397,16 +400,25 @@ export default function App() {
 
       {route === 'admin' ? (
         <div className="flex-1">
-          <AdminPanel
-            authToken={adminSession?.token || null}
-            adminUsername={adminSession?.username || null}
-            contactSettings={contactSettings}
-            onContactSaved={setContactSettings}
-            onAuthChange={setAdminSession}
-            onCatalogMutated={loadPublicCatalog}
-            onEdit3DStage={() => jumpToSection('showcase')}
-            onNotify={showToast}
-          />
+          <Suspense
+            fallback={
+              <div className="flex min-h-[50vh] items-center justify-center text-sm text-slate-600 dark:text-slate-400">
+                <Loader2 className="mr-2.5 h-4 w-4 animate-spin text-cyan-600 dark:text-cyan-300" />
+                <span>Loading admin console…</span>
+              </div>
+            }
+          >
+            <AdminPanel
+              authToken={adminSession?.token || null}
+              adminUsername={adminSession?.username || null}
+              contactSettings={contactSettings}
+              onContactSaved={setContactSettings}
+              onAuthChange={setAdminSession}
+              onCatalogMutated={loadPublicCatalog}
+              onEdit3DStage={() => jumpToSection('showcase')}
+              onNotify={showToast}
+            />
+          </Suspense>
         </div>
       ) : (
         <main className="flex-1">

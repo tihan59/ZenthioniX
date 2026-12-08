@@ -33,7 +33,7 @@ export function AppCard({
 
   return (
     <article
-      className={`group flex flex-col justify-between rounded-xl border p-5 sm:p-6 bg-white shadow-xs will-change-transform transition-[transform,translate,scale,border-color,background-color,box-shadow] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] hover:shadow-[0_16px_32px_-16px_rgba(15,23,42,0.18)] motion-safe:hover:-translate-y-1 motion-safe:hover:scale-[1.015] dark:bg-[#0e1326] dark:shadow-none dark:hover:bg-[#10162c] dark:hover:shadow-[0_16px_32px_-16px_rgba(2,6,23,0.9)] ${
+      className={`group flex flex-col justify-between rounded-xl border p-5 sm:p-6 bg-white shadow-xs transition-[transform,border-color,background-color,box-shadow] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] md:hover:shadow-[0_16px_32px_-16px_rgba(15,23,42,0.18)] md:motion-safe:hover:-translate-y-1 md:motion-safe:hover:scale-[1.015] dark:bg-[#0e1326] dark:shadow-none dark:md:hover:bg-[#10162c] dark:md:hover:shadow-[0_16px_32px_-16px_rgba(2,6,23,0.9)] ${
         isSelectedIn3D
           ? 'border-cyan-500/60 hover:border-cyan-600 dark:border-cyan-400/40 dark:hover:border-cyan-400/60'
           : 'border-slate-200 hover:border-cyan-500/45 dark:border-slate-400/14 dark:hover:border-cyan-400/32'

@@ -1914,7 +1914,19 @@ async function createServer() {
         })
       : null;
 
-    app.use(express.static(distDir, { index: false }));
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          // Vite fingerprinted JS/CSS bundles can be cached immutably
+          if (/[/\\]assets[/\\].*-[A-Za-z0-9_-]{8,}\.(js|css|woff2?)$/i.test(filePath)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (/\.(png|jpe?g|webp|svg|ico)$/i.test(filePath)) {
+            res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
+          }
+        },
+      }),
+    );
     app.get('*', (_req, res) => {
       if (cachedProdHtml) {
         res.setHeader('Content-Type', 'text/html; charset=utf-8');

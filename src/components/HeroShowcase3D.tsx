@@ -13,6 +13,7 @@ import {
 } from '../three/buildPhoneScene';
 import { drawPhoneScreenCanvas } from '../three/phoneTextures';
 import type { AppRelease, CameraPreset, ChassisFinish, Stage3DSettings } from '../types';
+import { computeRenderProfile } from '../utils/renderPerf';
 import type { ResolvedTheme } from '../utils/theme';
 
 interface HeroShowcase3DProps {
@@ -31,6 +32,8 @@ interface HeroShowcase3DProps {
 // Pre-allocated scratch math helpers (zero per-frame GC allocations)
 const _targetCamPos = new THREE.Vector3();
 const _targetLookAt = new THREE.Vector3();
+const _prevCamPos = new THREE.Vector3();
+const _prevTarget = new THREE.Vector3();
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -183,13 +186,28 @@ export function HeroShowcase3D({
     if (!container) return;
 
     reducedMotionRef.current = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const isCoarsePointer = window.matchMedia('(pointer: coarse)').matches;
     const isSoftwareGl = detectSoftwareWebGL();
+    const width = Math.max(container.clientWidth, 320);
+    const height = Math.max(container.clientHeight, 420);
+    const navExt = navigator as Navigator & { deviceMemory?: number };
+    const profile = computeRenderProfile({
+      isSoftwareGl,
+      viewportWidth: width,
+      isCoarsePointer,
+      devicePixelRatio: window.devicePixelRatio || 1,
+      hardwareConcurrency: navigator.hardwareConcurrency,
+      deviceMemory: navExt.deviceMemory,
+      reducedMotion: reducedMotionRef.current,
+    });
+    container.dataset.renderTier = profile.tier;
+    container.dataset.renderMode = profile.renderMode;
 
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({
-        antialias: !isSoftwareGl,
-        powerPreference: 'high-performance',
+        antialias: profile.antialias,
+        powerPreference: profile.tier === 'mobile-lite' ? 'default' : 'high-performance',
         alpha: false,
         // Keep the last rendered frame intact between on-demand paints on software WebGL
         preserveDrawingBuffer: isSoftwareGl,
@@ -199,16 +217,15 @@ export function HeroShowcase3D({
       return;
     }
 
-    const width = Math.max(container.clientWidth, 320);
-    const height = Math.max(container.clientHeight, 420);
-
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.22;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(profile.pixelRatio);
     renderer.setSize(width, height);
-    renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.enabled = profile.enableShadows;
+    if (profile.enableShadows) {
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    }
 
     const canvasEl = renderer.domElement;
     canvasElRef.current = canvasEl;
@@ -253,10 +270,16 @@ export function HeroShowcase3D({
     controls.maxDistance = 12.0;
     controls.minPolarAngle = 0.28;
     controls.maxPolarAngle = Math.PI / 2 - 0.04;
-    controls.enableDamping = !isSoftwareGl;
-    controls.dampingFactor = 0.06;
+    controls.enableDamping = profile.enableDamping;
+    controls.dampingFactor = 0.08;
     controls.autoRotate = false;
     controls.update();
+    // OrbitControls forces touch-action: none inline, which blocks vertical scrolling on mobile.
+    // Re-applying pan-y lets single-finger vertical swipes scroll smoothly while horizontal drag
+    // rotates the 3D phone and two-finger pinch zooms it.
+    if (profile.useTouchPanY) {
+      canvasEl.style.touchAction = 'pan-y';
+    }
 
     // Balanced 3-Point Warm/Cool Studio Lighting Rig (same intensities on GPU & software WebGL)
     const isLightInit = themeRef.current === 'light';
@@ -270,8 +293,8 @@ export function HeroShowcase3D({
 
     const keyLight = new THREE.DirectionalLight(0xffe8cc, 2.55);
     keyLight.position.set(4.5, 7.2, 5.2);
-    keyLight.castShadow = !isSoftwareGl;
-    if (!isSoftwareGl) {
+    keyLight.castShadow = profile.enableShadows;
+    if (profile.enableShadows) {
       keyLight.shadow.mapSize.set(1024, 1024);
       keyLight.shadow.camera.near = 1;
       keyLight.shadow.camera.far = 20;
@@ -292,8 +315,8 @@ export function HeroShowcase3D({
     violetRim.position.set(3.8, 2.2, -4.5);
     scene.add(violetRim);
 
-    // Subtle softbox specular panel on GPU only
-    if (!isSoftwareGl) {
+    // Subtle softbox specular panel on capable desktop GPUs only (expensive LTC lookup on mobile GPUs)
+    if (profile.enableRectAreaLight) {
       RectAreaLightUniformsLib.init();
       const softbox = new THREE.RectAreaLight(0xe0f2fe, 2.2, 3.6, 5.0);
       softbox.position.set(-3.4, 3.4, 3.2);
@@ -302,16 +325,20 @@ export function HeroShowcase3D({
     }
 
     // Build Composite 11-Part Smartphone + Studio Plinth + Instanced Pins
-    const maxAniso = renderer.capabilities.getMaxAnisotropy();
-    const assembly = buildPhoneAssembly(maxAniso, isSoftwareGl, selectedAppRef.current);
+    const hwAniso = renderer.capabilities.getMaxAnisotropy();
+    const texAniso = Math.min(hwAniso, profile.maxTextureAnisotropy);
+    const assembly = buildPhoneAssembly(texAniso, isSoftwareGl, selectedAppRef.current, {
+      enableShadows: profile.enableShadows,
+      enableAnisotropyBrdf: profile.enableAnisotropyBrdf,
+    });
     applyChassisFinish(assembly, finishRef.current);
     applyExplodedOffset(assembly, explodedTargetRef.current);
     applyStudioTheme(assembly, themeRef.current);
     scene.add(assembly.root);
     assemblyRef.current = assembly;
 
-    // Pre-warm shaders once on GPU
-    if (!isSoftwareGl) {
+    // Pre-warm shaders once on desktop GPU (avoids long main-thread stall on mobile first paint)
+    if (profile.precompileShaders) {
       renderer.compile(scene, camera);
     }
 
@@ -339,14 +366,20 @@ export function HeroShowcase3D({
     let lastTime = performance.now();
 
     function drawFrame(dt: number): boolean {
-      const stillMoving = stepTransitions(dt);
+      const stillTransitioning = stepTransitions(dt);
+      _prevCamPos.copy(camera.position);
+      _prevTarget.copy(controls.target);
       updatingControls = true;
       controls.update();
       updatingControls = false;
+      const dampingMoving =
+        profile.enableDamping &&
+        (camera.position.distanceToSquared(_prevCamPos) > 1e-7 ||
+          controls.target.distanceToSquared(_prevTarget) > 1e-7);
       renderer.render(scene, camera);
       framesRendered += 1;
       container!.dataset.framesRendered = String(framesRendered);
-      return stillMoving;
+      return stillTransitioning || dampingMoving;
     }
 
     function afterDraw(cb: () => void) {
@@ -464,19 +497,30 @@ export function HeroShowcase3D({
 
     requestRenderRef.current = requestRender;
 
-    // Gentle idle breathing loop strictly on real GPUs (software WebGL stays crisp on-demand)
+    // Viewport visibility, tab visibility, and active scroll guards save GPU/battery
     let gpuIdleId = 0;
+    let scrollResumeTimer = 0;
     let userDragging = false;
+    let isHeroVisible = true;
+    let isPageVisible = !document.hidden;
+    let isWindowScrolling = false;
+
     const onControlStart = () => {
       userDragging = true;
       transitionActiveRef.current = false;
+      if (profile.renderMode === 'on-demand') {
+        requestRender();
+      }
     };
     const onControlEnd = () => {
       userDragging = false;
+      if (profile.renderMode === 'on-demand') {
+        requestRender();
+      }
     };
     const onControlChange = () => {
       if (updatingControls) return;
-      if (isSoftwareGl || reducedMotionRef.current) {
+      if (profile.renderMode === 'on-demand') {
         requestRender();
       }
     };
@@ -484,45 +528,118 @@ export function HeroShowcase3D({
     controls.addEventListener('end', onControlEnd);
     controls.addEventListener('change', onControlChange);
 
-    if (!isSoftwareGl && !reducedMotionRef.current) {
-      const clock = new THREE.Clock();
-      const gpuTick = () => {
-        if (disposed) return;
-        gpuIdleId = window.requestAnimationFrame(gpuTick);
-        if (contextLost) return;
-        const dt = Math.min(clock.getDelta(), 0.05);
-        const elapsed = clock.elapsedTime;
-        assembly.phonePivot.position.y = 2.02 + Math.sin(elapsed * 1.15) * 0.045;
+    const startContinuousLoopIfReady = () => {
+      if (
+        disposed ||
+        gpuIdleId !== 0 ||
+        profile.renderMode !== 'continuous' ||
+        !isHeroVisible ||
+        !isPageVisible ||
+        isWindowScrolling
+      ) {
+        return;
+      }
+      lastTime = performance.now();
+      gpuIdleId = window.requestAnimationFrame(gpuTick);
+    };
+
+    const stopContinuousLoop = () => {
+      if (gpuIdleId !== 0) {
+        window.cancelAnimationFrame(gpuIdleId);
+        gpuIdleId = 0;
+      }
+    };
+
+    let idleElapsed = 0;
+    function gpuTick(now: number) {
+      gpuIdleId = 0;
+      if (disposed || !isHeroVisible || !isPageVisible || isWindowScrolling) return;
+      if (!contextLost) {
+        const dt = Math.min(Math.max((now - lastTime) / 1000, 0), 0.05);
+        lastTime = now;
+        idleElapsed += dt;
+        assembly.phonePivot.position.y = 2.02 + Math.sin(idleElapsed * 1.15) * 0.045;
         if (!userDragging) {
-          assembly.orbitalRing.rotation.y = elapsed * 0.14;
+          assembly.orbitalRing.rotation.y = idleElapsed * 0.14;
         }
         drawFrame(dt);
-      };
+      }
       gpuIdleId = window.requestAnimationFrame(gpuTick);
-    } else {
-      // Paint immediately on first mount so the canvas is never blank, then gate subsequent draws
-      drawFrame(0);
     }
 
-    // ResizeObserver for smooth responsive canvas sizing
+    const onVisibilityChange = () => {
+      isPageVisible = !document.hidden;
+      if (!isPageVisible) {
+        stopContinuousLoop();
+      } else {
+        startContinuousLoopIfReady();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    const onWindowScroll = () => {
+      if (profile.renderMode !== 'continuous') return;
+      isWindowScrolling = true;
+      stopContinuousLoop();
+      window.clearTimeout(scrollResumeTimer);
+      scrollResumeTimer = window.setTimeout(() => {
+        isWindowScrolling = false;
+        startContinuousLoopIfReady();
+      }, 140);
+    };
+    window.addEventListener('scroll', onWindowScroll, { passive: true });
+
+    let intersectionObserver: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      intersectionObserver = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          isHeroVisible = Boolean(entry?.isIntersecting);
+          if (!isHeroVisible) {
+            stopContinuousLoop();
+          } else if (profile.renderMode === 'continuous') {
+            startContinuousLoopIfReady();
+          }
+        },
+        { rootMargin: '80px 0px' },
+      );
+      intersectionObserver.observe(container);
+    }
+
+    // Always paint immediately on first mount so the canvas is never blank
+    drawFrame(0);
+    if (profile.renderMode === 'continuous') {
+      startContinuousLoopIfReady();
+    }
+
+    // ResizeObserver: ignore sub-pixel / mobile URL-bar height jitter
     let lastW = width;
     let lastH = height;
     const resizeObserver = new ResizeObserver(() => {
       if (disposed || !container) return;
       const nw = Math.max(container.clientWidth, 280);
       const nh = Math.max(container.clientHeight, 360);
-      if (nw === lastW && nh === lastH) return;
+      if (Math.abs(nw - lastW) <= 1 && Math.abs(nh - lastH) <= 1) return;
+      const crossedBreakpoint = (nw >= 1024) !== (lastW >= 1024);
+      const widthChanged = Math.abs(nw - lastW) > 12;
       lastW = nw;
       lastH = nh;
       camera.aspect = nw / nh;
       camera.updateProjectionMatrix();
       renderer.setSize(nw, nh);
-      const pose = getCameraPose(presetRef.current, nw >= 1024);
-      camera.position.set(...pose.pos);
-      controls.target.set(...pose.target);
-      updatingControls = true;
-      controls.update();
-      updatingControls = false;
+      if (crossedBreakpoint || widthChanged) {
+        const pose = getCameraPose(presetRef.current, nw >= 1024);
+        camera.position.set(...pose.pos);
+        controls.target.set(...pose.target);
+        updatingControls = true;
+        controls.update();
+        updatingControls = false;
+      }
+      if (nw < 1024 || isCoarsePointer) {
+        canvasEl.style.touchAction = 'pan-y';
+      } else {
+        canvasEl.style.touchAction = 'none';
+      }
       requestRender();
     });
     resizeObserver.observe(container);
@@ -537,8 +654,12 @@ export function HeroShowcase3D({
       controlsRef.current = null;
       canvasElRef.current = null;
       window.cancelAnimationFrame(rafId);
-      window.cancelAnimationFrame(gpuIdleId);
+      stopContinuousLoop();
       window.clearTimeout(timerId);
+      window.clearTimeout(scrollResumeTimer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('scroll', onWindowScroll);
+      intersectionObserver?.disconnect();
       resizeObserver.disconnect();
       controls.removeEventListener('start', onControlStart);
       controls.removeEventListener('end', onControlEnd);
@@ -744,7 +865,7 @@ export function HeroShowcase3D({
                 <button
                   type="button"
                   onClick={onOpenInstallGuide}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200/90 bg-white/88 px-3 py-2 text-xs font-medium text-slate-800 backdrop-blur-xs underline-offset-4 transition-colors hover:text-cyan-700 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-400/20 dark:bg-[#0d1224]/82 dark:text-slate-200 dark:hover:text-cyan-300 lg:rounded-none lg:border-0 lg:bg-transparent lg:px-1.5 lg:text-slate-700 lg:backdrop-blur-none lg:dark:bg-transparent lg:dark:text-slate-300"
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200/95 bg-white/95 px-3 py-2 text-xs font-medium text-slate-800 shadow-xs underline-offset-4 transition-colors hover:text-cyan-700 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-400/22 dark:bg-[#0d1224]/92 dark:text-slate-200 dark:shadow-none dark:hover:text-cyan-300 lg:rounded-none lg:border-0 lg:bg-transparent lg:px-1.5 lg:shadow-none lg:text-slate-700 lg:dark:bg-transparent lg:dark:text-slate-300"
                 >
                   <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span>How to install</span>

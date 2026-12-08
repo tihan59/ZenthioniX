@@ -70,7 +70,7 @@ export function Header({
     : `Light mode${isSystemTheme ? ' (System)' : ''} — click for Dark mode`;
 
   return (
-    <header className="sticky top-0 z-40 h-16 border-b border-slate-200/90 bg-white/95 backdrop-blur-sm transition-colors duration-200 dark:border-slate-400/12 dark:bg-[#070913]/95">
+    <header className="sticky top-0 z-40 h-16 border-b border-slate-200/90 bg-white transition-colors duration-200 md:bg-white/95 md:backdrop-blur-sm dark:border-slate-400/12 dark:bg-[#070913] md:dark:bg-[#070913]/95">
       <div className="mx-auto flex h-full max-w-[1280px] items-center justify-between gap-4 px-5 sm:gap-8 sm:px-8">
         {/* Zone 1: Single-line Brand wordmark */}
         <a

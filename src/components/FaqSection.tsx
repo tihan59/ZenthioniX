@@ -58,7 +58,7 @@ export function FaqSection({ onOpenLegal, onOpenInstallGuide }: FaqSectionProps)
     <section
       id="faq"
       aria-labelledby="faq-heading"
-      className="scroll-mt-20 border-t border-slate-200 bg-white transition-colors duration-200 dark:border-slate-400/12 dark:bg-[#080c1a]"
+      className="scroll-mt-20 border-t border-slate-200 bg-white transition-colors duration-200 [content-visibility:auto] [contain-intrinsic-size:auto_520px] dark:border-slate-400/12 dark:bg-[#080c1a]"
     >
       <div className="mx-auto max-w-[1280px] px-5 py-16 sm:px-8 sm:py-20">
         <div className="grid grid-cols-1 gap-10 lg:grid-cols-12 lg:gap-12">

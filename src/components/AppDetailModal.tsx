@@ -212,7 +212,7 @@ export function AppDetailModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px] sm:p-6 dark:bg-[#04060d]/82"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/68 p-4 md:backdrop-blur-[2px] sm:p-6 dark:bg-[#04060d]/86"
       role="dialog"
       aria-modal="true"
       aria-labelledby="app-detail-title"
@@ -776,7 +776,7 @@ export function AppDetailModal({
       {/* Fullscreen Screenshot Lightbox */}
       {lightboxIdx !== null && safeScreenshots[lightboxIdx] && (
         <div
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/90 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/94 p-4 md:backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
           aria-label={`${app.name} screenshot viewer`}

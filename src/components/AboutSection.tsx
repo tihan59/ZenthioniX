@@ -1,6 +1,6 @@
 import { useState } from 'react';
 
-const PROFILE_PHOTO_SRC = '/assets/aistudio/image_cd119faa.png';
+const PROFILE_PHOTO_SRC = '/assets/founder-avatar.jpg';
 
 export function AboutSection() {
   const [imageError, setImageError] = useState(false);
@@ -9,7 +9,7 @@ export function AboutSection() {
     <section
       id="about"
       aria-labelledby="about-heading"
-      className="scroll-mt-16 border-t border-slate-200 bg-[#f8fafc] transition-colors duration-200 dark:border-slate-400/12 dark:bg-[#070913]"
+      className="scroll-mt-16 border-t border-slate-200 bg-[#f8fafc] transition-colors duration-200 [content-visibility:auto] [contain-intrinsic-size:auto_360px] dark:border-slate-400/12 dark:bg-[#070913]"
     >
       <div className="mx-auto max-w-[1280px] px-5 py-14 sm:px-8 sm:py-20">
         <div className="grid grid-cols-1 items-start gap-8 lg:grid-cols-12 lg:items-center lg:gap-10">
@@ -37,6 +37,8 @@ export function AboutSection() {
                   <img
                     src={PROFILE_PHOTO_SRC}
                     alt="Horram Jawad Tihan"
+                    width={440}
+                    height={440}
                     loading="lazy"
                     decoding="async"
                     referrerPolicy="no-referrer"

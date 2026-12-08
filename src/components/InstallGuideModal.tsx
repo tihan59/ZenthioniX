@@ -43,7 +43,7 @@ export function InstallGuideModal({ open, onClose }: InstallGuideModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px] sm:p-6 dark:bg-[#04060d]/82"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/68 p-4 md:backdrop-blur-[2px] sm:p-6 dark:bg-[#04060d]/86"
       role="dialog"
       aria-modal="true"
       aria-labelledby="install-guide-title"
