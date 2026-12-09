@@ -17,17 +17,20 @@ import {
   User,
 } from 'lucide-react';
 import type { SiteContentSettings } from '../types';
-import { DEFAULT_AVATAR_URL } from '../data/defaultSiteContent';
+import { DEFAULT_AVATAR_URL, DEFAULT_SITE_CONTENT } from '../data/defaultSiteContent';
 import { resetSiteContent, updateSiteContent, uploadAdminAvatar } from '../lib/api';
+import { getFirebaseIdToken, saveSiteContentToFirestore } from '../lib/firebase';
 import {
   MAX_BIO_LINES,
   MAX_FAQ_ITEMS,
   MAX_INSTALL_STEPS,
   MAX_LEGAL_SECTIONS,
+  sanitizeSiteContent,
 } from '../utils/siteContentHelpers';
 
 interface AdminSiteContentTabProps {
   authToken: string;
+  cloudConnected?: boolean;
   content: SiteContentSettings;
   onContentSaved: (next: SiteContentSettings) => void;
   onOpenServicesTab?: () => void;
@@ -72,6 +75,7 @@ function moveItem<T>(list: T[], index: number, direction: -1 | 1): T[] {
 
 export function AdminSiteContentTab({
   authToken,
+  cloudConnected = false,
   content,
   onContentSaved,
   onOpenServicesTab,
@@ -103,7 +107,15 @@ export function AdminSiteContentTab({
     setSaving(true);
     setError(null);
     try {
-      const saved = await updateSiteContent(draft, authToken);
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
+      let saved: SiteContentSettings;
+      if (cloudConnected) {
+        const clean = sanitizeSiteContent(draft);
+        await saveSiteContentToFirestore(clean);
+        saved = await updateSiteContent(clean, activeToken).catch(() => clean);
+      } else {
+        saved = await updateSiteContent(draft, activeToken);
+      }
       setDraft(structuredClone(saved));
       setDirty(false);
       onContentSaved(saved);
@@ -119,7 +131,15 @@ export function AdminSiteContentTab({
     setResetting(true);
     setError(null);
     try {
-      const fresh = await resetSiteContent(authToken);
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
+      let fresh: SiteContentSettings;
+      if (cloudConnected) {
+        fresh = structuredClone(DEFAULT_SITE_CONTENT);
+        await saveSiteContentToFirestore(fresh);
+        fresh = await resetSiteContent(activeToken).catch(() => fresh);
+      } else {
+        fresh = await resetSiteContent(activeToken);
+      }
       setDraft(structuredClone(fresh));
       setDirty(false);
       setConfirmResetOpen(false);
@@ -143,11 +163,15 @@ export function AdminSiteContentTab({
     setUploadingAvatar(true);
     setError(null);
     try {
-      const res = await uploadAdminAvatar(file, authToken);
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
+      const res = await uploadAdminAvatar(file, activeToken);
       setDraft((prev) => ({
         ...prev,
         about: { ...prev.about, avatarUrl: res.avatarUrl },
       }));
+      if (cloudConnected) {
+        await saveSiteContentToFirestore(res.content);
+      }
       onContentSaved(res.content);
       onNotify('Profile photo updated live.');
     } catch (err) {
@@ -783,6 +807,26 @@ export function AdminSiteContentTab({
                       Show Initials Only
                     </button>
                   )}
+                </div>
+                <div className="pt-2">
+                  <label htmlFor="cms-about-avatar-url" className={LABEL_CLS}>
+                    Or paste permanent Profile Photo URL (https://)
+                  </label>
+                  <input
+                    id="cms-about-avatar-url"
+                    type="url"
+                    maxLength={300}
+                    value={/^https:\/\//i.test(draft.about.avatarUrl) ? draft.about.avatarUrl : ''}
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      patchDraft((p) => ({
+                        ...p,
+                        about: { ...p.about, avatarUrl: val || DEFAULT_AVATAR_URL },
+                      }));
+                    }}
+                    placeholder="https://example.com/founder-photo.jpg"
+                    className={INPUT_CLS}
+                  />
                 </div>
               </div>
             </div>

@@ -1,24 +1,32 @@
 # ZenthioniX Firestore Security Specification
 
 ## 1. Data Invariants
-1. **Default Deny**: Every unspecified path is denied for both read and write.
-2. **Public Read Isolation**: Unauthenticated or non-admin callers may only `get` or `list` documents in `/apps/{appId}` where `resource.data.published == true`. Draft apps (`published == false`) are strictly visible to verified admins.
-3. **Admin-Only Catalog Mutations**: Only a verified studio admin (`request.auth.token.email == 'zenthionixhelp@gmail.com' && request.auth.token.email_verified == true` OR a verified user listed in `/admins/{uid}`) may `create`, `update`, or `delete` documents in `/apps/{appId}`.
-4. **No Self-Assigned Admin Roles**: Non-admin users cannot create, update, or delete `/admins/{adminUid}` or list the admin roster.
-5. **Strict Schema & Size Bounds**: Every string field enforces explicit `.size()` bounds, regex patterns (`slug`, `packageId`, `version`, `releaseDate`, `apkFileName`, `downloadFileName`), enum allowlists (`category`, `accentColor`), and strict key allowlists (`hasAll` + `hasOnly` on create; `affectedKeys().hasOnly(...)` on update).
-6. **Immutability & Temporal Integrity**: `ownerId` and `createdAt` are immutable after creation. `createdAt == request.time` on create and `updatedAt == request.time` on update.
-7. **Path Variable Hardening**: Single-document operations validate `isValidId(appId)` / `isValidId(adminUid)` (`^[a-zA-Z0-9_\-]+$`, `<= 128` chars).
+1. **Default Deny**: Every unspecified path is denied for both read and write (`match /{document=**} { allow read, write: if false; }`).
+2. **Public Read Isolation**:
+   - `/apps/{appId}`: Public callers may `get` or `list` only documents where `resource.data.published == true`. Draft apps (`published == false`) are strictly restricted to verified admins.
+   - `/services/{serviceId}`: Public callers may `get` or `list` only documents where `resource.data.active == true`. Inactive services are admin-only.
+   - `/reviews/{reviewId}`: Public callers may `get` or `list` only documents where `resource.data.approved == true` (zero PII stored in this collection).
+   - `/config/{configId}`: Only fixed public storefront config document IDs (`siteContent`, `contact`, `stage`, `servicesMeta`) may be read via `get`; `list` is explicitly denied (`allow list: if false;`).
+3. **PII Split-Collection Isolation**:
+   - `/inquiries/{inquiryId}` contains private customer contact info (`contactValue`, `adminNote`, `targetScope`). Only verified admins (`isAdmin()`) may `get`, `list`, `update`, or `delete`. Public visitors may `create` new inquiries only when enforcing `status == 'new'`, `adminNote == ''`, `isPublic == false`, server timestamps (`request.time`), and strict length bounds.
+   - Approved app reviews are projected (stripped of email/contact/adminNote) into `/reviews/{reviewId}` solely by a verified admin.
+4. **Admin-Only Mutations & No Self-Assigned Roles**:
+   - `isAdmin()` requires `request.auth != null && request.auth.token.email_verified == true` AND either bootstrap email `zenthionixhelp@gmail.com` or verified membership in `/admins/{uid}`.
+   - Non-admin users cannot `get`, `list`, `create`, `update`, or `delete` `/admins/{adminUid}` or mutate `/config/*`, `/services/*`, `/apps/*`, or `/reviews/*`.
+5. **Strict Schema, Size Bounds & Temporal Integrity**:
+   - Every string validates `.size()` bounds and allowlisted regexes (`slug`, `packageId`, `version`, `releaseDate`, `apkFileName`, `downloadFileName`, `sha256`, `iconUrl`, `externalApkUrl`).
+   - All `createdAt` / `updatedAt` timestamps enforce `== request.time` on write and immutability of `createdAt` and `ownerId` on update.
 
 ## 2. The "Dirty Dozen" Adversarial Payloads
-1. **Unauthenticated Create**: Anonymous caller tries `create /apps/evil-app` -> `PERMISSION_DENIED`.
-2. **Unverified Admin Email Spoof**: Caller with `email: "zenthionixhelp@gmail.com"` and `email_verified: false` tries to create `/apps/spoof` -> `PERMISSION_DENIED`.
-3. **Self-Assigned Admin Escalation**: Standard verified user writes `/admins/{theirUid}` with `{ role: "admin" }` -> `PERMISSION_DENIED`.
-4. **Shadow / Ghost Field Injection**: Admin creates `/apps/faizo` with extra undocumented field `isVerified: true` -> `PERMISSION_DENIED`.
-5. **Draft App Scraping**: Public visitor runs `list /apps` without `where('published', '==', true)` when a draft doc exists -> `PERMISSION_DENIED`.
+1. **Unauthenticated Catalog Write**: Anonymous caller attempts `create /apps/evil-app` -> `PERMISSION_DENIED`.
+2. **Unverified Admin Email Spoof**: Caller with `email: "zenthionixhelp@gmail.com"` and `email_verified: false` tries to write `/config/siteContent` -> `PERMISSION_DENIED`.
+3. **Self-Assigned Admin Escalation**: Standard signed-in user writes `/admins/{theirUid}` with `{ role: "admin" }` -> `PERMISSION_DENIED`.
+4. **Shadow / Ghost Field Injection**: Admin writes `/services/audit` with undocumented extra key `priceOverride: 0` -> `PERMISSION_DENIED`.
+5. **Draft App Scraping**: Public visitor runs `list /apps` without `where('published', '==', true)` -> `PERMISSION_DENIED`.
 6. **Direct Draft Read**: Public visitor runs `get /apps/unreleased-draft` where `published == false` -> `PERMISSION_DENIED`.
-7. **ID Poisoning**: Admin creates `/apps/` with a 300-character or path-traversal ID (`../etc`) -> `PERMISSION_DENIED`.
-8. **Backdated Timestamp Attack**: Admin creates `/apps/demo` with client-supplied `createdAt` instead of `request.time` -> `PERMISSION_DENIED`.
-9. **Immutable Owner Rewrite**: Admin updates `/apps/faizo` trying to modify `ownerId` or `createdAt` -> `PERMISSION_DENIED`.
-10. **Non-APK Extension Bypass**: Admin creates `/apps/bad` with `apkFileName: "payload.exe"` -> `PERMISSION_DENIED`.
-11. **Oversized String DoW Attack**: Admin updates `/apps/faizo` with a 50KB `description` string -> `PERMISSION_DENIED`.
-12. **Admin Roster Enumeration**: Signed-in non-admin runs `list /admins` or `get /admins/otherUid` -> `PERMISSION_DENIED`.
+7. **PII Inquiry Leak**: Public visitor or non-admin signed-in user runs `get /inquiries/{id}` or `list /inquiries` -> `PERMISSION_DENIED`.
+8. **Auto-Approved Review Spoof**: Visitor creates `/inquiries/{id}` with `isPublic: true` or `status: 'replied'`, OR directly writes `/reviews/{id}` -> `PERMISSION_DENIED`.
+9. **XSS / `javascript:` URL Injection**: Admin writes `/apps/{id}` with `iconUrl: "javascript:alert(1)"` or `externalApkUrl: "javascript:alert(1)"` -> `PERMISSION_DENIED`.
+10. **Immutable Owner / CreatedAt Rewrite**: Admin updates `/services/{id}` or `/apps/{id}` modifying `ownerId` or `createdAt` -> `PERMISSION_DENIED`.
+11. **Backdated Timestamp Attack**: Caller submits client-fabricated `createdAt` or `updatedAt` instead of `request.time` -> `PERMISSION_DENIED`.
+12. **Config Enumeration / Oversized Payload**: Public caller runs `list /config` OR admin sends a 50KB `title` in `/services/{id}` -> `PERMISSION_DENIED`.

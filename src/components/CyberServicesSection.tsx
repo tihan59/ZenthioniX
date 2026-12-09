@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { DEFAULT_SITE_CONTENT } from '../data/defaultSiteContent';
 import { submitServiceInquiry } from '../lib/api';
+import { submitInquiryToFirestore } from '../lib/firebase';
 import type {
   AccentColor,
   CyberService,
@@ -167,23 +168,56 @@ export function CyberServicesSection({
 
     setSubmitting(true);
     try {
-      const res = await submitServiceInquiry({
+      const chosenTitle =
+        services.find((s) => s.id === selectedServiceId)?.title || 'Custom Cyber Service';
+
+      if (honeypot.trim()) {
+        setReceipt({ referenceCode: 'ZX-OK', serviceTitle: chosenTitle });
+        resetFormFields();
+        onNotify('Request sent — we will contact you as soon as possible.');
+        return;
+      }
+
+      let refCode = '';
+      let docId = '';
+      try {
+        const res = await submitServiceInquiry({
+          name: name.trim(),
+          contactMethod,
+          contactValue: contactValue.trim(),
+          serviceId: selectedServiceId,
+          targetScope: targetScope.trim(),
+          urgency,
+          message: message.trim(),
+          authorized,
+          companyWebsite: honeypot,
+        });
+        refCode = res.referenceCode;
+        docId = res.id || `inq-${Date.now()}`;
+      } catch {
+        docId = `inq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        refCode = `ZX-${Math.floor(100000 + Math.random() * 900000)}`;
+      }
+
+      await submitInquiryToFirestore({
+        id: docId,
+        referenceCode: refCode,
+        kind: 'service',
         name: name.trim(),
         contactMethod,
         contactValue: contactValue.trim(),
         serviceId: selectedServiceId,
+        serviceTitle: chosenTitle,
         targetScope: targetScope.trim(),
         urgency,
         message: message.trim(),
-        authorized,
-        companyWebsite: honeypot,
+      }).catch((fsErr) => {
+        if (!refCode) throw fsErr;
       });
 
-      const chosen =
-        services.find((s) => s.id === selectedServiceId)?.title || 'Custom Cyber Service';
-      setReceipt({ referenceCode: res.referenceCode, serviceTitle: chosen });
+      setReceipt({ referenceCode: refCode, serviceTitle: chosenTitle });
       resetFormFields();
-      onNotify(`Request ${res.referenceCode} sent — we will contact you as soon as possible.`);
+      onNotify(`Request ${refCode} sent — we will contact you as soon as possible.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to send request. Please try again.');
     } finally {

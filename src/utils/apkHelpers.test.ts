@@ -40,12 +40,13 @@ test('isValidApkFilename rejects path traversal and non-apk extensions', () => {
   assert.equal(isValidApkFilename('.apk'), false);
 });
 
-test('isSafeIconUrl blocks javascript: and external URLs', () => {
+test('isSafeIconUrl blocks unsafe schemes and permits local or https URLs', () => {
   assert.equal(isSafeIconUrl(''), true);
   assert.equal(isSafeIconUrl('/src/assets/images/icon_faizoworld_123.jpg'), true);
   assert.equal(isSafeIconUrl('/api/icons/custom-icon.png'), true);
+  assert.equal(isSafeIconUrl('https://cdn.example.com/icon.png'), true);
+  assert.equal(isSafeIconUrl('http://insecure.example/icon.png'), false);
   assert.equal(isSafeIconUrl('javascript:alert(1)'), false);
-  assert.equal(isSafeIconUrl('https://evil.example/icon.png'), false);
   assert.equal(isSafeIconUrl('/api/icons/../../etc/passwd'), false);
 });
 
@@ -56,7 +57,7 @@ test('slugifyAppName and normalizeVersion handle edge cases', () => {
   assert.equal(normalizeVersion('V2.0.0'), 'v2.0.0');
 });
 
-test('validateAppForm catches missing required fields and invalid extensions', () => {
+test('validateAppForm catches missing required fields and supports external https APK URLs', () => {
   const bad = validateAppForm({
     name: '',
     version: 'not-a-version',
@@ -65,6 +66,7 @@ test('validateAppForm catches missing required fields and invalid extensions', (
     releaseDate: '12/07/2026',
     requireApk: true,
     apkFilename: 'archive.zip',
+    externalApkUrl: 'http://insecure.example/app.apk',
   });
   assert.equal(bad.valid, false);
   assert.ok(bad.errors.name);
@@ -73,8 +75,9 @@ test('validateAppForm catches missing required fields and invalid extensions', (
   assert.ok(bad.errors.description);
   assert.ok(bad.errors.releaseDate);
   assert.ok(bad.errors.apk);
+  assert.ok(bad.errors.externalApkUrl);
 
-  const good = validateAppForm({
+  const goodWithExternal = validateAppForm({
     name: 'FaizoWorld',
     version: 'v1.5.0',
     category: 'Social & Worlds',
@@ -82,10 +85,11 @@ test('validateAppForm catches missing required fields and invalid extensions', (
     releaseDate: '2026-12-07',
     packageId: 'com.zenthionix.faizoworld',
     requireApk: true,
-    apkFilename: 'FaizoWorld-v1.5.0.apk',
+    apkFilename: null,
+    externalApkUrl: 'https://github.com/zenthionix/releases/download/v1.5.0/FaizoWorld.apk',
   });
-  assert.equal(good.valid, true);
-  assert.deepEqual(good.errors, {});
+  assert.equal(goodWithExternal.valid, true);
+  assert.deepEqual(goodWithExternal.errors, {});
 });
 
 test('filterAppsLocal filters by category and keyword without mutating input', () => {

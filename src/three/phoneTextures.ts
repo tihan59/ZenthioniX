@@ -395,7 +395,7 @@ export function drawPhoneScreenCanvas(
   ctx.fillStyle = '#f8fafc';
   ctx.font = '700 40px "Bricolage Grotesque", system-ui, sans-serif';
   ctx.textAlign = 'center';
-  ctx.fillText(app.name.slice(0, 18), w / 2, 412);
+  ctx.fillText((app.name || 'App').slice(0, 18), w / 2, 412);
 
   // Clean unboxed metadata row with typographic separators
   ctx.fillStyle = '#94a3b8';
@@ -429,8 +429,8 @@ export function drawPhoneScreenCanvas(
   ctx.stroke();
 
   const rows: Array<[string, string]> = [
-    ['Package', app.packageId.slice(0, 26)],
-    ['Requires', app.minAndroid],
+    ['Package', (app.packageId || 'com.zenthionix.app').slice(0, 26)],
+    ['Requires', app.minAndroid || 'Android 9.0+'],
     ['Signature', 'Verified APK'],
   ];
   rows.forEach(([label, val], idx) => {

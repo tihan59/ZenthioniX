@@ -5,18 +5,20 @@ import {
   signInWithPopup,
   signInWithEmailAndPassword,
   signOut,
-  onAuthStateChanged,
+  onIdTokenChanged,
   type User,
 } from 'firebase/auth';
 import {
   getFirestore,
   collection,
   doc,
+  getDoc,
   getDocFromServer,
   getDocs,
   setDoc,
   updateDoc,
   deleteDoc,
+  writeBatch,
   query,
   where,
   limit,
@@ -24,7 +26,22 @@ import {
   Timestamp,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import type { AppRelease } from '../types';
+import { sanitizeSiteContent } from '../utils/siteContentHelpers';
+import { isSafeIconUrl, isSafeHttpsUrl, isValidCategory } from '../utils/apkHelpers';
+import { isSafeScreenshotUrl } from '../utils/reviewHelpers';
+import type {
+  AppRelease,
+  AppVersionEntry,
+  CyberService,
+  DailyDownloadRecord,
+  InquiryStatus,
+  PublicAppReview,
+  ServiceInquiry,
+  SiteContactSettings,
+  SiteContentSettings,
+  Stage3DSettings,
+} from '../types';
+import { DATE_KEY_RE, sanitizeDailyDownloadRecords } from '../utils/downloadStatsHelpers';
 
 export const ADMIN_BOOTSTRAP_EMAIL = 'zenthionixhelp@gmail.com';
 
@@ -125,7 +142,32 @@ export async function signOutFirebase(): Promise<void> {
 }
 
 export function subscribeToFirebaseAuth(cb: (user: User | null) => void): () => void {
-  return onAuthStateChanged(auth, cb);
+  return onIdTokenChanged(auth, cb);
+}
+
+export async function getFirebaseIdToken(forceRefresh = false): Promise<string | null> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return null;
+  try {
+    return await user.getIdToken(forceRefresh);
+  } catch {
+    return null;
+  }
+}
+
+export function formatFirebaseAuthError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+  if (raw.includes('auth/unauthorized-domain')) {
+    return `Domain "${host}" is not authorized in Firebase Console yet. Add "${host}" under Firebase Authentication → Settings → Authorized domains, then retry Google sign-in.`;
+  }
+  if (raw.includes('auth/popup-closed-by-user')) {
+    return 'Google sign-in popup was closed before completing login.';
+  }
+  if (raw.includes('auth/popup-blocked')) {
+    return 'Browser blocked the Google sign-in popup. Allow popups for this site and try again.';
+  }
+  return raw || 'Google sign-in failed.';
 }
 
 function toIsoString(value: unknown, fallback: string): string {
@@ -134,96 +176,162 @@ function toIsoString(value: unknown, fallback: string): string {
   return fallback;
 }
 
-/**
- * Fetches published apps directly from Firestore (bounded query matching security rules).
- */
+function safeDocId(rawId: string, prefix = 'doc'): string {
+  const clean = rawId.trim().replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 120);
+  return clean || `${prefix}-${Date.now()}`;
+}
+
+function safeApkName(raw: string, fallbackSlug: string): string {
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 150);
+  if (cleaned.toLowerCase().endsWith('.apk') && cleaned.length >= 5) {
+    return cleaned;
+  }
+  const base = fallbackSlug.replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 120) || 'zenthionix-app';
+  return `${base}.apk`;
+}
+
+function normalizeSha256(raw: string): string {
+  const hex = raw.trim().replace(/[^a-fA-F0-9]/g, '').slice(0, 64);
+  if (hex.length >= 16) return hex.toLowerCase();
+  return '0'.repeat(64);
+}
+
+function mapDocToAppRelease(id: string, data: Record<string, unknown>): AppRelease {
+  const now = new Date().toISOString();
+  const screenshots = Array.isArray(data.screenshots)
+    ? data.screenshots.filter((u): u is string => typeof u === 'string' && u.length > 0).slice(0, 6)
+    : [];
+  const externalApkUrl =
+    typeof data.externalApkUrl === 'string' && isSafeHttpsUrl(data.externalApkUrl, 500)
+      ? data.externalApkUrl.trim()
+      : '';
+  return {
+    id,
+    name: String(data.name ?? ''),
+    slug: String(data.slug ?? id),
+    packageId: String(data.packageId ?? 'com.zenthionix.app'),
+    version: String(data.version ?? 'v1.0.0'),
+    fileSizeBytes: Number(data.fileSizeBytes ?? 0),
+    fileSizeLabel: String(data.fileSizeLabel ?? '0.0 MB'),
+    category: isValidCategory(String(data.category ?? ''))
+      ? (data.category as AppRelease['category'])
+      : 'Utilities & Security',
+    releaseDate: String(data.releaseDate ?? now.slice(0, 10)),
+    minAndroid: String(data.minAndroid ?? 'Android 9.0+'),
+    description: String(data.description ?? ''),
+    releaseNotes: String(data.releaseNotes ?? ''),
+    iconUrl: String(data.iconUrl ?? ''),
+    screenshots,
+    accentColor:
+      data.accentColor === 'violet' || data.accentColor === 'orange' ? data.accentColor : 'cyan',
+    apkFileName: String(data.apkFileName ?? `${id}.apk`),
+    downloadFileName: String(data.downloadFileName ?? `${id}.apk`),
+    ...(externalApkUrl ? { externalApkUrl } : {}),
+    sha256: String(data.sha256 ?? ''),
+    downloads: Number(data.downloads ?? 0),
+    featured: Boolean(data.featured),
+    published: Boolean(data.published),
+    hasCustomApk: Boolean(data.hasCustomApk ?? Boolean(externalApkUrl)),
+    createdAt: toIsoString(data.createdAt, now),
+    updatedAt: toIsoString(data.updatedAt, now),
+  };
+}
+
+// ---------------- APPS COLLECTION ----------------
+
 export async function fetchPublishedAppsFromFirestore(): Promise<AppRelease[]> {
   const path = 'apps';
   try {
     const q = query(collection(db, path), where('published', '==', true), limit(50));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      const now = new Date().toISOString();
-      return {
-        id: d.id,
-        name: String(data.name ?? ''),
-        slug: String(data.slug ?? d.id),
-        packageId: String(data.packageId ?? ''),
-        version: String(data.version ?? 'v1.0.0'),
-        fileSizeBytes: Number(data.fileSizeBytes ?? 0),
-        fileSizeLabel: String(data.fileSizeLabel ?? '0.0 MB'),
-        category: data.category,
-        releaseDate: String(data.releaseDate ?? now.slice(0, 10)),
-        minAndroid: String(data.minAndroid ?? 'Android 9.0+'),
-        description: String(data.description ?? ''),
-        releaseNotes: String(data.releaseNotes ?? ''),
-        iconUrl: String(data.iconUrl ?? ''),
-        accentColor: data.accentColor ?? 'cyan',
-        apkFileName: String(data.apkFileName ?? `${d.id}.apk`),
-        downloadFileName: String(data.downloadFileName ?? `${d.id}.apk`),
-        sha256: String(data.sha256 ?? ''),
-        downloads: Number(data.downloads ?? 0),
-        featured: Boolean(data.featured),
-        published: Boolean(data.published),
-        createdAt: toIsoString(data.createdAt, now),
-        updatedAt: toIsoString(data.updatedAt, now),
-      } as AppRelease;
-    });
+    return snap.docs.map((d) => mapDocToAppRelease(d.id, d.data() as Record<string, unknown>));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
 
-/**
- * Syncs a newly created or updated app release to Firestore when authenticated as Firebase Admin.
- */
-export async function syncAppToFirestore(
-  appData: AppRelease,
-  isUpdate: boolean,
-): Promise<void> {
+export async function fetchAllAppsFromFirestore(): Promise<AppRelease[]> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return [];
+  const path = 'apps';
+  try {
+    const q = query(collection(db, path), limit(100));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => mapDocToAppRelease(d.id, d.data() as Record<string, unknown>));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function syncAppToFirestore(appData: AppRelease, isUpdate: boolean): Promise<void> {
   const user = auth.currentUser;
   if (!user || !isFirebaseAdminUser(user)) return;
 
-  const docPath = `apps/${appData.id}`;
+  const docId = safeDocId(appData.id, 'app');
+  const docPath = `apps/${docId}`;
+  const safeSlug =
+    appData.slug
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 80) || 'zenthionix-app';
+  const safePkg =
+    appData.packageId.trim().replace(/[^a-zA-Z0-9._]/g, '').slice(0, 120) || 'com.zenthionix.app';
+  const safeIcon = isSafeIconUrl(appData.iconUrl) ? appData.iconUrl.slice(0, 300) : '';
+  const safeExternalApk =
+    appData.externalApkUrl && isSafeHttpsUrl(appData.externalApkUrl, 500)
+      ? appData.externalApkUrl.trim()
+      : '';
+  const safeShots = Array.isArray(appData.screenshots)
+    ? appData.screenshots.filter((s) => isSafeScreenshotUrl(s)).slice(0, 6)
+    : [];
+
   const payload = {
-    name: appData.name.slice(0, 80),
-    slug: appData.slug.slice(0, 80),
-    packageId: appData.packageId.slice(0, 120),
-    version: appData.version.slice(0, 32),
-    fileSizeBytes: Math.max(0, Math.min(524_288_000, Math.round(appData.fileSizeBytes))),
-    fileSizeLabel: appData.fileSizeLabel.slice(0, 24),
-    category: appData.category,
-    releaseDate: appData.releaseDate.slice(0, 10),
-    minAndroid: appData.minAndroid.slice(0, 32),
-    description: appData.description.slice(0, 600),
-    releaseNotes: appData.releaseNotes.slice(0, 2500),
-    iconUrl: appData.iconUrl.slice(0, 300),
-    accentColor: appData.accentColor,
-    apkFileName: appData.apkFileName.slice(0, 160),
-    downloadFileName: appData.downloadFileName.slice(0, 160),
-    sha256: appData.sha256.slice(0, 64),
-    downloads: Math.max(0, Math.round(appData.downloads)),
+    name: appData.name.trim().slice(0, 80) || 'ZenthioniX App',
+    slug: safeSlug,
+    packageId: safePkg.length >= 3 ? safePkg : 'com.zenthionix.app',
+    version: appData.version.trim().slice(0, 32) || 'v1.0.0',
+    fileSizeBytes: Math.max(0, Math.min(524_288_000, Math.round(appData.fileSizeBytes || 0))),
+    fileSizeLabel: (appData.fileSizeLabel || '0.0 MB').trim().slice(0, 24),
+    category: isValidCategory(appData.category) ? appData.category : 'Utilities & Security',
+    releaseDate: /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(appData.releaseDate)
+      ? appData.releaseDate
+      : new Date().toISOString().slice(0, 10),
+    minAndroid: (appData.minAndroid || 'Android 9.0+').trim().slice(0, 32),
+    description: appData.description.trim().slice(0, 600) || 'Official ZenthioniX release.',
+    releaseNotes: (appData.releaseNotes || '').trim().slice(0, 2500),
+    iconUrl: safeIcon,
+    screenshots: safeShots,
+    accentColor:
+      appData.accentColor === 'violet' || appData.accentColor === 'orange'
+        ? appData.accentColor
+        : 'cyan',
+    apkFileName: safeApkName(appData.apkFileName || '', safeSlug),
+    downloadFileName: safeApkName(appData.downloadFileName || '', safeSlug),
+    externalApkUrl: safeExternalApk,
+    sha256: normalizeSha256(appData.sha256 || ''),
+    downloads: Math.max(0, Math.round(appData.downloads || 0)),
     featured: Boolean(appData.featured),
     published: Boolean(appData.published),
+    hasCustomApk: Boolean(appData.hasCustomApk || safeExternalApk),
     updatedAt: serverTimestamp(),
   };
 
   try {
     if (isUpdate) {
-      await updateDoc(doc(db, 'apps', appData.id), payload);
+      await updateDoc(doc(db, 'apps', docId), payload);
     } else {
-      await setDoc(doc(db, 'apps', appData.id), {
+      await setDoc(doc(db, 'apps', docId), {
         ...payload,
         ownerId: user.uid,
         createdAt: serverTimestamp(),
       });
     }
   } catch (error) {
-    // If updating a seeded doc that does not exist yet in Firestore, try create
     if (isUpdate && error instanceof Error && error.message.includes('No document to update')) {
       try {
-        await setDoc(doc(db, 'apps', appData.id), {
+        await setDoc(doc(db, 'apps', docId), {
           ...payload,
           ownerId: user.uid,
           createdAt: serverTimestamp(),
@@ -240,10 +348,667 @@ export async function syncAppToFirestore(
 export async function removeAppFromFirestore(appId: string): Promise<void> {
   const user = auth.currentUser;
   if (!user || !isFirebaseAdminUser(user)) return;
-  const docPath = `apps/${appId}`;
+  const docId = safeDocId(appId, 'app');
+  const docPath = `apps/${docId}`;
   try {
-    await deleteDoc(doc(db, 'apps', appId));
+    const versionsSnap = await getDocs(query(collection(db, 'apps', docId, 'versions'), limit(50))).catch(
+      () => null,
+    );
+    if (versionsSnap && !versionsSnap.empty) {
+      const batch = writeBatch(db);
+      for (const vDoc of versionsSnap.docs) {
+        batch.delete(vDoc.ref);
+      }
+      await batch.commit();
+    }
+    await deleteDoc(doc(db, 'apps', docId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, docPath);
   }
 }
+
+// ---------------- APP VERSION HISTORY SUBCOLLECTION ----------------
+
+export async function fetchAppVersionHistoryFromFirestore(
+  appId: string,
+  includeUnpublished = false,
+): Promise<AppVersionEntry[]> {
+  const docId = safeDocId(appId, 'app');
+  const path = `apps/${docId}/versions`;
+  const canViewAll = includeUnpublished && isFirebaseAdminUser(auth.currentUser);
+  try {
+    const q = canViewAll
+      ? query(collection(db, 'apps', docId, 'versions'), limit(40))
+      : query(
+          collection(db, 'apps', docId, 'versions'),
+          where('published', '==', true),
+          limit(40),
+        );
+    const snap = await getDocs(q);
+    const now = new Date().toISOString();
+    return snap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const externalApkUrl =
+        typeof data.externalApkUrl === 'string' && isSafeHttpsUrl(data.externalApkUrl, 500)
+          ? data.externalApkUrl.trim()
+          : '';
+      return {
+        id: d.id,
+        appId: docId,
+        version: String(data.version ?? 'v1.0.0'),
+        releaseDate: String(data.releaseDate ?? now.slice(0, 10)),
+        fileSizeBytes: Number(data.fileSizeBytes ?? 0),
+        fileSizeLabel: String(data.fileSizeLabel ?? 'Archive'),
+        minAndroid: String(data.minAndroid ?? 'Android 9.0+'),
+        releaseNotes: String(data.releaseNotes ?? ''),
+        apkFileName: String(data.apkFileName ?? `${docId}.apk`),
+        downloadFileName: String(data.downloadFileName ?? `${docId}.apk`),
+        ...(externalApkUrl ? { externalApkUrl } : {}),
+        sha256: String(data.sha256 ?? ''),
+        hasCustomApk: Boolean(data.hasCustomApk ?? Boolean(externalApkUrl)),
+        published: Boolean(data.published),
+        createdAt: toIsoString(data.createdAt, now),
+      } satisfies AppVersionEntry;
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveAppVersionEntryToFirestore(
+  appId: string,
+  entry: AppVersionEntry,
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+
+  const docId = safeDocId(appId, 'app');
+  const versionDocId = safeDocId(entry.id, 'ver');
+  const docPath = `apps/${docId}/versions/${versionDocId}`;
+
+  const rawVer = entry.version.trim().slice(0, 32);
+  const safeVersion = /^v?[0-9]+[.][0-9]+([.][0-9]+)?(-[a-zA-Z0-9.]+)?$/.test(rawVer)
+    ? rawVer
+    : 'v1.0.0';
+  const safeExternalApk =
+    entry.externalApkUrl && isSafeHttpsUrl(entry.externalApkUrl, 500)
+      ? entry.externalApkUrl.trim()
+      : '';
+  const safeSizeLabel = (entry.fileSizeLabel || 'Archive').trim().slice(0, 24);
+  const safeMinAndroid = (entry.minAndroid || 'Android 9.0+').trim().slice(0, 32);
+
+  const mutablePayload = {
+    version: safeVersion,
+    releaseDate: /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(entry.releaseDate)
+      ? entry.releaseDate
+      : new Date().toISOString().slice(0, 10),
+    fileSizeBytes: Math.max(0, Math.min(524_288_000, Math.round(entry.fileSizeBytes || 0))),
+    fileSizeLabel: safeSizeLabel.length >= 2 ? safeSizeLabel : 'Archive',
+    minAndroid: safeMinAndroid.length >= 3 ? safeMinAndroid : 'Android 9.0+',
+    releaseNotes: (entry.releaseNotes || '').trim().slice(0, 2500),
+    apkFileName: safeApkName(entry.apkFileName || '', `${docId}-${safeVersion}`),
+    downloadFileName: safeApkName(entry.downloadFileName || '', `${docId}-${safeVersion}`),
+    externalApkUrl: safeExternalApk,
+    sha256: normalizeSha256(entry.sha256 || ''),
+    hasCustomApk: Boolean(entry.hasCustomApk || safeExternalApk),
+    published: Boolean(entry.published),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    const verRef = doc(db, 'apps', docId, 'versions', versionDocId);
+    const existingSnap = await getDoc(verRef);
+    if (existingSnap.exists()) {
+      await updateDoc(verRef, mutablePayload);
+    } else {
+      await setDoc(verRef, {
+        ...mutablePayload,
+        appId: docId,
+        ownerId: user.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+export async function deleteAppVersionFromFirestore(
+  appId: string,
+  versionId: string,
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+  const docId = safeDocId(appId, 'app');
+  const versionDocId = safeDocId(versionId, 'ver');
+  const docPath = `apps/${docId}/versions/${versionDocId}`;
+  try {
+    await deleteDoc(doc(db, 'apps', docId, 'versions', versionDocId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, docPath);
+  }
+}
+
+// ---------------- SERVICES COLLECTION & META ----------------
+
+export async function fetchServicesFromFirestore(): Promise<{
+  initialized: boolean;
+  services: CyberService[];
+}> {
+  try {
+    const metaSnap = await getDoc(doc(db, 'config', 'servicesMeta'));
+    const initialized = metaSnap.exists() && Boolean(metaSnap.data()?.initialized);
+    const q = query(collection(db, 'services'), where('active', '==', true), limit(50));
+    const snap = await getDocs(q);
+
+    const rows = snap.docs
+      .map((d) => {
+        const data = d.data();
+        return {
+          sortOrder: Number(data.sortOrder ?? 0),
+          service: {
+            id: d.id,
+            title: String(data.title ?? ''),
+            scope: String(data.scope ?? ''),
+            turnaround: String(data.turnaround ?? ''),
+            description: String(data.description ?? ''),
+            accentColor:
+              data.accentColor === 'violet' || data.accentColor === 'orange'
+                ? data.accentColor
+                : 'cyan',
+            iconKey: (data.iconKey || 'shield') as CyberService['iconKey'],
+          } satisfies CyberService,
+        };
+      })
+      .sort((a, b) => a.sortOrder - b.sortOrder)
+      .map((r) => r.service);
+
+    return {
+      initialized: initialized || rows.length > 0,
+      services: rows,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'services');
+  }
+}
+
+async function ensureServicesSeededInFirestore(seedServices: readonly CyberService[]): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+
+  const metaRef = doc(db, 'config', 'servicesMeta');
+  const metaSnap = await getDoc(metaRef);
+  if (metaSnap.exists() && metaSnap.data()?.initialized === true) {
+    return;
+  }
+
+  const batch = writeBatch(db);
+  batch.set(metaRef, {
+    initialized: true,
+    ownerId: user.uid,
+    updatedAt: serverTimestamp(),
+  });
+
+  seedServices.slice(0, 24).forEach((svc, idx) => {
+    const docId = safeDocId(svc.id, 'service');
+    batch.set(doc(db, 'services', docId), {
+      title: svc.title.trim().slice(0, 80),
+      scope: svc.scope.trim().slice(0, 50),
+      turnaround: svc.turnaround.trim().slice(0, 36),
+      description: svc.description.trim().slice(0, 400),
+      accentColor: svc.accentColor,
+      iconKey: svc.iconKey,
+      active: true,
+      sortOrder: idx,
+      ownerId: user.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  });
+
+  await batch.commit();
+}
+
+export async function syncServiceToFirestore(
+  service: CyberService,
+  sortOrder: number,
+  isUpdate: boolean,
+  initialSeedServices: readonly CyberService[] = [],
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+
+  const docId = safeDocId(service.id, 'service');
+  const docPath = `services/${docId}`;
+  try {
+    await ensureServicesSeededInFirestore(initialSeedServices);
+    const payload = {
+      title: service.title.trim().slice(0, 80),
+      scope: service.scope.trim().slice(0, 50),
+      turnaround: service.turnaround.trim().slice(0, 36),
+      description: service.description.trim().slice(0, 400),
+      accentColor: service.accentColor,
+      iconKey: service.iconKey,
+      active: true,
+      sortOrder: Math.max(0, Math.min(1000, Math.round(sortOrder))),
+      updatedAt: serverTimestamp(),
+    };
+
+    if (isUpdate) {
+      try {
+        await updateDoc(doc(db, 'services', docId), payload);
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('No document to update')) {
+          await setDoc(doc(db, 'services', docId), {
+            ...payload,
+            ownerId: user.uid,
+            createdAt: serverTimestamp(),
+          });
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      await setDoc(doc(db, 'services', docId), {
+        ...payload,
+        ownerId: user.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, isUpdate ? OperationType.UPDATE : OperationType.CREATE, docPath);
+  }
+}
+
+export async function removeServiceFromFirestore(
+  serviceId: string,
+  remainingServices: readonly CyberService[] = [],
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+
+  const docId = safeDocId(serviceId, 'service');
+  const docPath = `services/${docId}`;
+  try {
+    await ensureServicesSeededInFirestore(remainingServices);
+    await deleteDoc(doc(db, 'services', docId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, docPath);
+  }
+}
+
+// ---------------- CONFIG DOCUMENTS ----------------
+
+export async function fetchSiteContentFromFirestore(): Promise<SiteContentSettings | null> {
+  const docPath = 'config/siteContent';
+  try {
+    const snap = await getDoc(doc(db, 'config', 'siteContent'));
+    if (!snap.exists()) return null;
+    return sanitizeSiteContent(snap.data());
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, docPath);
+  }
+}
+
+export async function saveSiteContentToFirestore(content: SiteContentSettings): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+
+  const clean = sanitizeSiteContent(content);
+  const docPath = 'config/siteContent';
+  try {
+    await setDoc(doc(db, 'config', 'siteContent'), {
+      ...clean,
+      ownerId: user.uid,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+export async function fetchContactSettingsFromFirestore(): Promise<SiteContactSettings | null> {
+  const docPath = 'config/contact';
+  try {
+    const snap = await getDoc(doc(db, 'config', 'contact'));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    return {
+      facebookUrl: String(data.facebookUrl ?? ''),
+      whatsappNumber: String(data.whatsappNumber ?? ''),
+      email: String(data.email ?? ''),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, docPath);
+  }
+}
+
+export async function saveContactSettingsToFirestore(
+  settings: SiteContactSettings,
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+
+  let fbUrl = settings.facebookUrl.trim().slice(0, 240);
+  if (fbUrl && !/^https?:\/\//i.test(fbUrl)) {
+    fbUrl = `https://${fbUrl}`;
+  }
+  if (fbUrl && /\s/.test(fbUrl)) {
+    fbUrl = '';
+  }
+
+  const docPath = 'config/contact';
+  try {
+    await setDoc(doc(db, 'config', 'contact'), {
+      facebookUrl: fbUrl,
+      whatsappNumber: settings.whatsappNumber.trim().slice(0, 32),
+      email: settings.email.trim().slice(0, 160),
+      ownerId: user.uid,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+export async function fetchStage3DSettingsFromFirestore(): Promise<Stage3DSettings | null> {
+  const docPath = 'config/stage';
+  try {
+    const snap = await getDoc(doc(db, 'config', 'stage'));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    return {
+      appId: String(data.appId ?? ''),
+      finish:
+        data.finish === 'indigo' || data.finish === 'copper' ? data.finish : 'obsidian',
+      exploded: Math.max(0, Math.min(100, Number(data.exploded ?? 0))),
+      cameraPreset:
+        data.cameraPreset === 'front' ||
+        data.cameraPreset === 'rear' ||
+        data.cameraPreset === 'top'
+          ? data.cameraPreset
+          : 'angle',
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, docPath);
+  }
+}
+
+export async function saveStage3DSettingsToFirestore(stage: Stage3DSettings): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+
+  const docPath = 'config/stage';
+  try {
+    await setDoc(doc(db, 'config', 'stage'), {
+      appId: stage.appId.trim().slice(0, 80),
+      finish: stage.finish,
+      exploded: Math.max(0, Math.min(100, Math.round(stage.exploded))),
+      cameraPreset: stage.cameraPreset,
+      ownerId: user.uid,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+// ---------------- INQUIRIES & PUBLIC REVIEWS ----------------
+
+export async function submitInquiryToFirestore(entry: {
+  id: string;
+  referenceCode: string;
+  kind: 'service' | 'app_review';
+  name: string;
+  contactMethod: 'whatsapp' | 'email' | 'facebook' | 'none';
+  contactValue: string;
+  serviceId: string;
+  serviceTitle: string;
+  targetScope?: string;
+  appId?: string;
+  appName?: string;
+  appVersion?: string;
+  rating?: number;
+  urgency?: 'standard' | 'urgent';
+  message: string;
+}): Promise<void> {
+  const docId = safeDocId(entry.id, 'inq');
+  const docPath = `inquiries/${docId}`;
+  try {
+    await setDoc(doc(db, 'inquiries', docId), {
+      referenceCode: entry.referenceCode.trim().slice(0, 24) || 'ZX-INQ',
+      kind: entry.kind,
+      name: (entry.name.trim() || 'Anonymous User').slice(0, 80),
+      contactMethod: entry.contactMethod,
+      contactValue: entry.contactValue.trim().slice(0, 160),
+      serviceId: (entry.serviceId.trim() || 'general').slice(0, 120),
+      serviceTitle: (entry.serviceTitle.trim() || 'General Inquiry').slice(0, 120),
+      targetScope: (entry.targetScope || '').trim().slice(0, 200),
+      appId: (entry.appId || '').trim().slice(0, 128),
+      appName: (entry.appName || '').trim().slice(0, 80),
+      appVersion: (entry.appVersion || '').trim().slice(0, 32),
+      rating:
+        typeof entry.rating === 'number' && Number.isFinite(entry.rating)
+          ? Math.max(0, Math.min(5, Math.round(entry.rating)))
+          : 0,
+      urgency: entry.urgency === 'urgent' ? 'urgent' : 'standard',
+      message: entry.message.trim().slice(0, 2000),
+      status: 'new',
+      adminNote: '',
+      isPublic: false,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, docPath);
+  }
+}
+
+export async function fetchInquiriesFromFirestore(): Promise<ServiceInquiry[]> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return [];
+  const path = 'inquiries';
+  try {
+    const q = query(collection(db, path), limit(100));
+    const snap = await getDocs(q);
+    const items = snap.docs.map((d) => {
+      const data = d.data();
+      const now = new Date().toISOString();
+      const ratingNum = Number(data.rating ?? 0);
+      return {
+        id: d.id,
+        referenceCode: String(data.referenceCode ?? ''),
+        kind: data.kind === 'app_review' ? 'app_review' : 'service',
+        name: String(data.name ?? ''),
+        contactMethod: (data.contactMethod || 'none') as ServiceInquiry['contactMethod'],
+        contactValue: String(data.contactValue ?? ''),
+        serviceId: String(data.serviceId ?? ''),
+        serviceTitle: String(data.serviceTitle ?? ''),
+        targetScope: String(data.targetScope ?? ''),
+        ...(data.appId ? { appId: String(data.appId) } : {}),
+        ...(data.appName ? { appName: String(data.appName) } : {}),
+        ...(data.appVersion ? { appVersion: String(data.appVersion) } : {}),
+        ...(ratingNum >= 1 && ratingNum <= 5 ? { rating: ratingNum } : {}),
+        urgency: data.urgency === 'urgent' ? 'urgent' : 'standard',
+        message: String(data.message ?? ''),
+        status: (data.status || 'new') as ServiceInquiry['status'],
+        adminNote: String(data.adminNote ?? ''),
+        isPublic: Boolean(data.isPublic),
+        createdAt: toIsoString(data.createdAt, now),
+        updatedAt: toIsoString(data.updatedAt, now),
+      } satisfies ServiceInquiry;
+    });
+    return items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function updateInquiryInFirestore(
+  item: ServiceInquiry,
+  patch: { status?: InquiryStatus; adminNote?: string; isPublic?: boolean },
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+
+  const docId = safeDocId(item.id, 'inq');
+  const docPath = `inquiries/${docId}`;
+  const nextStatus = patch.status ?? item.status;
+  const nextAdminNote = (patch.adminNote ?? item.adminNote).slice(0, 1000);
+  const nextIsPublic = patch.isPublic ?? Boolean(item.isPublic);
+
+  try {
+    await updateDoc(doc(db, 'inquiries', docId), {
+      status: nextStatus,
+      adminNote: nextAdminNote,
+      isPublic: nextIsPublic,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (item.kind === 'app_review' && item.appId) {
+      const reviewRef = doc(db, 'reviews', docId);
+      if (nextIsPublic) {
+        const ratingNum =
+          typeof item.rating === 'number' && item.rating >= 1 && item.rating <= 5
+            ? Math.round(item.rating)
+            : 0;
+        await setDoc(reviewRef, {
+          appId: item.appId.slice(0, 128),
+          appName: (item.appName || '').slice(0, 80),
+          appVersion: (item.appVersion || '').slice(0, 32),
+          authorName: (item.name.trim() || 'Anonymous User').slice(0, 60),
+          rating: ratingNum,
+          comment: item.message.trim().slice(0, 500),
+          approved: true,
+          ownerId: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await deleteDoc(reviewRef).catch(() => undefined);
+      }
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, docPath);
+  }
+}
+
+export async function deleteInquiryInFirestore(id: string): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+
+  const docId = safeDocId(id, 'inq');
+  const docPath = `inquiries/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'inquiries', docId));
+    await deleteDoc(doc(db, 'reviews', docId)).catch(() => undefined);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, docPath);
+  }
+}
+
+export async function fetchApprovedReviewsFromFirestore(
+  appId: string,
+): Promise<PublicAppReview[]> {
+  const path = 'reviews';
+  try {
+    const q = query(collection(db, path), where('approved', '==', true), limit(100));
+    const snap = await getDocs(q);
+    const now = new Date().toISOString();
+    const list: PublicAppReview[] = [];
+    for (const d of snap.docs) {
+      const data = d.data();
+      if (String(data.appId ?? '') !== appId) continue;
+      const ratingNum = Number(data.rating ?? 0);
+      list.push({
+        id: d.id,
+        appId: String(data.appId ?? ''),
+        appName: String(data.appName ?? ''),
+        appVersion: String(data.appVersion ?? ''),
+        authorName: String(data.authorName ?? 'Anonymous User'),
+        ...(ratingNum >= 1 && ratingNum <= 5 ? { rating: ratingNum } : {}),
+        comment: String(data.comment ?? ''),
+        createdAt: toIsoString(data.createdAt, now),
+      });
+    }
+    return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+// ---------------- DOWNLOAD ANALYTICS COLLECTION ----------------
+
+export async function fetchDownloadStatsFromFirestore(): Promise<DailyDownloadRecord[]> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return [];
+
+  const path = 'analytics';
+  try {
+    const q = query(collection(db, path), limit(365));
+    const snap = await getDocs(q);
+    const now = new Date().toISOString();
+    const raw = snap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        date: typeof data.date === 'string' ? data.date : d.id,
+        total: Number(data.total ?? 0),
+        byApp:
+          data.byApp && typeof data.byApp === 'object' && !Array.isArray(data.byApp)
+            ? (data.byApp as Record<string, number>)
+            : {},
+        updatedAt: toIsoString(data.updatedAt, now),
+      };
+    });
+    return sanitizeDailyDownloadRecords(raw);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveDownloadStatDayToFirestore(record: DailyDownloadRecord): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+  if (!DATE_KEY_RE.test(record.date)) return;
+
+  const dateKey = record.date;
+  const docPath = `analytics/${dateKey}`;
+  const cleanByApp: Record<string, number> = {};
+  let appSum = 0;
+  for (const [appId, val] of Object.entries(record.byApp || {}).slice(0, 100)) {
+    const cleanId = appId.trim().slice(0, 128);
+    const count = Number.isFinite(Number(val)) ? Math.max(0, Math.floor(Number(val))) : 0;
+    if (cleanId && count > 0) {
+      cleanByApp[cleanId] = count;
+      appSum += count;
+    }
+  }
+  const safeTotal = Math.max(
+    Number.isFinite(Number(record.total)) ? Math.max(0, Math.floor(Number(record.total))) : 0,
+    appSum,
+  );
+
+  try {
+    const ref = doc(db, 'analytics', dateKey);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        total: safeTotal,
+        byApp: cleanByApp,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        date: dateKey,
+        total: safeTotal,
+        byApp: cleanByApp,
+        ownerId: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+

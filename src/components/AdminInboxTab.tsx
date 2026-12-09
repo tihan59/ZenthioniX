@@ -13,10 +13,16 @@ import {
   Trash2,
 } from 'lucide-react';
 import { deleteAdminInquiry, updateAdminInquiry } from '../lib/api';
+import {
+  deleteInquiryInFirestore,
+  getFirebaseIdToken,
+  updateInquiryInFirestore,
+} from '../lib/firebase';
 import type { InquiryStatus, ServiceInquiry } from '../types';
 
 interface AdminInboxTabProps {
   authToken: string;
+  cloudConnected?: boolean;
   inquiries: ServiceInquiry[];
   loading: boolean;
   error: string | null;
@@ -98,6 +104,7 @@ function getQuickReplyHref(item: ServiceInquiry): string | null {
 
 export function AdminInboxTab({
   authToken,
+  cloudConnected = false,
   inquiries,
   loading,
   error,
@@ -129,10 +136,32 @@ export function AdminInboxTab({
     ? (noteDrafts[selected.id] ?? selected.adminNote ?? '')
     : '';
 
+  const applyPatch = async (
+    item: ServiceInquiry,
+    patch: { status?: InquiryStatus; adminNote?: string; isPublic?: boolean },
+  ): Promise<ServiceInquiry> => {
+    const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
+    let updated: ServiceInquiry;
+    try {
+      updated = await updateAdminInquiry(item.id, patch, activeToken);
+    } catch (srvErr) {
+      if (!cloudConnected) throw srvErr;
+      updated = {
+        ...item,
+        ...patch,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    if (cloudConnected) {
+      await updateInquiryInFirestore(item, patch);
+    }
+    return updated;
+  };
+
   const handleStatusChange = async (item: ServiceInquiry, status: InquiryStatus) => {
     setSavingId(item.id);
     try {
-      const updated = await updateAdminInquiry(item.id, { status }, authToken);
+      const updated = await applyPatch(item, { status });
       onUpdated(updated);
       onNotify(`Marked ${item.referenceCode} as ${STATUS_LABEL[status]}.`);
     } catch (err) {
@@ -146,7 +175,7 @@ export function AdminInboxTab({
     const note = noteDrafts[item.id] ?? item.adminNote ?? '';
     setSavingId(item.id);
     try {
-      const updated = await updateAdminInquiry(item.id, { adminNote: note }, authToken);
+      const updated = await applyPatch(item, { adminNote: note });
       onUpdated(updated);
       onNotify(`Saved note for ${item.referenceCode}.`);
     } catch (err) {
@@ -161,7 +190,7 @@ export function AdminInboxTab({
     const nextPublic = !item.isPublic;
     setSavingId(item.id);
     try {
-      const updated = await updateAdminInquiry(item.id, { isPublic: nextPublic }, authToken);
+      const updated = await applyPatch(item, { isPublic: nextPublic });
       onUpdated(updated);
       onNotify(
         nextPublic
@@ -178,7 +207,13 @@ export function AdminInboxTab({
   const handleDelete = async (item: ServiceInquiry) => {
     setDeletingId(item.id);
     try {
-      await deleteAdminInquiry(item.id, authToken);
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
+      if (cloudConnected) {
+        await deleteInquiryInFirestore(item.id);
+        await deleteAdminInquiry(item.id, activeToken).catch(() => undefined);
+      } else {
+        await deleteAdminInquiry(item.id, activeToken);
+      }
       onDeleted(item.id);
       setConfirmDeleteId(null);
       if (selectedId === item.id) setSelectedId(null);

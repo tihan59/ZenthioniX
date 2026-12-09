@@ -12,6 +12,25 @@ export type AppCategory = (typeof APP_CATEGORIES)[number];
 
 export type AccentColor = 'cyan' | 'violet' | 'orange';
 
+export interface AppVersionEntry {
+  id: string;
+  appId: string;
+  version: string;
+  releaseDate: string; // YYYY-MM-DD
+  fileSizeBytes: number;
+  fileSizeLabel: string;
+  minAndroid: string;
+  releaseNotes: string;
+  apkFileName: string;
+  downloadFileName: string;
+  externalApkUrl?: string;
+  sha256: string;
+  hasCustomApk?: boolean;
+  published: boolean;
+  archivedAt?: string;
+  createdAt: string;
+}
+
 export interface AppRelease {
   id: string;
   name: string;
@@ -30,6 +49,7 @@ export interface AppRelease {
   accentColor: AccentColor;
   apkFileName: string;
   downloadFileName: string;
+  externalApkUrl?: string;
   sha256: string;
   downloads: number;
   featured: boolean;
@@ -37,6 +57,7 @@ export interface AppRelease {
   isSampleBuild?: boolean;
   hasCustomApk?: boolean;
   iconCropScale?: number;
+  versionHistory?: AppVersionEntry[];
   createdAt: string;
   updatedAt: string;
 }
@@ -53,7 +74,7 @@ export interface AuthStatus {
   envManaged: boolean;
   authenticated: boolean;
   username: string | null;
-  authProvider: 'server' | null;
+  authProvider: 'server' | 'firebase' | null;
 }
 
 export type ChassisFinish = 'obsidian' | 'indigo' | 'copper';
@@ -224,3 +245,11 @@ export interface SiteContentSettings {
   };
 }
 
+export interface DailyDownloadRecord {
+  date: string; // YYYY-MM-DD (UTC)
+  total: number;
+  byApp: Record<string, number>;
+  updatedAt?: string;
+}
+
+export type DownloadRangeDays = 7 | 14 | 30 | 90;

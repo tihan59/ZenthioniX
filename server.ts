@@ -12,6 +12,7 @@ import { cloneDefaultSiteContent } from './src/data/defaultSiteContent.ts';
 import {
   buildApkDownloadFilename,
   formatFileSize,
+  isSafeHttpsUrl,
   isSafeIconUrl,
   isValidApkFilename,
   isValidCategory,
@@ -25,6 +26,7 @@ import {
   MAX_SCREENSHOTS,
   MAX_SCREENSHOT_BYTES,
   filterPublicReviewsForApp,
+  isSafeScreenshotUrl,
   reconcileKeptScreenshots,
   summarizeReviewRatings,
 } from './src/utils/reviewHelpers.ts';
@@ -41,15 +43,29 @@ import {
   validateCyberServiceInput,
 } from './src/utils/serviceHelpers.ts';
 import { sanitizeSiteContent } from './src/utils/siteContentHelpers.ts';
+import {
+  recordDownloadInBuckets,
+  sanitizeDailyDownloadRecords,
+} from './src/utils/downloadStatsHelpers.ts';
+import {
+  appendArchivedVersion,
+  buildVersionEntryId,
+  buildVersionTimeline,
+  createVersionSnapshotFromApp,
+  shouldArchivePreviousRelease,
+  validateVersionEntryInput,
+} from './src/utils/versionHistoryHelpers.ts';
 import { buildSampleApkBuffer } from './src/server/apkZip.ts';
 import {
   DEFAULT_CONTACT_SETTINGS,
   DEFAULT_STAGE_3D_SETTINGS,
   type AccentColor,
   type AppRelease,
+  type AppVersionEntry,
   type CameraPreset,
   type ChassisFinish,
   type CyberService,
+  type DailyDownloadRecord,
   type InquiryContactMethod,
   type InquiryStatus,
   type InquiryUrgency,
@@ -80,6 +96,7 @@ const STAGE_3D_FILE = path.resolve(DATA_DIR, 'stage-3d.json');
 const INQUIRIES_FILE = path.resolve(DATA_DIR, 'inquiries.json');
 const SERVICES_FILE = path.resolve(DATA_DIR, 'services.json');
 const SITE_CONTENT_FILE = path.resolve(DATA_DIR, 'site-content.json');
+const DOWNLOAD_STATS_FILE = path.resolve(DATA_DIR, 'download-stats.json');
 const FIREBASE_CONFIG_FILE = path.resolve(__dirname, 'firebase-applet-config.json');
 
 const BOOTSTRAP_ADMIN_USERNAME = (
@@ -227,14 +244,96 @@ function verifyServerSessionToken(token: string): ActiveSession | null {
   return session;
 }
 
-interface AuthenticatedRequest extends Request {
-  adminUsername?: string;
-  authProvider?: 'server';
+const FIREBASE_ADMIN_EMAIL = 'zenthionixhelp@gmail.com';
+const GOOGLE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+let cachedGoogleCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function getGooglePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (!forceRefresh && cachedGoogleCerts && cachedGoogleCerts.expiresAt > now) {
+    return cachedGoogleCerts.certs;
+  }
+  const resp = await fetch(GOOGLE_CERTS_URL);
+  if (!resp.ok) {
+    throw new Error('Failed to fetch Google Firebase verification certificates.');
+  }
+  const certs = (await resp.json()) as Record<string, string>;
+  const cacheHeader = resp.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheHeader.match(/max-age=(\d+)/i);
+  const ttlMs = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) * 1000 : 3600 * 1000;
+  cachedGoogleCerts = { certs, expiresAt: now + ttlMs };
+  return certs;
 }
 
-function resolveAdminAuth(
+async function verifyFirebaseIdToken(
+  token: string,
+): Promise<{ username: string; provider: 'firebase' } | null> {
+  if (!firebaseProjectId || !token) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+
+  try {
+    const [headerB64, payloadB64, sigB64] = parts;
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+      return null;
+    }
+
+    let certs = await getGooglePublicCerts(false);
+    let certPem = certs[header.kid];
+    if (!certPem) {
+      certs = await getGooglePublicCerts(true);
+      certPem = certs[header.kid];
+    }
+    if (!certPem) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    const sigBuf = Buffer.from(sigB64, 'base64url');
+    if (!verifier.verify(certPem, sigBuf)) return null;
+
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      aud?: string;
+      iss?: string;
+      sub?: string;
+      exp?: number;
+      iat?: number;
+      email?: string;
+      email_verified?: boolean;
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (payload.aud !== firebaseProjectId) return null;
+    if (payload.iss !== `https://securetoken.google.com/${firebaseProjectId}`) return null;
+    if (typeof payload.sub !== 'string' || payload.sub.length === 0) return null;
+    if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
+    if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) return null;
+    if (payload.email_verified !== true) return null;
+    if (
+      typeof payload.email !== 'string' ||
+      payload.email.toLowerCase() !== FIREBASE_ADMIN_EMAIL
+    ) {
+      return null;
+    }
+
+    return { username: payload.email.toLowerCase(), provider: 'firebase' };
+  } catch {
+    return null;
+  }
+}
+
+interface AuthenticatedRequest extends Request {
+  adminUsername?: string;
+  authProvider?: 'server' | 'firebase';
+}
+
+async function resolveAdminAuth(
   req: Request,
-): { username: string; provider: 'server' } | null {
+): Promise<{ username: string; provider: 'server' | 'firebase' } | null> {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) return null;
   const token = header.slice('Bearer '.length).trim();
@@ -245,15 +344,15 @@ function resolveAdminAuth(
     return { username: serverSession.username, provider: 'server' };
   }
 
-  return null;
+  return verifyFirebaseIdToken(token);
 }
 
-function requireAdmin(
+async function requireAdmin(
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction,
-): void {
-  const authResult = resolveAdminAuth(req);
+): Promise<void> {
+  const authResult = await resolveAdminAuth(req);
   if (!authResult) {
     res.status(401).json({ error: 'Admin authentication required.' });
     return;
@@ -284,6 +383,29 @@ function saveCatalog(apps: AppRelease[]): void {
   const tmpFile = `${CATALOG_FILE}.tmp`;
   fs.writeFileSync(tmpFile, JSON.stringify(apps, null, 2), 'utf8');
   fs.renameSync(tmpFile, CATALOG_FILE);
+}
+
+function loadDownloadStats(): DailyDownloadRecord[] {
+  try {
+    if (!fs.existsSync(DOWNLOAD_STATS_FILE)) return [];
+    const parsed = JSON.parse(fs.readFileSync(DOWNLOAD_STATS_FILE, 'utf8'));
+    return sanitizeDailyDownloadRecords(parsed);
+  } catch (err) {
+    console.error('Failed to read download-stats.json:', err);
+    return [];
+  }
+}
+
+function saveDownloadStats(records: DailyDownloadRecord[]): void {
+  const tmpFile = `${DOWNLOAD_STATS_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(records, null, 2), 'utf8');
+  fs.renameSync(tmpFile, DOWNLOAD_STATS_FILE);
+}
+
+function recordDownloadStat(appId: string): DailyDownloadRecord[] {
+  const next = recordDownloadInBuckets(loadDownloadStats(), appId);
+  saveDownloadStats(next);
+  return next;
 }
 
 // Path confinement helper
@@ -577,11 +699,11 @@ async function createServer() {
 
   // ---------------- AUTH ROUTES ----------------
 
-  app.get('/api/auth/status', (req, res) => {
+  app.get('/api/auth/status', async (req, res) => {
     const envManaged = isEnvAdminConfigured();
     const stored = readStoredAdminAuth();
     const configured = envManaged || Boolean(stored);
-    const current = resolveAdminAuth(req);
+    const current = await resolveAdminAuth(req);
     res.json({
       configured,
       needsSetup: !configured,
@@ -825,26 +947,37 @@ async function createServer() {
 
     const cleanDownloadName = buildApkDownloadFilename(appRecord.name, appRecord.version);
 
-    // Increment persistent download counter
+    // Increment persistent download counter & daily download stats
     apps[index] = {
       ...appRecord,
       downloads: (Number(appRecord.downloads) || 0) + 1,
     };
     saveCatalog(apps);
-
-    res.setHeader('Content-Type', APK_MIME);
-    res.setHeader('Content-Disposition', `attachment; filename="${cleanDownloadName}"`);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'no-store');
+    recordDownloadStat(appRecord.id);
 
     // Serve real uploaded APK binary if present in storage/apks
     const storedPath = resolveConfinedPath(APKS_DIR, appRecord.apkFileName);
     if (storedPath && fs.existsSync(storedPath)) {
+      res.setHeader('Content-Type', APK_MIME);
+      res.setHeader('Content-Disposition', `attachment; filename="${cleanDownloadName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
       const stat = fs.statSync(storedPath);
       res.setHeader('Content-Length', String(stat.size));
       fs.createReadStream(storedPath).pipe(res);
       return;
     }
+
+    // Redirect to permanent HTTPS APK download URL if configured
+    if (appRecord.externalApkUrl && isSafeHttpsUrl(appRecord.externalApkUrl, 500)) {
+      res.redirect(302, appRecord.externalApkUrl);
+      return;
+    }
+
+    res.setHeader('Content-Type', APK_MIME);
+    res.setHeader('Content-Disposition', `attachment; filename="${cleanDownloadName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
 
     // Otherwise serve a spec-compliant PKZIP sample APK archive immediately
     const sampleBuf = buildSampleApkBuffer({
@@ -859,6 +992,137 @@ async function createServer() {
     });
     res.setHeader('Content-Length', String(sampleBuf.length));
     res.end(sampleBuf);
+  });
+
+  // Public & Admin version history changelog timeline for a specific app
+  app.get('/api/apps/:id/versions', async (req: Request, res: Response) => {
+    const id = req.params.id;
+    const found = loadCatalog().find((a) => a.id === id || a.slug === id);
+    if (!found) {
+      res.status(404).json({ error: 'App not found.' });
+      return;
+    }
+    const admin = await resolveAdminAuth(req);
+    if (!found.published && !admin) {
+      res.status(404).json({ error: 'App not found.' });
+      return;
+    }
+    const versions = buildVersionTimeline(found, found.versionHistory ?? [], Boolean(admin));
+    res.json({ versions });
+  });
+
+  // Download a specific archived or current APK release from version history
+  app.get('/api/apps/:id/versions/:versionId/download', async (req: Request, res: Response) => {
+    const id = req.params.id;
+    const versionId = req.params.versionId;
+    const apps = loadCatalog();
+    const index = apps.findIndex((a) => a.id === id || a.slug === id);
+    if (index === -1) {
+      res.status(404).json({ error: 'APK release not found.' });
+      return;
+    }
+
+    const appRecord = apps[index];
+    const admin = await resolveAdminAuth(req);
+    if (!appRecord.published && !admin) {
+      res.status(404).json({ error: 'APK release not found.' });
+      return;
+    }
+
+    const isCurrent = versionId === 'current';
+    const target = isCurrent
+      ? appRecord
+      : (appRecord.versionHistory ?? []).find((v) => v.id === versionId);
+
+    if (!target || (!target.published && !admin)) {
+      res.status(404).json({ error: 'Requested APK version not found.' });
+      return;
+    }
+
+    const cleanDownloadName = buildApkDownloadFilename(appRecord.name, target.version);
+
+    apps[index] = {
+      ...appRecord,
+      downloads: (Number(appRecord.downloads) || 0) + 1,
+    };
+    saveCatalog(apps);
+    recordDownloadStat(appRecord.id);
+
+    const storedPath = target.hasCustomApk
+      ? resolveConfinedPath(APKS_DIR, target.apkFileName)
+      : null;
+    if (storedPath && fs.existsSync(storedPath)) {
+      res.setHeader('Content-Type', APK_MIME);
+      res.setHeader('Content-Disposition', `attachment; filename="${cleanDownloadName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      const stat = fs.statSync(storedPath);
+      res.setHeader('Content-Length', String(stat.size));
+      fs.createReadStream(storedPath).pipe(res);
+      return;
+    }
+
+    if (target.externalApkUrl && isSafeHttpsUrl(target.externalApkUrl, 500)) {
+      res.redirect(302, target.externalApkUrl);
+      return;
+    }
+
+    res.setHeader('Content-Type', APK_MIME);
+    res.setHeader('Content-Disposition', `attachment; filename="${cleanDownloadName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+
+    const sampleBuf = buildSampleApkBuffer({
+      name: appRecord.name,
+      packageId: appRecord.packageId,
+      version: target.version,
+      category: appRecord.category,
+      releaseDate: target.releaseDate,
+      minAndroid: target.minAndroid,
+      description: appRecord.description,
+      releaseNotes: target.releaseNotes,
+    });
+    res.setHeader('Content-Length', String(sampleBuf.length));
+    res.end(sampleBuf);
+  });
+
+  // Track external-URL APK downloads without blocking direct HTTPS redirect/navigation
+  const downloadTrackAttempts = new Map<string, { count: number; resetAt: number }>();
+  app.post('/api/apks/:id/track', (req: Request, res: Response) => {
+    const ip = req.ip || 'unknown';
+    const now = Date.now();
+    const bucket = downloadTrackAttempts.get(ip);
+    if (!bucket || bucket.resetAt <= now) {
+      downloadTrackAttempts.set(ip, { count: 1, resetAt: now + 60_000 });
+    } else if (bucket.count >= 40) {
+      res.status(429).json({ error: 'Too many download tracking requests.' });
+      return;
+    } else {
+      bucket.count += 1;
+    }
+
+    const id = req.params.id;
+    const apps = loadCatalog();
+    const index = apps.findIndex((a) => a.id === id || a.slug === id);
+    if (index === -1 || !apps[index].published) {
+      res.status(404).json({ error: 'APK release not found.' });
+      return;
+    }
+
+    const nextCount = (Number(apps[index].downloads) || 0) + 1;
+    apps[index] = {
+      ...apps[index],
+      downloads: nextCount,
+    };
+    saveCatalog(apps);
+    recordDownloadStat(apps[index].id);
+
+    res.json({ ok: true, downloads: nextCount });
+  });
+
+  // Admin: Read daily download statistics time-series
+  app.get('/api/admin/download-stats', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+    res.json({ records: loadDownloadStats() });
   });
 
   // ---------------- GEMINI EMBEDDING 2 SMART SEARCH ----------------
@@ -1013,6 +1277,10 @@ async function createServer() {
         const accentColor = sanitizeAccent(req.body?.accentColor);
         const featured = parseBool(req.body?.featured, false);
         const published = parseBool(req.body?.published, true);
+        const rawExternalApkUrl = String(req.body?.externalApkUrl ?? '').trim();
+        const rawIconUrlInput = String(req.body?.iconUrlInput ?? '').trim();
+        const rawFileSizeLabel = String(req.body?.fileSizeLabelInput ?? '').trim().slice(0, 24);
+        const rawScreenshotUrls = String(req.body?.screenshotUrlsInput ?? '').trim();
 
         const validation = validateAppForm({
           name,
@@ -1023,9 +1291,11 @@ async function createServer() {
           packageId: rawPackageId || undefined,
           requireApk: true,
           apkFilename: apkFile?.originalname ?? null,
+          externalApkUrl: rawExternalApkUrl,
         });
 
-        if (!validation.valid || !apkFile) {
+        const hasExternalApk = Boolean(rawExternalApkUrl && isSafeHttpsUrl(rawExternalApkUrl, 500));
+        if (!validation.valid || (!apkFile && !hasExternalApk)) {
           cleanupTempFiles(files);
           res.status(400).json({
             error: Object.values(validation.errors)[0] || 'Invalid app form submission.',
@@ -1040,7 +1310,7 @@ async function createServer() {
           return;
         }
 
-        if (!isValidApkFilename(apkFile.originalname)) {
+        if (apkFile && !isValidApkFilename(apkFile.originalname)) {
           cleanupTempFiles(files);
           res.status(400).json({ error: 'Only .apk Android package files are accepted.' });
           return;
@@ -1058,7 +1328,7 @@ async function createServer() {
         const packageId =
           rawPackageId || `com.zenthionix.${slug.replace(/[^a-z0-9]/g, '') || 'app'}`;
 
-        // Validate and move icon if uploaded
+        // Validate and move icon if uploaded, or accept safe HTTPS URL
         let iconUrl = '';
         if (iconFile) {
           if (iconFile.size > MAX_ICON_BYTES) {
@@ -1082,9 +1352,16 @@ async function createServer() {
           }
           fs.renameSync(iconFile.path, iconDest);
           iconUrl = `/api/icons/${storedIconName}`;
+        } else if (rawIconUrlInput) {
+          if (!isSafeIconUrl(rawIconUrlInput)) {
+            cleanupTempFiles(files);
+            res.status(400).json({ error: 'Icon URL must be a valid https:// image link.' });
+            return;
+          }
+          iconUrl = rawIconUrlInput;
         }
 
-        // Validate and store optional app screenshots (max 6, PNG/JPEG/WebP, 5 MB each)
+        // Validate and store optional app screenshots (files + safe https:// links, max 6)
         const screenshots: string[] = [];
         for (const shot of screenshotFiles.slice(0, MAX_SCREENSHOTS)) {
           if (shot.size > MAX_SCREENSHOT_BYTES) {
@@ -1115,22 +1392,42 @@ async function createServer() {
           storedScreenshotNames.push(storedShotName);
           screenshots.push(`/api/screenshots/${storedShotName}`);
         }
-
-        // Move APK into confined storage/apks
-        const downloadFileName = buildApkDownloadFilename(name, version);
-        const storedApkName = `${slug}-${Date.now()}.apk`;
-        const apkDest = resolveConfinedPath(APKS_DIR, storedApkName);
-        if (!apkDest) {
-          for (const f of storedScreenshotNames) safeUnlink(SCREENSHOTS_DIR, f);
-          cleanupTempFiles(files);
-          res.status(400).json({ error: 'Invalid APK storage filename.' });
-          return;
+        if (rawScreenshotUrls && screenshots.length < MAX_SCREENSHOTS) {
+          const urlCandidates = rawScreenshotUrls
+            .split(/[\n,]+/)
+            .map((u) => u.trim())
+            .filter(Boolean);
+          for (const candidate of urlCandidates) {
+            if (screenshots.length >= MAX_SCREENSHOTS) break;
+            if (isSafeScreenshotUrl(candidate) && !screenshots.includes(candidate)) {
+              screenshots.push(candidate);
+            }
+          }
         }
-        fs.renameSync(apkFile.path, apkDest);
 
-        const sha256 = computeFileSha256(apkDest);
-        const fileSizeBytes = apkFile.size;
-        const fileSizeLabel = formatFileSize(fileSizeBytes);
+        const downloadFileName = buildApkDownloadFilename(name, version);
+        let storedApkName = downloadFileName;
+        let sha256 = crypto.createHash('sha256').update(`${slug}:${version}:${rawExternalApkUrl}`).digest('hex');
+        let fileSizeBytes = 0;
+        let fileSizeLabel = rawFileSizeLabel || 'Direct APK';
+        let hasCustomApk = false;
+
+        if (apkFile) {
+          storedApkName = `${slug}-${Date.now()}.apk`;
+          const apkDest = resolveConfinedPath(APKS_DIR, storedApkName);
+          if (!apkDest) {
+            for (const f of storedScreenshotNames) safeUnlink(SCREENSHOTS_DIR, f);
+            cleanupTempFiles(files);
+            res.status(400).json({ error: 'Invalid APK storage filename.' });
+            return;
+          }
+          fs.renameSync(apkFile.path, apkDest);
+          sha256 = computeFileSha256(apkDest);
+          fileSizeBytes = apkFile.size;
+          fileSizeLabel = formatFileSize(fileSizeBytes);
+          hasCustomApk = true;
+        }
+
         const now = new Date().toISOString();
 
         const created: AppRelease = {
@@ -1151,12 +1448,13 @@ async function createServer() {
           accentColor,
           apkFileName: storedApkName,
           downloadFileName,
+          ...(hasExternalApk ? { externalApkUrl: rawExternalApkUrl } : {}),
           sha256,
           downloads: 0,
           featured,
           published,
           isSampleBuild: false,
-          hasCustomApk: true,
+          hasCustomApk,
           createdAt: now,
           updatedAt: now,
         };
@@ -1220,6 +1518,13 @@ async function createServer() {
         const featured = parseBool(req.body?.featured, existing.featured);
         const published = parseBool(req.body?.published, existing.published);
         const clearIcon = parseBool(req.body?.clearIcon, false);
+        const rawExternalApkUrl =
+          req.body?.externalApkUrl !== undefined
+            ? String(req.body.externalApkUrl).trim()
+            : existing.externalApkUrl || '';
+        const rawIconUrlInput = String(req.body?.iconUrlInput ?? '').trim();
+        const rawFileSizeLabel = String(req.body?.fileSizeLabelInput ?? '').trim().slice(0, 24);
+        const rawScreenshotUrls = String(req.body?.screenshotUrlsInput ?? '').trim();
 
         const validation = validateAppForm({
           name,
@@ -1230,6 +1535,7 @@ async function createServer() {
           packageId,
           requireApk: false,
           apkFilename: apkFile?.originalname ?? null,
+          externalApkUrl: rawExternalApkUrl,
         });
 
         if (!validation.valid) {
@@ -1285,11 +1591,22 @@ async function createServer() {
           }
           iconUrl = `/api/icons/${storedIconName}`;
           iconCropScale = undefined;
+        } else if (rawIconUrlInput && !clearIcon) {
+          if (!isSafeIconUrl(rawIconUrlInput)) {
+            cleanupTempFiles(files);
+            res.status(400).json({ error: 'Icon URL must be a valid https:// image link.' });
+            return;
+          }
+          if (existing.iconUrl.startsWith('/api/icons/') && existing.iconUrl !== rawIconUrlInput) {
+            safeUnlink(ICONS_DIR, existing.iconUrl.slice('/api/icons/'.length));
+          }
+          iconUrl = rawIconUrlInput;
+          iconCropScale = undefined;
         }
 
         let apkFileName = existing.apkFileName;
         let fileSizeBytes = existing.fileSizeBytes;
-        let fileSizeLabel = existing.fileSizeLabel;
+        let fileSizeLabel = rawFileSizeLabel || existing.fileSizeLabel;
         let sha256 = existing.sha256;
         let isSampleBuild = existing.isSampleBuild;
         let hasCustomApk = existing.hasCustomApk;
@@ -1308,9 +1625,6 @@ async function createServer() {
             return;
           }
           fs.renameSync(apkFile.path, apkDest);
-          if (existing.hasCustomApk) {
-            safeUnlink(APKS_DIR, existing.apkFileName);
-          }
           apkFileName = newStoredApk;
           fileSizeBytes = apkFile.size;
           fileSizeLabel = formatFileSize(fileSizeBytes);
@@ -1375,10 +1689,56 @@ async function createServer() {
         }
 
         const nextScreenshots = [...keptScreenshots, ...addedScreenshots];
+        if (rawScreenshotUrls && nextScreenshots.length < MAX_SCREENSHOTS) {
+          const urlCandidates = rawScreenshotUrls
+            .split(/[\n,]+/)
+            .map((u) => u.trim())
+            .filter(Boolean);
+          for (const candidate of urlCandidates) {
+            if (nextScreenshots.length >= MAX_SCREENSHOTS) break;
+            if (isSafeScreenshotUrl(candidate) && !nextScreenshots.includes(candidate)) {
+              nextScreenshots.push(candidate);
+            }
+          }
+        }
         for (const remUrl of removedScreenshots) {
           if (remUrl.startsWith('/api/screenshots/')) {
             safeUnlink(SCREENSHOTS_DIR, remUrl.slice('/api/screenshots/'.length));
           }
+        }
+
+        const safeExternalApk =
+          rawExternalApkUrl && isSafeHttpsUrl(rawExternalApkUrl, 500) ? rawExternalApkUrl : '';
+
+        let nextVersionHistory = existing.versionHistory ? [...existing.versionHistory] : [];
+        let newlyArchivedVersion: AppVersionEntry | null = null;
+        if (
+          shouldArchivePreviousRelease(existing, {
+            version,
+            apkFileName,
+            externalApkUrl: safeExternalApk,
+            sha256,
+          })
+        ) {
+          const snapshot = createVersionSnapshotFromApp(existing);
+          const { nextHistory, pruned } = appendArchivedVersion(nextVersionHistory, snapshot);
+          nextVersionHistory = nextHistory;
+          newlyArchivedVersion = snapshot;
+          for (const dropped of pruned) {
+            if (
+              dropped.hasCustomApk &&
+              dropped.apkFileName !== apkFileName &&
+              !nextHistory.some((item) => item.apkFileName === dropped.apkFileName)
+            ) {
+              safeUnlink(APKS_DIR, dropped.apkFileName);
+            }
+          }
+        } else if (
+          existing.hasCustomApk &&
+          existing.apkFileName !== apkFileName &&
+          !nextVersionHistory.some((item) => item.apkFileName === existing.apkFileName)
+        ) {
+          safeUnlink(APKS_DIR, existing.apkFileName);
         }
 
         const updated: AppRelease = {
@@ -1399,25 +1759,170 @@ async function createServer() {
           screenshots: nextScreenshots,
           apkFileName,
           downloadFileName: buildApkDownloadFilename(name, version),
+          ...(safeExternalApk ? { externalApkUrl: safeExternalApk } : {}),
           fileSizeBytes,
           fileSizeLabel,
           sha256,
           isSampleBuild,
           hasCustomApk,
+          ...(nextVersionHistory.length > 0 ? { versionHistory: nextVersionHistory } : {}),
           updatedAt: new Date().toISOString(),
         };
+        if (!safeExternalApk) {
+          delete updated.externalApkUrl;
+        }
 
         apps[idx] = updated;
         saveCatalog(apps);
         embeddingCache.delete(updated.id);
 
-        res.json({ app: updated });
+        res.json({ app: updated, archivedVersion: newlyArchivedVersion });
       } catch (err) {
         for (const f of newlyStoredShots) safeUnlink(SCREENSHOTS_DIR, f);
         cleanupTempFiles(files);
         console.error('Update app error:', err);
         res.status(500).json({ error: 'Failed to update app release.' });
       }
+    },
+  );
+
+  // Admin: Add an older/historical release entry + changelog notes for an app
+  app.post(
+    '/api/apps/:id/versions',
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const id = req.params.id;
+      const apps = loadCatalog();
+      const idx = apps.findIndex((a) => a.id === id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'App not found.' });
+        return;
+      }
+
+      const existing = apps[idx];
+      const validated = validateVersionEntryInput({
+        version: req.body?.version,
+        releaseDate: req.body?.releaseDate,
+        releaseNotes: req.body?.releaseNotes,
+        minAndroid: req.body?.minAndroid,
+        fileSizeLabel: req.body?.fileSizeLabel,
+        externalApkUrl: req.body?.externalApkUrl,
+        sha256: req.body?.sha256,
+        published: req.body?.published,
+      });
+
+      if (!validated.ok) {
+        res.status(400).json({ error: validated.error });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const v = validated.value;
+      const baseId = buildVersionEntryId(v.version, v.releaseDate.replace(/-/g, ''));
+      const usedIds = new Set((existing.versionHistory ?? []).map((item) => item.id));
+      const entryId = usedIds.has(baseId)
+        ? `${baseId}-${crypto.randomBytes(2).toString('hex')}`
+        : baseId;
+      const dlName = buildApkDownloadFilename(existing.name, v.version);
+      const sha256 =
+        v.sha256 ||
+        crypto
+          .createHash('sha256')
+          .update(`${existing.id}:${v.version}:${v.releaseDate}:${v.externalApkUrl}`)
+          .digest('hex');
+
+      const createdEntry: AppVersionEntry = {
+        id: entryId,
+        appId: existing.id,
+        version: v.version,
+        releaseDate: v.releaseDate,
+        fileSizeBytes: 0,
+        fileSizeLabel: v.fileSizeLabel,
+        minAndroid: v.minAndroid,
+        releaseNotes: v.releaseNotes,
+        apkFileName: dlName,
+        downloadFileName: dlName,
+        ...(v.externalApkUrl ? { externalApkUrl: v.externalApkUrl } : {}),
+        sha256,
+        hasCustomApk: Boolean(v.externalApkUrl),
+        published: v.published,
+        archivedAt: now,
+        createdAt: now,
+      };
+
+      const { nextHistory, pruned } = appendArchivedVersion(existing.versionHistory, createdEntry);
+      for (const dropped of pruned) {
+        if (
+          dropped.hasCustomApk &&
+          dropped.apkFileName !== existing.apkFileName &&
+          !nextHistory.some((item) => item.apkFileName === dropped.apkFileName)
+        ) {
+          safeUnlink(APKS_DIR, dropped.apkFileName);
+        }
+      }
+
+      const updatedApp: AppRelease = {
+        ...existing,
+        versionHistory: nextHistory,
+        updatedAt: now,
+      };
+      apps[idx] = updatedApp;
+      saveCatalog(apps);
+
+      const versions = buildVersionTimeline(updatedApp, nextHistory, true);
+      res.status(201).json({ version: createdEntry, versions });
+    },
+  );
+
+  // Admin: Delete a specific archived historical version entry
+  app.delete(
+    '/api/apps/:id/versions/:versionId',
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const id = req.params.id;
+      const versionId = req.params.versionId;
+      if (versionId === 'current') {
+        res.status(400).json({ error: 'Cannot delete the active live release from version history.' });
+        return;
+      }
+
+      const apps = loadCatalog();
+      const idx = apps.findIndex((a) => a.id === id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'App not found.' });
+        return;
+      }
+
+      const existing = apps[idx];
+      const currentHistory = existing.versionHistory ?? [];
+      const target = currentHistory.find((item) => item.id === versionId);
+      if (!target) {
+        res.status(404).json({ error: 'Version entry not found.' });
+        return;
+      }
+
+      const nextHistory = currentHistory.filter((item) => item.id !== versionId);
+      if (
+        target.hasCustomApk &&
+        target.apkFileName !== existing.apkFileName &&
+        !nextHistory.some((item) => item.apkFileName === target.apkFileName)
+      ) {
+        safeUnlink(APKS_DIR, target.apkFileName);
+      }
+
+      const updatedApp: AppRelease = {
+        ...existing,
+        versionHistory: nextHistory,
+        updatedAt: new Date().toISOString(),
+      };
+      if (nextHistory.length === 0) {
+        delete updatedApp.versionHistory;
+      }
+      apps[idx] = updatedApp;
+      saveCatalog(apps);
+
+      const versions = buildVersionTimeline(updatedApp, nextHistory, true);
+      res.json({ ok: true, id: versionId, versions });
     },
   );
 
@@ -1436,6 +1941,11 @@ async function createServer() {
 
     if (removed.hasCustomApk) {
       safeUnlink(APKS_DIR, removed.apkFileName);
+    }
+    for (const hist of removed.versionHistory ?? []) {
+      if (hist.hasCustomApk && hist.apkFileName) {
+        safeUnlink(APKS_DIR, hist.apkFileName);
+      }
     }
     if (removed.iconUrl.startsWith('/api/icons/')) {
       safeUnlink(ICONS_DIR, removed.iconUrl.slice('/api/icons/'.length));
@@ -1584,8 +2094,8 @@ async function createServer() {
       res.status(400).json({ error: 'Exploded layer value must be between 0 and 100.' });
       return;
     }
-    if (rawAppId.length > 80 || (rawAppId && !loadCatalog().some((a) => a.id === rawAppId))) {
-      res.status(400).json({ error: 'Selected app was not found in the catalog.' });
+    if (rawAppId.length > 80 || (rawAppId && !/^[a-zA-Z0-9_-]+$/.test(rawAppId))) {
+      res.status(400).json({ error: 'Selected app ID format is invalid.' });
       return;
     }
 
@@ -1910,7 +2420,9 @@ async function createServer() {
 
     res.status(201).json({
       ok: true,
+      id: entry.id,
       referenceCode,
+      inquiry: entry,
       message:
         'Thank you! Your request has been received. We will contact you as soon as possible.',
     });
@@ -1987,7 +2499,9 @@ async function createServer() {
 
     res.status(201).json({
       ok: true,
+      id: entry.id,
       referenceCode,
+      inquiry: entry,
       message: 'Thank you for your feedback! Your review has been sent to our inbox.',
     });
   });

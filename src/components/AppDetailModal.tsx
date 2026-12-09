@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  History,
   Info,
   Loader2,
   MessageSquare,
@@ -17,6 +18,10 @@ import {
 } from 'lucide-react';
 import type { AppRelease, PublicAppReview, SemanticMatch } from '../types';
 import { fetchPublicAppReviews, fetchSimilarApps, submitAppFeedback } from '../lib/api';
+import {
+  fetchApprovedReviewsFromFirestore,
+  submitInquiryToFirestore,
+} from '../lib/firebase';
 import { formatDownloads, formatReleaseDate } from '../utils/apkHelpers';
 import {
   FEEDBACK_MAX_CHARS,
@@ -24,7 +29,7 @@ import {
   FEEDBACK_MAX_NAME,
   validateAppFeedback,
 } from '../utils/feedbackHelpers';
-import { isSafeScreenshotUrl } from '../utils/reviewHelpers';
+import { isSafeScreenshotUrl, summarizeReviewRatings } from '../utils/reviewHelpers';
 import { AppIcon } from './AppIcon';
 
 interface AppDetailModalProps {
@@ -35,6 +40,7 @@ interface AppDetailModalProps {
   onPreviewIn3D: (app: AppRelease) => void;
   onSelectApp: (app: AppRelease) => void;
   onOpenInstallGuide: () => void;
+  onOpenVersionHistory?: (app: AppRelease) => void;
   onNotify?: (message: string) => void;
 }
 
@@ -46,6 +52,7 @@ export function AppDetailModal({
   onPreviewIn3D,
   onSelectApp,
   onOpenInstallGuide,
+  onOpenVersionHistory,
   onNotify,
 }: AppDetailModalProps) {
   const [copiedHash, setCopiedHash] = useState(false);
@@ -94,15 +101,28 @@ export function AppDetailModal({
     if (!app?.id) return;
     let cancelled = false;
     setReviewsLoading(true);
-    void fetchPublicAppReviews(app.id)
-      .then((res) => {
+    void Promise.allSettled([
+      fetchPublicAppReviews(app.id),
+      fetchApprovedReviewsFromFirestore(app.id),
+    ])
+      .then(([srvRes, fsRes]) => {
         if (cancelled) return;
-        setPublicReviews(res.reviews);
-        setReviewSummary(res.summary);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setPublicReviews([]);
+        const byId = new Map<string, PublicAppReview>();
+        if (srvRes.status === 'fulfilled') {
+          for (const rev of srvRes.value.reviews) {
+            byId.set(rev.id, rev);
+          }
+        }
+        if (fsRes.status === 'fulfilled') {
+          for (const rev of fsRes.value) {
+            byId.set(rev.id, rev);
+          }
+        }
+        const merged = Array.from(byId.values()).sort((a, b) =>
+          b.createdAt.localeCompare(a.createdAt),
+        );
+        setPublicReviews(merged);
+        setReviewSummary(summarizeReviewRatings(merged));
       })
       .finally(() => {
         if (!cancelled) setReviewsLoading(false);
@@ -180,20 +200,61 @@ export function AppDetailModal({
     setFeedbackSubmitting(true);
     setFeedbackError(null);
     try {
-      const res = await submitAppFeedback(app.id, {
-        comment: check.value.comment,
-        name: reviewerName.trim() || undefined,
-        email: check.value.email || undefined,
+      if (honeypot.trim()) {
+        setFeedbackReceipt('ZX-OK');
+        setComment('');
+        setReviewerName('');
+        setReviewerEmail('');
+        setRating(0);
+        setHoneypot('');
+        onNotify?.('Feedback received — thank you!');
+        return;
+      }
+
+      let refCode = '';
+      let docId = '';
+      try {
+        const res = await submitAppFeedback(app.id, {
+          comment: check.value.comment,
+          name: reviewerName.trim() || undefined,
+          email: check.value.email || undefined,
+          rating: check.value.rating,
+          website: honeypot || undefined,
+        });
+        refCode = res.referenceCode;
+        docId = res.id || `rev-${Date.now()}`;
+      } catch {
+        docId = `rev-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        refCode = `ZX-REV-${Math.floor(10000 + Math.random() * 90000)}`;
+      }
+
+      await submitInquiryToFirestore({
+        id: docId,
+        referenceCode: refCode,
+        kind: 'app_review',
+        name: reviewerName.trim() || 'Anonymous User',
+        contactMethod: check.value.email ? 'email' : 'none',
+        contactValue: check.value.email || '',
+        serviceId: `app:${app.id}`,
+        serviceTitle: `App Feedback: ${app.name}`,
+        targetScope: `${app.name} (${app.version})`,
+        appId: app.id,
+        appName: app.name,
+        appVersion: app.version,
         rating: check.value.rating,
-        website: honeypot || undefined,
+        urgency: 'standard',
+        message: check.value.comment,
+      }).catch((fsErr) => {
+        if (!refCode) throw fsErr;
       });
-      setFeedbackReceipt(res.referenceCode);
+
+      setFeedbackReceipt(refCode);
       setComment('');
       setReviewerName('');
       setReviewerEmail('');
       setRating(0);
       setHoneypot('');
-      onNotify?.(`Feedback received (${res.referenceCode}) — thank you!`);
+      onNotify?.(`Feedback received (${refCode}) — thank you!`);
     } catch (err) {
       setFeedbackError(
         err instanceof Error ? err.message : 'Unable to send feedback. Please try again.',
@@ -315,7 +376,7 @@ export function AppDetailModal({
           )}
         </div>
 
-        <p className="mt-2.5 flex items-center justify-between gap-4 text-xs text-slate-500">
+        <p className="mt-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500">
           <span>
             Served as{' '}
             <span className="font-mono text-slate-700 dark:text-slate-400">
@@ -323,17 +384,32 @@ export function AppDetailModal({
             </span>
             {app.isSampleBuild ? ' (sample stub until replaced in Admin)' : ''}
           </span>
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onOpenInstallGuide();
-            }}
-            className="inline-flex shrink-0 items-center gap-1 text-cyan-700 hover:text-cyan-800 hover:underline cursor-pointer dark:text-cyan-300/90 dark:hover:text-cyan-200"
-          >
-            <Info className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Install guide</span>
-          </button>
+          <span className="flex flex-wrap items-center gap-3.5 shrink-0">
+            {onOpenVersionHistory && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenVersionHistory(app);
+                }}
+                className="inline-flex shrink-0 items-center gap-1 text-cyan-700 hover:text-cyan-800 hover:underline cursor-pointer dark:text-cyan-300/90 dark:hover:text-cyan-200"
+              >
+                <History className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Version history</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenInstallGuide();
+              }}
+              className="inline-flex shrink-0 items-center gap-1 text-cyan-700 hover:text-cyan-800 hover:underline cursor-pointer dark:text-cyan-300/90 dark:hover:text-cyan-200"
+            >
+              <Info className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Install guide</span>
+            </button>
+          </span>
         </p>
 
         {/* App Screenshots Gallery (shown whenever screenshots are uploaded by Admin) */}
@@ -381,9 +457,24 @@ export function AppDetailModal({
         {/* Release notes */}
         {noteLines.length > 0 && (
           <div className="mt-6">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              What&apos;s new in {app.version}
-            </h3>
+            <div className="flex items-center justify-between gap-3">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                What&apos;s new in {app.version}
+              </h3>
+              {onOpenVersionHistory && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenVersionHistory(app);
+                  }}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-cyan-700 hover:text-cyan-800 hover:underline cursor-pointer dark:text-cyan-300 dark:hover:text-cyan-200"
+                >
+                  <History className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Full changelog</span>
+                </button>
+              )}
+            </div>
             <ul className="mt-2 space-y-1.5 text-sm text-slate-600 dark:text-slate-300">
               {noteLines.map((line, idx) => (
                 <li key={idx} className="flex items-start gap-2.5">

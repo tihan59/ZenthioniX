@@ -19,10 +19,24 @@ import {
   fetchSiteSettings,
   fetchStage3DSettings,
   getApkDownloadUrl,
+  getVersionApkDownloadUrl,
   runSemanticSearch,
+  trackAppDownload,
   updateStage3DSettings,
 } from './lib/api';
-import { filterAppsLocal, formatDownloads, formatFileSize } from './utils/apkHelpers';
+import {
+  ADMIN_BOOTSTRAP_EMAIL,
+  fetchContactSettingsFromFirestore,
+  fetchPublishedAppsFromFirestore,
+  fetchServicesFromFirestore,
+  fetchSiteContentFromFirestore,
+  fetchStage3DSettingsFromFirestore,
+  getFirebaseIdToken,
+  isFirebaseAdminUser,
+  saveStage3DSettingsToFirestore,
+  subscribeToFirebaseAuth,
+} from './lib/firebase';
+import { filterAppsLocal, formatDownloads, formatFileSize, isSafeHttpsUrl } from './utils/apkHelpers';
 import {
   applyThemeToDocument,
   getSystemPrefersDark,
@@ -42,6 +56,8 @@ import { CyberServicesSection } from './components/CyberServicesSection';
 import { FaqSection } from './components/FaqSection';
 import { LegalModal } from './components/LegalModal';
 import { AboutSection } from './components/AboutSection';
+import { VersionHistoryModal } from './components/VersionHistoryModal';
+import type { TimelineVersionItem } from './utils/versionHistoryHelpers';
 
 const AdminPanel = lazy(() =>
   import('./components/AdminPanel').then((mod) => ({ default: mod.AdminPanel })),
@@ -96,6 +112,7 @@ export default function App() {
 
   // Modals & collapsible inline guide
   const [detailApp, setDetailApp] = useState<AppRelease | null>(null);
+  const [versionHistoryApp, setVersionHistoryApp] = useState<AppRelease | null>(null);
   const [installGuideOpen, setInstallGuideOpen] = useState(false);
   const [inlineGuideOpen, setInlineGuideOpen] = useState(false);
 
@@ -132,7 +149,9 @@ export default function App() {
   const [adminSession, setAdminSession] = useState<{
     token: string;
     username: string;
+    provider?: 'server' | 'firebase';
   } | null>(null);
+  const [cloudConnected, setCloudConnected] = useState(false);
   const isAdmin = Boolean(adminSession?.token);
 
   // Light / Dark theme state (follows device/mobile system preference automatically by default)
@@ -173,15 +192,59 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 4200);
   }, []);
 
-  // Load published catalog from Express API
+  // Subscribe to Google Admin Firebase auth & token refresh
+  useEffect(() => {
+    return subscribeToFirebaseAuth((user) => {
+      if (isFirebaseAdminUser(user)) {
+        setCloudConnected(true);
+        void getFirebaseIdToken().then((idToken) => {
+          if (!idToken) return;
+          setAdminSession({
+            token: idToken,
+            username: user?.email || ADMIN_BOOTSTRAP_EMAIL,
+            provider: 'firebase',
+          });
+        });
+      } else {
+        setCloudConnected(false);
+        setAdminSession((prev) => (prev?.provider === 'firebase' ? null : prev));
+      }
+    });
+  }, []);
+
+  // Load published catalog from Express API + Cloud Firestore (cloud wins over wiped server disk)
   const loadPublicCatalog = useCallback(async () => {
     setCatalogLoading(true);
     setCatalogError(null);
     try {
-      const serverApps = await fetchPublicApps();
-      setApps(serverApps);
+      const [serverRes, cloudRes] = await Promise.allSettled([
+        fetchPublicApps(),
+        fetchPublishedAppsFromFirestore(),
+      ]);
+
+      const serverApps = serverRes.status === 'fulfilled' ? serverRes.value : [];
+      const cloudApps = cloudRes.status === 'fulfilled' ? cloudRes.value : [];
+
+      if (serverRes.status === 'rejected' && cloudRes.status === 'rejected') {
+        throw new Error('Unable to refresh catalog.');
+      }
+
+      const byId = new Map<string, AppRelease>();
+      for (const app of serverApps) {
+        byId.set(app.id, app);
+      }
+      for (const cloudApp of cloudApps) {
+        const existing = byId.get(cloudApp.id);
+        byId.set(cloudApp.id, {
+          ...cloudApp,
+          downloads: Math.max(cloudApp.downloads || 0, existing?.downloads || 0),
+        });
+      }
+
+      const merged = Array.from(byId.values());
+      setApps(merged);
       setSelected3DAppId((prev) =>
-        serverApps.some((a) => a.id === prev) ? prev : serverApps[0]?.id || '',
+        merged.some((a) => a.id === prev) ? prev : merged[0]?.id || '',
       );
     } catch (err) {
       setCatalogError(err instanceof Error ? err.message : 'Unable to refresh catalog.');
@@ -192,23 +255,53 @@ export default function App() {
 
   useEffect(() => {
     void loadPublicCatalog();
-    void fetchSiteSettings()
-      .then((s) => setContactSettings(s))
-      .catch(() => undefined);
-    void fetchPublicServices()
-      .then((list) => setServices(list))
-      .catch(() => undefined);
-    void fetchSiteContent()
-      .then((content) => setSiteContent(content))
-      .catch(() => undefined);
-    void fetchStage3DSettings()
-      .then((stage) => {
-        setStageSettings(stage);
-        if (stage.appId) {
-          setSelected3DAppId(stage.appId);
+
+    void Promise.allSettled([fetchSiteSettings(), fetchContactSettingsFromFirestore()]).then(
+      ([srv, fs]) => {
+        if (fs.status === 'fulfilled' && fs.value) {
+          setContactSettings(fs.value);
+        } else if (srv.status === 'fulfilled') {
+          setContactSettings(srv.value);
         }
-      })
-      .catch(() => undefined);
+      },
+    );
+
+    void Promise.allSettled([fetchPublicServices(), fetchServicesFromFirestore()]).then(
+      ([srv, fs]) => {
+        if (fs.status === 'fulfilled' && fs.value.initialized) {
+          setServices(fs.value.services);
+        } else if (srv.status === 'fulfilled') {
+          setServices(srv.value);
+        }
+      },
+    );
+
+    void Promise.allSettled([fetchSiteContent(), fetchSiteContentFromFirestore()]).then(
+      ([srv, fs]) => {
+        if (fs.status === 'fulfilled' && fs.value) {
+          setSiteContent(fs.value);
+        } else if (srv.status === 'fulfilled') {
+          setSiteContent(srv.value);
+        }
+      },
+    );
+
+    void Promise.allSettled([fetchStage3DSettings(), fetchStage3DSettingsFromFirestore()]).then(
+      ([srv, fs]) => {
+        const chosen =
+          fs.status === 'fulfilled' && fs.value
+            ? fs.value
+            : srv.status === 'fulfilled'
+              ? srv.value
+              : null;
+        if (chosen) {
+          setStageSettings(chosen);
+          if (chosen.appId) {
+            setSelected3DAppId(chosen.appId);
+          }
+        }
+      },
+    );
   }, [loadPublicCatalog]);
 
   // Keep browser tab title synchronized with live brand settings
@@ -257,17 +350,27 @@ export default function App() {
     }, 240);
   }, [jumpToSection]);
 
-  // Direct APK download (no external redirect, exact sanitized filename)
+  // Direct APK download (external https:// URL when provided, else Express APK stream)
   const handleDirectDownload = useCallback(
     (app: AppRelease) => {
-      const url = getApkDownloadUrl(app.id);
+      const hasExternal = Boolean(app.externalApkUrl && isSafeHttpsUrl(app.externalApkUrl, 500));
+      const url = hasExternal ? app.externalApkUrl! : getApkDownloadUrl(app.id);
       const link = document.createElement('a');
       link.href = url;
       link.download = app.downloadFileName;
-      link.rel = 'noopener';
+      if (hasExternal) {
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+      } else {
+        link.rel = 'noopener';
+      }
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
+
+      if (hasExternal) {
+        trackAppDownload(app.id);
+      }
 
       // Optimistically bump download counter in UI
       setApps((prev) =>
@@ -285,6 +388,46 @@ export default function App() {
     [showToast],
   );
 
+  // Direct download for a specific current or archived release version
+  const handleDownloadVersion = useCallback(
+    (app: AppRelease, versionEntry: TimelineVersionItem) => {
+      if (versionEntry.isCurrent) {
+        handleDirectDownload(app);
+        return;
+      }
+      const hasExternal = Boolean(
+        versionEntry.externalApkUrl && isSafeHttpsUrl(versionEntry.externalApkUrl, 500),
+      );
+      const url = hasExternal
+        ? versionEntry.externalApkUrl!
+        : getVersionApkDownloadUrl(app.id, versionEntry.id);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = versionEntry.downloadFileName;
+      if (hasExternal) {
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+      } else {
+        link.rel = 'noopener';
+      }
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+
+      if (hasExternal) {
+        trackAppDownload(app.id);
+      }
+
+      setApps((prev) =>
+        prev.map((item) =>
+          item.id === app.id ? { ...item, downloads: (item.downloads || 0) + 1 } : item,
+        ),
+      );
+      showToast(`Downloading ${versionEntry.downloadFileName} (${versionEntry.fileSizeLabel})…`);
+    },
+    [handleDirectDownload, showToast],
+  );
+
   const handlePreviewIn3D = useCallback(
     (app: AppRelease) => {
       if (!isAdmin) return;
@@ -298,14 +441,21 @@ export default function App() {
     async (next: Stage3DSettings) => {
       if (!adminSession?.token) return;
       try {
-        const saved = await updateStage3DSettings(next, adminSession.token);
+        let saved = next;
+        if (cloudConnected) {
+          const freshToken = (await getFirebaseIdToken()) || adminSession.token;
+          await saveStage3DSettingsToFirestore(next);
+          saved = await updateStage3DSettings(next, freshToken).catch(() => next);
+        } else {
+          saved = await updateStage3DSettings(next, adminSession.token);
+        }
         setStageSettings(saved);
         showToast('Saved 3D stage settings for all visitors.');
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Unable to save 3D stage settings.');
       }
     },
-    [adminSession?.token, showToast],
+    [adminSession?.token, cloudConnected, showToast],
   );
 
   const handleSubmitSemantic = useCallback(async () => {
@@ -418,6 +568,7 @@ export default function App() {
             <AdminPanel
               authToken={adminSession?.token || null}
               adminUsername={adminSession?.username || null}
+              cloudConnected={cloudConnected}
               contactSettings={contactSettings}
               onContactSaved={setContactSettings}
               services={services}
@@ -671,6 +822,7 @@ export default function App() {
                     canControl3D={isAdmin}
                     onDownload={handleDirectDownload}
                     onOpenDetails={(a) => setDetailApp(a)}
+                    onOpenVersionHistory={(a) => setVersionHistoryApp(a)}
                     onPreviewIn3D={handlePreviewIn3D}
                   />
                 ))}
@@ -864,7 +1016,7 @@ export default function App() {
         </div>
       </footer>
 
-      {/* Detail, Install Guide & Legal Policy Modals */}
+      {/* Detail, Version History, Install Guide & Legal Policy Modals */}
       <AppDetailModal
         app={detailApp}
         canControl3D={isAdmin}
@@ -873,6 +1025,18 @@ export default function App() {
         onPreviewIn3D={handlePreviewIn3D}
         onSelectApp={(a) => setDetailApp(a)}
         onOpenInstallGuide={() => setInstallGuideOpen(true)}
+        onOpenVersionHistory={(a) => setVersionHistoryApp(a)}
+        onNotify={showToast}
+      />
+
+      <VersionHistoryModal
+        app={versionHistoryApp}
+        isAdmin={isAdmin}
+        authToken={adminSession?.token || null}
+        cloudConnected={cloudConnected}
+        onClose={() => setVersionHistoryApp(null)}
+        onDownloadVersion={handleDownloadVersion}
+        onHistoryChanged={loadPublicCatalog}
         onNotify={showToast}
       />
 

@@ -68,11 +68,31 @@ export function isValidApkFilename(filename: string): boolean {
 }
 
 /**
- * Validates an icon URL to block javascript: / data: / external untrusted injection.
+ * Validates an external HTTPS URL with strict protocol and length bounds.
+ */
+export function isSafeHttpsUrl(url: string, maxLen = 500): boolean {
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (trimmed.length < 10 || trimmed.length > maxLen) return false;
+  if (/\s/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates an icon URL to allow bundled assets, uploaded server paths, or permanent https:// URLs.
  */
 export function isSafeIconUrl(url: string): boolean {
   if (!url) return true;
-  return /^\/(src\/assets\/images|api\/icons)\/[a-zA-Z0-9._-]+$/.test(url);
+  if (url.length > 300 || url.includes('..')) return false;
+  if (/^\/(src\/assets\/images|api\/icons|assets)\/[a-zA-Z0-9._/-]+$/.test(url)) {
+    return true;
+  }
+  return isSafeHttpsUrl(url, 300);
 }
 
 /**
@@ -91,6 +111,7 @@ export interface AppFormValidationInput {
   packageId?: string;
   requireApk?: boolean;
   apkFilename?: string | null;
+  externalApkUrl?: string;
 }
 
 export interface ValidationResult {
@@ -107,6 +128,7 @@ export function validateAppForm(input: AppFormValidationInput): ValidationResult
   const version = input.version.trim();
   const description = input.description.trim();
   const releaseDate = input.releaseDate.trim();
+  const externalApkUrl = (input.externalApkUrl || '').trim();
 
   if (name.length < 1 || name.length > 80) {
     errors.name = 'App name must be between 1 and 80 characters.';
@@ -129,10 +151,14 @@ export function validateAppForm(input: AppFormValidationInput): ValidationResult
       errors.packageId = 'Package ID must look like com.zenthionix.appname.';
     }
   }
+  if (externalApkUrl && !isSafeHttpsUrl(externalApkUrl, 500)) {
+    errors.externalApkUrl = 'External APK link must be a valid https:// URL.';
+  }
+  const hasExternalApk = Boolean(externalApkUrl && isSafeHttpsUrl(externalApkUrl, 500));
   if (input.requireApk) {
-    if (!input.apkFilename) {
-      errors.apk = 'Please attach an .apk file to publish this app.';
-    } else if (!isValidApkFilename(input.apkFilename)) {
+    if (!input.apkFilename && !hasExternalApk) {
+      errors.apk = 'Attach an .apk file or paste a permanent https:// APK download link.';
+    } else if (input.apkFilename && !isValidApkFilename(input.apkFilename)) {
       errors.apk = 'Only valid .apk Android package files are allowed.';
     }
   } else if (input.apkFilename && !isValidApkFilename(input.apkFilename)) {

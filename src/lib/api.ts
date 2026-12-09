@@ -1,7 +1,9 @@
 import type {
   AppRelease,
+  AppVersionEntry,
   AuthStatus,
   CyberService,
+  DailyDownloadRecord,
   InquiryContactMethod,
   InquiryStatus,
   InquiryUrgency,
@@ -13,6 +15,7 @@ import type {
   Stage3DSettings,
 } from '../types';
 import type { CyberServiceInput } from '../utils/serviceHelpers';
+import type { ManualVersionInput, TimelineVersionItem } from '../utils/versionHistoryHelpers';
 
 function authHeaders(token: string | null): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
@@ -176,6 +179,74 @@ export function getApkDownloadUrl(appId: string): string {
   return `/api/apks/${encodeURIComponent(appId)}/download`;
 }
 
+export function getVersionApkDownloadUrl(appId: string, versionId: string): string {
+  return `/api/apps/${encodeURIComponent(appId)}/versions/${encodeURIComponent(versionId)}/download`;
+}
+
+export function trackAppDownload(appId: string): void {
+  const url = `/api/apks/${encodeURIComponent(appId)}/track`;
+  if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+    try {
+      const sent = navigator.sendBeacon(url, new Blob([], { type: 'application/json' }));
+      if (sent) return;
+    } catch {
+      // fall back to keepalive fetch
+    }
+  }
+  void fetch(url, { method: 'POST', keepalive: true }).catch(() => undefined);
+}
+
+export async function fetchAdminDownloadStats(token: string): Promise<DailyDownloadRecord[]> {
+  const resp = await fetch('/api/admin/download-stats', {
+    headers: authHeaders(token),
+  });
+  const data = await parseJsonResponse<{ records: DailyDownloadRecord[] }>(resp);
+  return data.records;
+}
+
+export async function fetchAppVersions(
+  appId: string,
+  token?: string | null,
+): Promise<TimelineVersionItem[]> {
+  const resp = await fetch(`/api/apps/${encodeURIComponent(appId)}/versions`, {
+    headers: authHeaders(token ?? null),
+  });
+  const data = await parseJsonResponse<{ versions: TimelineVersionItem[] }>(resp);
+  return data.versions;
+}
+
+export async function addAdminAppVersion(
+  appId: string,
+  input: ManualVersionInput,
+  token: string,
+): Promise<{ version: AppVersionEntry; versions: TimelineVersionItem[] }> {
+  const resp = await fetch(`/api/apps/${encodeURIComponent(appId)}/versions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(input),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function deleteAdminAppVersion(
+  appId: string,
+  versionId: string,
+  token: string,
+): Promise<TimelineVersionItem[]> {
+  const resp = await fetch(
+    `/api/apps/${encodeURIComponent(appId)}/versions/${encodeURIComponent(versionId)}`,
+    {
+      method: 'DELETE',
+      headers: authHeaders(token),
+    },
+  );
+  const data = await parseJsonResponse<{ ok: boolean; versions: TimelineVersionItem[] }>(resp);
+  return data.versions;
+}
+
 export async function fetchSiteSettings(): Promise<SiteContactSettings> {
   const resp = await fetch('/api/settings');
   const data = await parseJsonResponse<{ settings: SiteContactSettings }>(resp);
@@ -230,7 +301,7 @@ export async function submitServiceInquiry(payload: {
   message: string;
   authorized: boolean;
   companyWebsite?: string; // honeypot
-}): Promise<{ ok: boolean; referenceCode: string; message: string }> {
+}): Promise<{ ok: boolean; id?: string; referenceCode: string; inquiry?: ServiceInquiry; message: string }> {
   const resp = await fetch('/api/inquiries', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -248,7 +319,7 @@ export async function submitAppFeedback(
     rating?: number;
     website?: string; // honeypot
   },
-): Promise<{ ok: boolean; referenceCode: string; message: string }> {
+): Promise<{ ok: boolean; id?: string; referenceCode: string; inquiry?: ServiceInquiry; message: string }> {
   const resp = await fetch(`/api/apps/${encodeURIComponent(appId)}/feedback`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

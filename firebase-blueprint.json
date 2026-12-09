@@ -82,18 +82,27 @@
         },
         "iconUrl": {
           "type": "string",
-          "description": "Relative URL to the app icon asset.",
+          "description": "Safe relative or HTTPS URL to the app icon asset.",
           "minLength": 0,
           "maxLength": 300
         },
+        "screenshots": {
+          "type": "array",
+          "description": "Up to 6 safe screenshot URLs.",
+          "maxItems": 6,
+          "items": {
+            "type": "string",
+            "maxLength": 300
+          }
+        },
         "accentColor": {
           "type": "string",
-          "description": "Primary hex accent for fallback badge and 3D phone display.",
+          "description": "Primary accent for fallback badge and 3D phone display.",
           "enum": ["cyan", "violet", "orange"]
         },
         "apkFileName": {
           "type": "string",
-          "description": "Sanitized stored APK filename on the server.",
+          "description": "Sanitized stored APK filename.",
           "minLength": 5,
           "maxLength": 160,
           "pattern": "^[a-zA-Z0-9._\\-]+\\.apk$"
@@ -104,6 +113,12 @@
           "minLength": 5,
           "maxLength": 160,
           "pattern": "^[a-zA-Z0-9._\\-]+\\.apk$"
+        },
+        "externalApkUrl": {
+          "type": "string",
+          "description": "Optional permanent HTTPS download URL for externally hosted APK binaries.",
+          "minLength": 0,
+          "maxLength": 500
         },
         "sha256": {
           "type": "string",
@@ -122,6 +137,10 @@
         "published": {
           "type": "boolean",
           "description": "Whether visitors can view and download this app."
+        },
+        "hasCustomApk": {
+          "type": "boolean",
+          "description": "Whether the app has a custom APK package or external APK URL."
         },
         "ownerId": {
           "type": "string",
@@ -153,13 +172,16 @@
         "description",
         "releaseNotes",
         "iconUrl",
+        "screenshots",
         "accentColor",
         "apkFileName",
         "downloadFileName",
+        "externalApkUrl",
         "sha256",
         "downloads",
         "featured",
         "published",
+        "hasCustomApk",
         "ownerId",
         "createdAt",
         "updatedAt"
@@ -185,6 +207,403 @@
         }
       },
       "required": ["role", "grantedBy", "createdAt"]
+    },
+    "CyberService": {
+      "title": "CyberService",
+      "description": "Admin-managed cybersecurity service card displayed on the storefront.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 50
+        },
+        "turnaround": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 36
+        },
+        "description": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 400
+        },
+        "accentColor": {
+          "type": "string",
+          "enum": ["cyan", "violet", "orange"]
+        },
+        "iconKey": {
+          "type": "string",
+          "enum": ["shield", "smartphone", "bug", "lock", "server", "radar"]
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "sortOrder": {
+          "type": "number"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "title",
+        "scope",
+        "turnaround",
+        "description",
+        "accentColor",
+        "iconKey",
+        "active",
+        "sortOrder",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SiteConfigDoc": {
+      "title": "SiteConfigDoc",
+      "description": "Typed singleton storefront configuration document (siteContent, contact, stage, or servicesMeta).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "updatedAt"]
+    },
+    "ServiceInquiry": {
+      "title": "ServiceInquiry",
+      "description": "Private customer cybersecurity service request or pending app review stored for admin review.",
+      "type": "object",
+      "properties": {
+        "referenceCode": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["service", "app_review"]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "contactMethod": {
+          "type": "string",
+          "enum": ["whatsapp", "email", "facebook", "none"]
+        },
+        "contactValue": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 160
+        },
+        "serviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "serviceTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "targetScope": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "appId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "appName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "appVersion": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "rating": {
+          "type": "number"
+        },
+        "urgency": {
+          "type": "string",
+          "enum": ["standard", "urgent"]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 2000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["new", "in_progress", "replied", "closed"]
+        },
+        "adminNote": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "isPublic": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "referenceCode",
+        "kind",
+        "name",
+        "contactMethod",
+        "contactValue",
+        "serviceId",
+        "serviceTitle",
+        "targetScope",
+        "appId",
+        "appName",
+        "appVersion",
+        "rating",
+        "urgency",
+        "message",
+        "status",
+        "adminNote",
+        "isPublic",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PublicAppReview": {
+      "title": "PublicAppReview",
+      "description": "PII-stripped public app review approved by studio admin.",
+      "type": "object",
+      "properties": {
+        "appId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "appName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "appVersion": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "rating": {
+          "type": "number"
+        },
+        "comment": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 500
+        },
+        "approved": {
+          "type": "boolean"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "appId",
+        "appName",
+        "appVersion",
+        "authorName",
+        "rating",
+        "comment",
+        "approved",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AppVersionEntry": {
+      "title": "AppVersionEntry",
+      "description": "Archived historical APK release and changelog entry stored under an AppRelease.",
+      "type": "object",
+      "properties": {
+        "appId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "version": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^v?[0-9]+\\.[0-9]+(\\.[0-9]+)?(-[a-zA-Z0-9.]+)?$"
+        },
+        "releaseDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "fileSizeBytes": {
+          "type": "number"
+        },
+        "fileSizeLabel": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24
+        },
+        "minAndroid": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32
+        },
+        "releaseNotes": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2500
+        },
+        "apkFileName": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 160,
+          "pattern": "^[a-zA-Z0-9._\\-]+\\.apk$"
+        },
+        "downloadFileName": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 160,
+          "pattern": "^[a-zA-Z0-9._\\-]+\\.apk$"
+        },
+        "externalApkUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "sha256": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 64
+        },
+        "hasCustomApk": {
+          "type": "boolean"
+        },
+        "published": {
+          "type": "boolean"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "appId",
+        "version",
+        "releaseDate",
+        "fileSizeBytes",
+        "fileSizeLabel",
+        "minAndroid",
+        "releaseNotes",
+        "apkFileName",
+        "downloadFileName",
+        "externalApkUrl",
+        "sha256",
+        "hasCustomApk",
+        "published",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DownloadAnalyticsDay": {
+      "title": "DownloadAnalyticsDay",
+      "description": "Daily APK download totals and per-app breakdown stored per UTC date key.",
+      "type": "object",
+      "properties": {
+        "date": {
+          "type": "string",
+          "description": "UTC date key (YYYY-MM-DD).",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "total": {
+          "type": "number",
+          "description": "Total APK downloads across all apps on this UTC date."
+        },
+        "byApp": {
+          "type": "object",
+          "description": "Map of app ID to download count on this UTC date."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["date", "total", "byApp", "ownerId", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -194,11 +613,47 @@
       },
       "description": "Android application release catalog. Public reads restricted to published == true; writes restricted to verified admins."
     },
+    "/apps/{appId}/versions/{versionId}": {
+      "schema": {
+        "$ref": "#/entities/AppVersionEntry"
+      },
+      "description": "Archived APK release history and release notes per app. Public reads restricted to published == true; writes restricted to verified admins."
+    },
     "/admins/{adminUid}": {
       "schema": {
         "$ref": "#/entities/AdminRecord"
       },
       "description": "Trusted studio administrator roster. Self-read only; writes restricted to the verified bootstrap admin."
+    },
+    "/services/{serviceId}": {
+      "schema": {
+        "$ref": "#/entities/CyberService"
+      },
+      "description": "Cybersecurity service offerings. Public reads restricted to active == true; writes restricted to verified admins."
+    },
+    "/config/{configId}": {
+      "schema": {
+        "$ref": "#/entities/SiteConfigDoc"
+      },
+      "description": "Storefront configuration singletons (siteContent, contact, stage, servicesMeta). Public single-doc get; writes restricted to verified admins."
+    },
+    "/inquiries/{inquiryId}": {
+      "schema": {
+        "$ref": "#/entities/ServiceInquiry"
+      },
+      "description": "Private admin inbox for service requests and pending app reviews. Strictly admin-read only; validated public create."
+    },
+    "/reviews/{reviewId}": {
+      "schema": {
+        "$ref": "#/entities/PublicAppReview"
+      },
+      "description": "Public approved app reviews with all PII stripped. Public reads restricted to approved == true; writes restricted to verified admins."
+    },
+    "/analytics/{dateKey}": {
+      "schema": {
+        "$ref": "#/entities/DownloadAnalyticsDay"
+      },
+      "description": "Daily APK download statistics aggregated per UTC date. Admin-only read/write."
     }
   }
 }

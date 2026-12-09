@@ -1,6 +1,13 @@
-import { Box, ChevronRight, Download } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Box, ChevronRight, Download, History } from 'lucide-react';
 import type { AppRelease } from '../types';
 import { formatDownloads, formatReleaseDate } from '../utils/apkHelpers';
+import {
+  NEUTRAL_TILT_TRANSFORM,
+  buildCardSheenBackground,
+  buildCardTiltTransform,
+  computeTiltState,
+} from '../utils/cardTilt';
 import { AppIcon } from './AppIcon';
 
 interface AppCardProps {
@@ -10,6 +17,7 @@ interface AppCardProps {
   canControl3D: boolean;
   onDownload: (app: AppRelease) => void;
   onOpenDetails: (app: AppRelease) => void;
+  onOpenVersionHistory: (app: AppRelease) => void;
   onPreviewIn3D: (app: AppRelease) => void;
 }
 
@@ -26,23 +34,113 @@ export function AppCard({
   canControl3D,
   onDownload,
   onOpenDetails,
+  onOpenVersionHistory,
   onPreviewIn3D,
 }: AppCardProps) {
+  const cardRef = useRef<HTMLElement | null>(null);
+  const sheenRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const [isTilting, setIsTilting] = useState(false);
+
   const matchPct =
     typeof similarityScore === 'number' ? Math.max(0, Math.round(similarityScore * 100)) : null;
 
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+      }
+    };
+  }, []);
+
+  const prefersReducedMotion = () =>
+    typeof window !== 'undefined' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const applyTiltFromPointer = (clientX: number, clientY: number) => {
+    const el = cardRef.current;
+    if (!el || prefersReducedMotion()) return;
+
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+    }
+
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = null;
+      const target = cardRef.current;
+      if (!target) return;
+      const rect = target.getBoundingClientRect();
+      const tilt = computeTiltState({
+        pointerX: clientX,
+        pointerY: clientY,
+        rect,
+      });
+      target.style.transform = buildCardTiltTransform(tilt);
+
+      const sheenEl = sheenRef.current;
+      if (sheenEl) {
+        const isDark = document.documentElement.classList.contains('dark');
+        sheenEl.style.background = buildCardSheenBackground(tilt.sheenX, tilt.sheenY, isDark);
+        sheenEl.style.opacity = '1';
+      }
+    });
+  };
+
+  const resetTilt = () => {
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    setIsTilting(false);
+    const target = cardRef.current;
+    if (target) {
+      target.style.transform = prefersReducedMotion() ? '' : NEUTRAL_TILT_TRANSFORM;
+    }
+    if (sheenRef.current) {
+      sheenRef.current.style.opacity = '0';
+    }
+  };
+
   return (
     <article
-      className={`group flex flex-col justify-between rounded-xl border p-5 sm:p-6 bg-white shadow-xs transition-[transform,border-color,background-color,box-shadow] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] md:hover:shadow-[0_16px_32px_-16px_rgba(15,23,42,0.18)] md:motion-safe:hover:-translate-y-1 md:motion-safe:hover:scale-[1.015] dark:bg-[#0e1326] dark:shadow-none dark:md:hover:bg-[#10162c] dark:md:hover:shadow-[0_16px_32px_-16px_rgba(2,6,23,0.9)] ${
+      ref={cardRef}
+      data-testid={`app-card-${app.id}`}
+      onPointerEnter={(e) => {
+        if (e.pointerType !== 'mouse' || prefersReducedMotion()) return;
+        setIsTilting(true);
+        applyTiltFromPointer(e.clientX, e.clientY);
+      }}
+      onPointerMove={(e) => {
+        if (e.pointerType !== 'mouse' || prefersReducedMotion()) return;
+        applyTiltFromPointer(e.clientX, e.clientY);
+      }}
+      onPointerLeave={resetTilt}
+      onPointerCancel={resetTilt}
+      style={{
+        transform: NEUTRAL_TILT_TRANSFORM,
+        transformStyle: 'preserve-3d',
+      }}
+      className={`group relative flex flex-col justify-between rounded-xl border p-5 sm:p-6 bg-white shadow-xs transition-[transform,border-color,background-color,box-shadow] ${
+        isTilting
+          ? 'duration-[75ms] ease-out will-change-transform'
+          : 'duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]'
+      } md:hover:shadow-[0_20px_38px_-16px_rgba(15,23,42,0.22)] dark:bg-[#0e1326] dark:shadow-none dark:md:hover:bg-[#10162c] dark:md:hover:shadow-[0_22px_40px_-16px_rgba(2,6,23,0.92)] ${
         isSelectedIn3D
           ? 'border-cyan-500/60 hover:border-cyan-600 dark:border-cyan-400/40 dark:hover:border-cyan-400/60'
           : 'border-slate-200 hover:border-cyan-500/45 dark:border-slate-400/14 dark:hover:border-cyan-400/32'
       }`}
     >
-      <div>
+      {/* Dynamic cursor-reactive specular sheen (mouse hover only, zero click interception) */}
+      <div
+        ref={sheenRef}
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 rounded-xl opacity-0 transition-opacity duration-200"
+      />
+
+      <div className="relative z-10">
         {/* Top Row: Icon + Title + Unboxed Version & Size Metadata */}
         <div className="flex items-start gap-4">
-          <div className="shrink-0 motion-safe:transition-transform motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.16,1,0.3,1)] motion-safe:group-hover:scale-[1.04]">
+          <div className="shrink-0 motion-safe:transition-transform motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.16,1,0.3,1)] motion-safe:group-hover:scale-[1.06] motion-safe:group-hover:-translate-y-0.5">
             <AppIcon
               name={app.name}
               iconUrl={app.iconUrl}
@@ -64,9 +162,15 @@ export function AppCard({
                   {app.name}
                 </button>
               </h3>
-              <span className="shrink-0 font-mono text-xs font-medium tabular-nums text-cyan-700 dark:text-cyan-300">
+              <button
+                type="button"
+                onClick={() => onOpenVersionHistory(app)}
+                title="View version history & changelog"
+                aria-label={`Open ${app.name} version ${app.version} changelog`}
+                className="shrink-0 font-mono text-xs font-medium tabular-nums text-cyan-700 hover:underline cursor-pointer dark:text-cyan-300"
+              >
                 {app.version}
-              </span>
+              </button>
             </div>
 
             {/* Zero-pill quiet metadata line */}
@@ -103,7 +207,7 @@ export function AppCard({
       </div>
 
       {/* Footer Actions */}
-      <div className="mt-6 border-t border-slate-100 pt-4 dark:border-slate-400/10">
+      <div className="relative z-10 mt-6 border-t border-slate-100 pt-4 dark:border-slate-400/10">
         <div className="flex items-center gap-2.5">
           <button
             type="button"
@@ -130,6 +234,16 @@ export function AppCard({
               <Box className="h-4 w-4" aria-hidden="true" />
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => onOpenVersionHistory(app)}
+            aria-label={`View ${app.name} version history`}
+            title="Version history & changelog"
+            className="inline-flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-600 transition-colors hover:border-cyan-500/50 hover:bg-slate-100 hover:text-cyan-700 cursor-pointer dark:border-slate-400/18 dark:bg-[#131932] dark:text-slate-300 dark:hover:border-cyan-400/40 dark:hover:text-cyan-200"
+          >
+            <History className="h-4 w-4" aria-hidden="true" />
+          </button>
 
           <button
             type="button"

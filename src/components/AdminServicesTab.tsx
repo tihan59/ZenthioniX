@@ -19,10 +19,16 @@ import {
   deleteAdminService,
   updateAdminService,
 } from '../lib/api';
+import {
+  getFirebaseIdToken,
+  removeServiceFromFirestore,
+  syncServiceToFirestore,
+} from '../lib/firebase';
 import { MAX_CYBER_SERVICES, validateCyberServiceInput } from '../utils/serviceHelpers';
 
 interface AdminServicesTabProps {
   authToken: string;
+  cloudConnected?: boolean;
   services: CyberService[];
   onServicesChanged: (next: CyberService[]) => void;
   onNotify: (msg: string) => void;
@@ -77,6 +83,7 @@ function ServiceGlyph({
 
 export function AdminServicesTab({
   authToken,
+  cloudConnected = false,
   services,
   onServicesChanged,
   onNotify,
@@ -146,14 +153,51 @@ export function AdminServicesTab({
 
     setSaving(true);
     try {
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
+      let savedService: CyberService;
+      let nextServices: CyberService[];
+      let sortOrder = services.length;
+
       if (editingId) {
-        const res = await updateAdminService(editingId, validated.value, authToken);
-        onServicesChanged(res.services);
-        onNotify(`Updated service "${res.service.title}".`);
+        sortOrder = Math.max(0, services.findIndex((s) => s.id === editingId));
+        try {
+          const res = await updateAdminService(editingId, validated.value, activeToken);
+          savedService = res.service;
+          nextServices = res.services;
+        } catch (srvErr) {
+          if (!cloudConnected) throw srvErr;
+          savedService = { id: editingId, ...validated.value };
+          nextServices = services.some((s) => s.id === editingId)
+            ? services.map((s) => (s.id === editingId ? savedService : s))
+            : [...services, savedService];
+        }
+
+        if (cloudConnected) {
+          await syncServiceToFirestore(savedService, sortOrder, true, services);
+        }
+        onServicesChanged(nextServices);
+        onNotify(`Updated service "${savedService.title}".`);
       } else {
-        const res = await createAdminService(validated.value, authToken);
-        onServicesChanged(res.services);
-        onNotify(`Added service "${res.service.title}".`);
+        try {
+          const res = await createAdminService(validated.value, activeToken);
+          savedService = res.service;
+          nextServices = res.services;
+          sortOrder = Math.max(0, nextServices.findIndex((s) => s.id === savedService.id));
+        } catch (srvErr) {
+          if (!cloudConnected) throw srvErr;
+          savedService = {
+            id: `svc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            ...validated.value,
+          };
+          nextServices = [...services, savedService];
+          sortOrder = nextServices.length - 1;
+        }
+
+        if (cloudConnected) {
+          await syncServiceToFirestore(savedService, sortOrder, false, services);
+        }
+        onServicesChanged(nextServices);
+        onNotify(`Added service "${savedService.title}".`);
       }
       setFormOpen(false);
       setEditingId(null);
@@ -168,7 +212,20 @@ export function AdminServicesTab({
     if (!confirmDelete) return;
     setDeleting(true);
     try {
-      const next = await deleteAdminService(confirmDelete.id, authToken);
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
+      const remainingLocal = services.filter((s) => s.id !== confirmDelete.id);
+
+      let next = remainingLocal;
+      try {
+        next = await deleteAdminService(confirmDelete.id, activeToken);
+      } catch (srvErr) {
+        if (!cloudConnected) throw srvErr;
+      }
+
+      if (cloudConnected) {
+        await removeServiceFromFirestore(confirmDelete.id, remainingLocal);
+      }
+
       onServicesChanged(next);
       onNotify(`Removed service "${confirmDelete.title}".`);
       setConfirmDelete(null);

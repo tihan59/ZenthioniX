@@ -6,7 +6,18 @@ export const MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024; // 5 MB each
 const SAFE_SCREENSHOT_PATH_RE = /^\/api\/screenshots\/[a-zA-Z0-9._-]+\.(png|jpe?g|webp)$/;
 
 export function isSafeScreenshotUrl(url: unknown): url is string {
-  return typeof url === 'string' && SAFE_SCREENSHOT_PATH_RE.test(url) && !url.includes('..');
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > 300 || trimmed.includes('..') || /\s/.test(trimmed)) {
+    return false;
+  }
+  if (SAFE_SCREENSHOT_PATH_RE.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react';
 import {
   Box,
   CheckCircle2,
+  Cloud,
   Download,
+  History,
   Inbox,
   KeyRound,
   Loader2,
@@ -20,6 +22,7 @@ import type {
   AppRelease,
   AuthStatus,
   CyberService,
+  DailyDownloadRecord,
   ServiceInquiry,
   SiteContactSettings,
   SiteContentSettings,
@@ -27,31 +30,53 @@ import type {
 import {
   deleteAppRelease,
   fetchAdminApps,
+  fetchAdminDownloadStats,
   fetchAdminInquiries,
   fetchAuthStatus,
   getApkDownloadUrl,
+  getVersionApkDownloadUrl,
   loginAdmin,
   logoutAdmin,
   setupInitialAdmin,
   updateSiteSettings,
 } from '../lib/api';
-import { formatDownloads, formatFileSize, formatReleaseDate } from '../utils/apkHelpers';
+import {
+  ADMIN_BOOTSTRAP_EMAIL,
+  fetchAllAppsFromFirestore,
+  fetchDownloadStatsFromFirestore,
+  fetchInquiriesFromFirestore,
+  formatFirebaseAuthError,
+  getFirebaseIdToken,
+  isFirebaseAdminUser,
+  removeAppFromFirestore,
+  saveContactSettingsToFirestore,
+  saveDownloadStatDayToFirestore,
+  signInAdminWithGoogle,
+  signOutFirebase,
+} from '../lib/firebase';
+import { formatDownloads, formatFileSize, formatReleaseDate, isSafeHttpsUrl } from '../utils/apkHelpers';
+import { mergeDailyStats } from '../utils/downloadStatsHelpers';
 import { AppIcon } from './AppIcon';
 import { AdminAppForm } from './AdminAppForm';
+import { AdminDownloadChart } from './AdminDownloadChart';
 import { AdminInboxTab } from './AdminInboxTab';
 import { AdminServicesTab } from './AdminServicesTab';
 import { AdminSiteContentTab } from './AdminSiteContentTab';
+import { VersionHistoryModal } from './VersionHistoryModal';
 
 interface AdminPanelProps {
   authToken: string | null;
   adminUsername: string | null;
+  cloudConnected: boolean;
   contactSettings: SiteContactSettings;
   onContactSaved: (next: SiteContactSettings) => void;
   services: CyberService[];
   onServicesChanged: (next: CyberService[]) => void;
   siteContent: SiteContentSettings;
   onSiteContentSaved: (next: SiteContentSettings) => void;
-  onAuthChange: (session: { token: string; username: string } | null) => void;
+  onAuthChange: (
+    session: { token: string; username: string; provider?: 'server' | 'firebase' } | null,
+  ) => void;
   onCatalogMutated: () => Promise<void>;
   onEdit3DStage?: () => void;
   onNotify: (msg: string) => void;
@@ -60,6 +85,7 @@ interface AdminPanelProps {
 export function AdminPanel({
   authToken,
   adminUsername,
+  cloudConnected,
   contactSettings,
   onContactSaved,
   services,
@@ -74,11 +100,12 @@ export function AdminPanel({
   const [status, setStatus] = useState<AuthStatus | null>(null);
   const [statusLoading, setStatusLoading] = useState(true);
 
-  // Login / one-time first-run claim form state (username + password only)
+  // Login / one-time first-run claim form state
   const [usernameInput, setUsernameInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [googleSubmitting, setGoogleSubmitting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
   // Dashboard state
@@ -89,6 +116,7 @@ export function AdminPanel({
   const [appsLoading, setAppsLoading] = useState(false);
   const [appsError, setAppsError] = useState<string | null>(null);
   const [editingApp, setEditingApp] = useState<AppRelease | null>(null);
+  const [historyApp, setHistoryApp] = useState<AppRelease | null>(null);
   const [confirmDeleteApp, setConfirmDeleteApp] = useState<AppRelease | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -96,6 +124,11 @@ export function AdminPanel({
   const [inquiries, setInquiries] = useState<ServiceInquiry[]>([]);
   const [inquiriesLoading, setInquiriesLoading] = useState(false);
   const [inquiriesError, setInquiriesError] = useState<string | null>(null);
+
+  // Download analytics time-series state
+  const [downloadStats, setDownloadStats] = useState<DailyDownloadRecord[]>([]);
+  const [statsLoading, setStatsLoading] = useState(false);
+  const [statsError, setStatsError] = useState<string | null>(null);
 
   // Footer contact & social settings state
   const [fbUrlInput, setFbUrlInput] = useState(contactSettings.facebookUrl);
@@ -116,14 +149,19 @@ export function AdminPanel({
     setContactError(null);
     setSavingContact(true);
     try {
-      const saved = await updateSiteSettings(
-        {
-          facebookUrl: fbUrlInput.trim(),
-          whatsappNumber: waNumberInput.trim(),
-          email: supportEmailInput.trim(),
-        },
-        authToken,
-      );
+      const nextSettings: SiteContactSettings = {
+        facebookUrl: fbUrlInput.trim(),
+        whatsappNumber: waNumberInput.trim(),
+        email: supportEmailInput.trim(),
+      };
+      let saved = nextSettings;
+      if (cloudConnected) {
+        const freshToken = (await getFirebaseIdToken()) || authToken;
+        await saveContactSettingsToFirestore(nextSettings);
+        saved = await updateSiteSettings(nextSettings, freshToken).catch(() => nextSettings);
+      } else {
+        saved = await updateSiteSettings(nextSettings, authToken);
+      }
       onContactSaved(saved);
       onNotify('Footer contact links updated.');
     } catch (err) {
@@ -138,7 +176,7 @@ export function AdminPanel({
     try {
       const s = await fetchAuthStatus(token);
       setStatus(s);
-      if (!s.authenticated && token) {
+      if (!s.authenticated && token && !cloudConnected) {
         onAuthChange(null);
       }
     } catch (err) {
@@ -152,12 +190,34 @@ export function AdminPanel({
     setAppsLoading(true);
     setAppsError(null);
     try {
-      const list = await fetchAdminApps(token);
-      setApps(list);
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || token;
+      const [srvRes, fsRes] = await Promise.allSettled([
+        fetchAdminApps(activeToken),
+        cloudConnected ? fetchAllAppsFromFirestore() : Promise.resolve([] as AppRelease[]),
+      ]);
+
+      if (!cloudConnected && srvRes.status === 'rejected') {
+        throw srvRes.reason;
+      }
+
+      const byId = new Map<string, AppRelease>();
+      if (srvRes.status === 'fulfilled') {
+        for (const a of srvRes.value) byId.set(a.id, a);
+      }
+      if (fsRes.status === 'fulfilled') {
+        for (const a of fsRes.value) {
+          const existing = byId.get(a.id);
+          byId.set(a.id, {
+            ...a,
+            downloads: Math.max(a.downloads || 0, existing?.downloads || 0),
+          });
+        }
+      }
+      setApps(Array.from(byId.values()));
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to load apps.';
       setAppsError(msg);
-      if (msg.toLowerCase().includes('authentication required')) {
+      if (msg.toLowerCase().includes('authentication required') && !cloudConnected) {
         onAuthChange(null);
       }
     } finally {
@@ -169,12 +229,75 @@ export function AdminPanel({
     setInquiriesLoading(true);
     setInquiriesError(null);
     try {
-      const data = await fetchAdminInquiries(token);
-      setInquiries(data.inquiries);
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || token;
+      const [srvRes, fsRes] = await Promise.allSettled([
+        fetchAdminInquiries(activeToken),
+        cloudConnected ? fetchInquiriesFromFirestore() : Promise.resolve([] as ServiceInquiry[]),
+      ]);
+
+      if (!cloudConnected && srvRes.status === 'rejected') {
+        throw srvRes.reason;
+      }
+
+      const byId = new Map<string, ServiceInquiry>();
+      if (srvRes.status === 'fulfilled') {
+        for (const item of srvRes.value.inquiries) byId.set(item.id, item);
+      }
+      if (fsRes.status === 'fulfilled') {
+        for (const item of fsRes.value) byId.set(item.id, item);
+      }
+      const merged = Array.from(byId.values()).sort((a, b) =>
+        b.createdAt.localeCompare(a.createdAt),
+      );
+      setInquiries(merged);
     } catch (err) {
       setInquiriesError(err instanceof Error ? err.message : 'Failed to load inbox.');
     } finally {
       setInquiriesLoading(false);
+    }
+  };
+
+  const loadDownloadStats = async (token: string) => {
+    setStatsLoading(true);
+    setStatsError(null);
+    try {
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || token;
+      const [srvRes, fsRes] = await Promise.allSettled([
+        fetchAdminDownloadStats(activeToken),
+        cloudConnected
+          ? fetchDownloadStatsFromFirestore()
+          : Promise.resolve([] as DailyDownloadRecord[]),
+      ]);
+
+      if (!cloudConnected && srvRes.status === 'rejected') {
+        throw srvRes.reason;
+      }
+
+      const srvRecords = srvRes.status === 'fulfilled' ? srvRes.value : [];
+      const fsRecords = fsRes.status === 'fulfilled' ? fsRes.value : [];
+      const merged = mergeDailyStats(srvRecords, fsRecords);
+      setDownloadStats(merged);
+
+      if (cloudConnected && srvRecords.length > 0) {
+        const fsByDate = new Map(fsRecords.map((r) => [r.date, r]));
+        const toSync = merged.filter((m) => {
+          const fsItem = fsByDate.get(m.date);
+          if (!fsItem) return m.total > 0;
+          if (m.total > fsItem.total) return true;
+          return Object.entries(m.byApp).some(
+            ([appId, cnt]) => cnt > (fsItem.byApp?.[appId] || 0),
+          );
+        });
+        for (const day of toSync.slice(-14)) {
+          await saveDownloadStatDayToFirestore(day).catch(() => undefined);
+        }
+      }
+    } catch (err) {
+      setStatsError(
+        err instanceof Error ? err.message : 'Failed to load download analytics.',
+      );
+    } finally {
+      setStatsLoading(false);
     }
   };
 
@@ -187,12 +310,14 @@ export function AdminPanel({
     if (authToken) {
       void loadAdminCatalog(authToken);
       void loadAdminInquiries(authToken);
+      void loadDownloadStats(authToken);
     } else {
       setApps([]);
       setInquiries([]);
+      setDownloadStats([]);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authToken]);
+  }, [authToken, cloudConnected]);
 
   const handleFirstRunSetup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -238,6 +363,38 @@ export function AdminPanel({
     }
   };
 
+  const handleGoogleLogin = async () => {
+    setAuthError(null);
+    setGoogleSubmitting(true);
+    try {
+      const user = await signInAdminWithGoogle();
+      if (!isFirebaseAdminUser(user)) {
+        await signOutFirebase().catch(() => undefined);
+        setAuthError(
+          `Only the authorized admin Google account (${ADMIN_BOOTSTRAP_EMAIL}) can sign in.`,
+        );
+        return;
+      }
+      const idToken = await getFirebaseIdToken(true);
+      if (!idToken) {
+        setAuthError('Could not obtain a verified Google session token. Please retry.');
+        return;
+      }
+      onAuthChange({
+        token: idToken,
+        username: user.email || ADMIN_BOOTSTRAP_EMAIL,
+        provider: 'firebase',
+      });
+      onNotify('Cloud Sync connected via Google.');
+    } catch (err) {
+      const msg = formatFirebaseAuthError(err);
+      setAuthError(msg);
+      if (authToken) onNotify(msg);
+    } finally {
+      setGoogleSubmitting(false);
+    }
+  };
+
   const handlePasswordLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
@@ -249,7 +406,7 @@ export function AdminPanel({
     try {
       const res = await loginAdmin(usernameInput.trim(), passwordInput);
       setPasswordInput('');
-      onAuthChange({ token: res.token, username: res.username });
+      onAuthChange({ token: res.token, username: res.username, provider: 'server' });
       onNotify(`Signed in as @${res.username}.`);
     } catch (serverErr) {
       setAuthError(
@@ -262,6 +419,7 @@ export function AdminPanel({
 
   const handleLogout = async () => {
     await logoutAdmin(authToken);
+    await signOutFirebase().catch(() => undefined);
     onAuthChange(null);
     setUsernameInput('');
     setPasswordInput('');
@@ -290,8 +448,14 @@ export function AdminPanel({
     if (!confirmDeleteApp || !authToken) return;
     setDeleting(true);
     try {
-      await deleteAppRelease(confirmDeleteApp.id, authToken);
-      await loadAdminCatalog(authToken);
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
+      if (cloudConnected) {
+        await removeAppFromFirestore(confirmDeleteApp.id);
+        await deleteAppRelease(confirmDeleteApp.id, activeToken).catch(() => undefined);
+      } else {
+        await deleteAppRelease(confirmDeleteApp.id, activeToken);
+      }
+      await loadAdminCatalog(activeToken);
       await onCatalogMutated();
       onNotify(`Deleted ${confirmDeleteApp.name}.`);
       setConfirmDeleteApp(null);
@@ -353,10 +517,41 @@ export function AdminPanel({
             </div>
           )}
 
+          <div className="mt-5">
+            <button
+              type="button"
+              disabled={googleSubmitting || authSubmitting}
+              onClick={() => void handleGoogleLogin()}
+              className="inline-flex min-h-[46px] w-full items-center justify-center gap-2.5 rounded-lg border border-cyan-600/35 bg-cyan-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-cyan-700 disabled:opacity-60 cursor-pointer dark:border-cyan-400/35 dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300"
+            >
+              {googleSubmitting ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Cloud className="h-4 w-4" aria-hidden="true" />
+              )}
+              <span>
+                {googleSubmitting
+                  ? 'Connecting Google Cloud…'
+                  : `Continue with Google (${ADMIN_BOOTSTRAP_EMAIL})`}
+              </span>
+            </button>
+            <p className="mt-2 text-center text-[11px] text-slate-500 dark:text-slate-400">
+              Recommended: Saves apps, services, and A–Z site edits permanently in Cloud Firestore.
+            </p>
+          </div>
+
+          <div className="my-5 flex items-center gap-3">
+            <span className="h-px flex-1 bg-slate-200 dark:bg-slate-400/16" />
+            <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+              Or local server login
+            </span>
+            <span className="h-px flex-1 bg-slate-200 dark:bg-slate-400/16" />
+          </div>
+
           <form
             onSubmit={needsSetup ? handleFirstRunSetup : handlePasswordLogin}
             noValidate
-            className="mt-6 space-y-4"
+            className="space-y-4"
           >
             <div>
               <label
@@ -458,8 +653,16 @@ export function AdminPanel({
       {/* Top Admin Header */}
       <div className="flex flex-col gap-4 border-b border-slate-200 pb-6 sm:flex-row sm:items-end sm:justify-between dark:border-slate-400/12">
         <div>
-          <p className="text-xs font-semibold text-cyan-700 dark:font-medium dark:text-cyan-300">
-            {siteContent.brand.name} Control Console · @{adminUsername}
+          <p className="flex flex-wrap items-center gap-2 text-xs font-semibold text-cyan-700 dark:font-medium dark:text-cyan-300">
+            <span>
+              {siteContent.brand.name} Control Console · @{adminUsername}
+            </span>
+            {cloudConnected && (
+              <span className="inline-flex items-center gap-1 rounded bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                <Cloud className="h-3 w-3" aria-hidden="true" />
+                Cloud Synced
+              </span>
+            )}
           </p>
           <h1 className="mt-1.5 font-display text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
             Studio &amp; Site Management
@@ -607,6 +810,30 @@ export function AdminPanel({
         </div>
       </dl>
 
+      {/* Cloud Sync warning banner if signed in via local password only */}
+      {!cloudConnected && (
+        <div className="mt-5 flex flex-col gap-3 rounded-xl border border-amber-300 bg-amber-50/90 px-4 py-3.5 text-xs text-amber-950 sm:flex-row sm:items-center sm:justify-between dark:border-amber-400/30 dark:bg-amber-500/10 dark:text-amber-100">
+          <p className="leading-relaxed">
+            <span className="font-semibold">Cloud Sync not connected:</span> Edits made without
+            Google Cloud sign-in only save to the temporary server disk and reset when Render
+            restarts.
+          </p>
+          <button
+            type="button"
+            disabled={googleSubmitting}
+            onClick={() => void handleGoogleLogin()}
+            className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-60 cursor-pointer dark:bg-amber-400 dark:text-[#070913] dark:hover:bg-amber-300"
+          >
+            {googleSubmitting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span>Connect Google Cloud Sync</span>
+          </button>
+        </div>
+      )}
+
       {/* Compact Launch Readiness Strip (only when sample stubs remain or env password unset) */}
       {(() => {
         const sampleCount = apps.filter((a) => a.isSampleBuild).length;
@@ -704,6 +931,7 @@ export function AdminPanel({
           <AdminAppForm
             mode="create"
             authToken={authToken}
+            cloudConnected={cloudConnected}
             onSuccess={handleFormSuccess}
             onCancel={() => setActiveTab('manage')}
           />
@@ -711,6 +939,7 @@ export function AdminPanel({
       ) : activeTab === 'services' ? (
         <AdminServicesTab
           authToken={authToken}
+          cloudConnected={cloudConnected}
           services={services}
           onServicesChanged={onServicesChanged}
           onNotify={onNotify}
@@ -718,6 +947,7 @@ export function AdminPanel({
       ) : activeTab === 'content' ? (
         <AdminSiteContentTab
           authToken={authToken}
+          cloudConnected={cloudConnected}
           content={siteContent}
           onContentSaved={onSiteContentSaved}
           onOpenServicesTab={() => setActiveTab('services')}
@@ -726,6 +956,7 @@ export function AdminPanel({
       ) : activeTab === 'inbox' ? (
         <AdminInboxTab
           authToken={authToken}
+          cloudConnected={cloudConnected}
           inquiries={inquiries}
           loading={inquiriesLoading}
           error={inquiriesError}
@@ -843,17 +1074,26 @@ export function AdminPanel({
           </form>
         </section>
       ) : (
-        /* Manage Existing Apps Table */
-        <section aria-label="Manage uploaded apps" className="mt-8">
-          {appsLoading ? (
-            <div className="flex items-center justify-center rounded-xl border border-slate-200 bg-white py-16 text-sm text-slate-600 shadow-xs dark:border-slate-400/12 dark:bg-[#0d1225] dark:text-slate-400 dark:shadow-none">
-              <Loader2
-                className="mr-2.5 h-4 w-4 animate-spin text-cyan-600 dark:text-cyan-300"
-                aria-hidden="true"
-              />
-              Loading studio catalog…
-            </div>
-          ) : apps.length === 0 ? (
+        /* Manage Existing Apps + Download Analytics Dashboard */
+        <div className="mt-6 space-y-8">
+          <AdminDownloadChart
+            records={downloadStats}
+            apps={apps}
+            loading={statsLoading}
+            error={statsError}
+            onRefresh={() => void loadDownloadStats(authToken)}
+          />
+
+          <section aria-label="Manage uploaded apps">
+            {appsLoading ? (
+              <div className="flex items-center justify-center rounded-xl border border-slate-200 bg-white py-16 text-sm text-slate-600 shadow-xs dark:border-slate-400/12 dark:bg-[#0d1225] dark:text-slate-400 dark:shadow-none">
+                <Loader2
+                  className="mr-2.5 h-4 w-4 animate-spin text-cyan-600 dark:text-cyan-300"
+                  aria-hidden="true"
+                />
+                Loading studio catalog…
+              </div>
+            ) : apps.length === 0 ? (
             <div className="rounded-xl border border-slate-200 bg-white py-16 text-center shadow-xs dark:border-slate-400/12 dark:bg-[#0d1225] dark:shadow-none">
               <p className="text-sm text-slate-600 dark:text-slate-300">No apps uploaded yet.</p>
               <button
@@ -934,20 +1174,35 @@ export function AdminPanel({
                         </span>
                         <span className="text-slate-400 dark:text-slate-600"> · </span>
                         <span className="text-slate-500">
-                          {item.hasCustomApk ? 'APK' : 'Sample'}
+                          {item.externalApkUrl ? 'Link' : item.hasCustomApk ? 'APK' : 'Sample'}
                         </span>
                       </td>
                       <td className="px-5 py-4">
                         <div className="flex items-center justify-end gap-1.5">
                           <a
-                            href={getApkDownloadUrl(item.id)}
+                            href={
+                              item.externalApkUrl && isSafeHttpsUrl(item.externalApkUrl, 500)
+                                ? item.externalApkUrl
+                                : getApkDownloadUrl(item.id)
+                            }
                             download={item.downloadFileName}
+                            target={item.externalApkUrl ? '_blank' : undefined}
+                            rel={item.externalApkUrl ? 'noopener noreferrer' : undefined}
                             aria-label={`Download ${item.name} APK`}
                             title="Test direct APK download"
                             className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-600 transition-colors hover:border-cyan-500/50 hover:text-cyan-700 dark:border-slate-400/16 dark:bg-[#131932] dark:text-slate-300 dark:hover:border-cyan-400/40 dark:hover:text-cyan-200"
                           >
                             <Download className="h-4 w-4" aria-hidden="true" />
                           </a>
+                          <button
+                            type="button"
+                            onClick={() => setHistoryApp(item)}
+                            aria-label={`Manage ${item.name} version history`}
+                            title="Version history & changelog"
+                            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-600 transition-colors hover:border-cyan-500/50 hover:text-cyan-700 cursor-pointer dark:border-slate-400/16 dark:bg-[#131932] dark:text-slate-300 dark:hover:border-cyan-400/40 dark:hover:text-cyan-200"
+                          >
+                            <History className="h-4 w-4" aria-hidden="true" />
+                          </button>
                           <button
                             type="button"
                             onClick={() => setEditingApp(item)}
@@ -975,7 +1230,8 @@ export function AdminPanel({
               </table>
             </div>
           )}
-        </section>
+          </section>
+        </div>
       )}
 
       {/* Edit / Replace APK Modal */}
@@ -1013,6 +1269,7 @@ export function AdminPanel({
               mode="edit"
               initialApp={editingApp}
               authToken={authToken}
+              cloudConnected={cloudConnected}
               onSuccess={handleFormSuccess}
               onCancel={() => setEditingApp(null)}
             />
@@ -1068,6 +1325,40 @@ export function AdminPanel({
           </div>
         </div>
       )}
+      {/* Version History & Changelog Modal (Admin view) */}
+      <VersionHistoryModal
+        app={historyApp}
+        isAdmin
+        authToken={authToken}
+        cloudConnected={cloudConnected}
+        onClose={() => setHistoryApp(null)}
+        onDownloadVersion={(targetApp, entry) => {
+          const hasExternal = Boolean(entry.externalApkUrl && isSafeHttpsUrl(entry.externalApkUrl, 500));
+          const url = hasExternal
+            ? entry.externalApkUrl!
+            : entry.isCurrent
+              ? getApkDownloadUrl(targetApp.id)
+              : getVersionApkDownloadUrl(targetApp.id, entry.id);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = entry.downloadFileName;
+          if (hasExternal) {
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+          } else {
+            link.rel = 'noopener';
+          }
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+          onNotify(`Downloading ${entry.downloadFileName}…`);
+        }}
+        onHistoryChanged={async () => {
+          if (authToken) await loadAdminCatalog(authToken);
+          await onCatalogMutated();
+        }}
+        onNotify={onNotify}
+      />
     </main>
   );
 }

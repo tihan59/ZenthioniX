@@ -103,6 +103,8 @@ test('summarizeReviewRatings ignores unrated comments cleanly', () => {
 test('isSafeScreenshotUrl and reconcileKeptScreenshots block traversal and unowned paths', () => {
   assert.equal(isSafeScreenshotUrl('/api/screenshots/faizo-123.png'), true);
   assert.equal(isSafeScreenshotUrl('/api/screenshots/faizo-123.webp'), true);
+  assert.equal(isSafeScreenshotUrl('https://cdn.example.com/shots/screen-1.webp'), true);
+  assert.equal(isSafeScreenshotUrl('http://insecure.example/shots/screen-1.png'), false);
   assert.equal(isSafeScreenshotUrl('/api/screenshots/../secret.png'), false);
   assert.equal(isSafeScreenshotUrl('/api/screenshots/bad.svg'), false);
   assert.equal(isSafeScreenshotUrl('javascript:alert(1)'), false);

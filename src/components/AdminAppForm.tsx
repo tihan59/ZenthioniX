@@ -9,17 +9,31 @@ import {
 import {
   buildApkDownloadFilename,
   formatFileSize,
+  isSafeHttpsUrl,
   isValidApkFilename,
+  normalizeVersion,
+  slugifyAppName,
   validateAppForm,
 } from '../utils/apkHelpers';
-import { MAX_SCREENSHOTS, MAX_SCREENSHOT_BYTES } from '../utils/reviewHelpers';
+import { isSafeScreenshotUrl, MAX_SCREENSHOTS, MAX_SCREENSHOT_BYTES } from '../utils/reviewHelpers';
+import {
+  appendArchivedVersion,
+  createVersionSnapshotFromApp,
+  shouldArchivePreviousRelease,
+} from '../utils/versionHistoryHelpers';
 import { uploadAppWithProgress } from '../lib/api';
+import {
+  getFirebaseIdToken,
+  saveAppVersionEntryToFirestore,
+  syncAppToFirestore,
+} from '../lib/firebase';
 import { AppIcon } from './AppIcon';
 
 interface AdminAppFormProps {
   mode: 'create' | 'edit';
   initialApp?: AppRelease | null;
   authToken: string;
+  cloudConnected?: boolean;
   onSuccess: (saved: AppRelease, isUpdate: boolean) => void;
   onCancel?: () => void;
 }
@@ -34,6 +48,7 @@ export function AdminAppForm({
   mode,
   initialApp,
   authToken,
+  cloudConnected = false,
   onSuccess,
   onCancel,
 }: AdminAppFormProps) {
@@ -54,15 +69,25 @@ export function AdminAppForm({
   const [published, setPublished] = useState(initialApp?.published ?? true);
 
   const [iconFile, setIconFile] = useState<File | null>(null);
+  const [iconUrlInput, setIconUrlInput] = useState(() =>
+    initialApp?.iconUrl && isSafeHttpsUrl(initialApp.iconUrl, 300) ? initialApp.iconUrl : '',
+  );
   const [clearIcon, setClearIcon] = useState(false);
   const [iconPreviewUrl, setIconPreviewUrl] = useState<string>('');
   const [existingScreenshots, setExistingScreenshots] = useState<string[]>(
     () => initialApp?.screenshots ?? [],
   );
+  const [screenshotUrlsText, setScreenshotUrlsText] = useState('');
   const [newScreenshots, setNewScreenshots] = useState<Array<{ file: File; previewUrl: string }>>(
     [],
   );
   const [apkFile, setApkFile] = useState<File | null>(null);
+  const [externalApkUrl, setExternalApkUrl] = useState(initialApp?.externalApkUrl ?? '');
+  const [fileSizeLabelInput, setFileSizeLabelInput] = useState(
+    initialApp?.fileSizeLabel && initialApp.fileSizeLabel !== '0.0 MB'
+      ? initialApp.fileSizeLabel
+      : '',
+  );
 
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -222,6 +247,13 @@ export function AdminAppForm({
     e.preventDefault();
     setSubmitError(null);
 
+    const trimmedIconUrl = iconUrlInput.trim();
+    const trimmedExternalApk = externalApkUrl.trim();
+    const parsedShotUrls = screenshotUrlsText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
     const validation = validateAppForm({
       name,
       version,
@@ -231,10 +263,19 @@ export function AdminAppForm({
       packageId: packageId.trim() || undefined,
       requireApk: mode === 'create',
       apkFilename: apkFile?.name ?? null,
+      externalApkUrl: trimmedExternalApk || undefined,
     });
 
-    if (!validation.valid) {
-      setFieldErrors(validation.errors);
+    const mergedErrors = { ...validation.errors };
+    if (trimmedIconUrl && !isSafeHttpsUrl(trimmedIconUrl, 300)) {
+      mergedErrors.icon = 'Icon URL must be a valid https:// image link (max 300 characters).';
+    }
+    if (parsedShotUrls.some((u) => !isSafeHttpsUrl(u, 300))) {
+      mergedErrors.screenshots = 'Every pasted screenshot URL must start with https://.';
+    }
+
+    if (Object.keys(mergedErrors).length > 0) {
+      setFieldErrors(mergedErrors);
       return;
     }
 
@@ -243,6 +284,7 @@ export function AdminAppForm({
     setProgress(4);
 
     try {
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
       const formData = new FormData();
       formData.append('name', name.trim());
       formData.append('version', version.trim());
@@ -255,10 +297,24 @@ export function AdminAppForm({
       formData.append('releaseNotes', releaseNotes.trim());
       formData.append('featured', String(featured));
       formData.append('published', String(published));
+      if (trimmedExternalApk) formData.append('externalApkUrl', trimmedExternalApk);
+      if (fileSizeLabelInput.trim()) formData.append('fileSizeLabelInput', fileSizeLabelInput.trim());
       if (clearIcon) formData.append('clearIcon', 'true');
-      if (iconFile) formData.append('icon', iconFile);
+      if (iconFile) {
+        formData.append('icon', iconFile);
+      } else if (trimmedIconUrl && !clearIcon) {
+        formData.append('iconUrlInput', trimmedIconUrl);
+      }
+
+      const combinedKeepShots = Array.from(
+        new Set([...existingScreenshots, ...parsedShotUrls].filter(isSafeScreenshotUrl)),
+      ).slice(0, MAX_SCREENSHOTS);
+
       if (mode === 'edit') {
         formData.append('keepScreenshots', JSON.stringify(existingScreenshots));
+      }
+      if (parsedShotUrls.length > 0) {
+        formData.append('screenshotUrlsInput', JSON.stringify(parsedShotUrls));
       }
       for (const shot of newScreenshots) {
         formData.append('screenshots', shot.file);
@@ -269,13 +325,81 @@ export function AdminAppForm({
         mode === 'edit' && initialApp
           ? `/api/apps/${encodeURIComponent(initialApp.id)}`
           : '/api/apps';
-      const saved = await uploadAppWithProgress(
-        mode === 'edit' ? 'PUT' : 'POST',
-        url,
-        formData,
-        authToken,
-        (pct) => setProgress(pct),
-      );
+
+      let saved: AppRelease;
+      try {
+        saved = await uploadAppWithProgress(
+          mode === 'edit' ? 'PUT' : 'POST',
+          url,
+          formData,
+          activeToken,
+          (pct) => setProgress(pct),
+        );
+      } catch (srvErr) {
+        const canDirectCloudSave =
+          cloudConnected && !apkFile && !iconFile && newScreenshots.length === 0;
+        if (!canDirectCloudSave) {
+          throw srvErr;
+        }
+        const now = new Date().toISOString();
+        const slug = slugifyAppName(name);
+        const normVer = normalizeVersion(version);
+        const dlName = buildApkDownloadFilename(name, normVer);
+        const id = initialApp?.id || `${slug}-${Date.now()}`;
+        saved = {
+          id,
+          name: name.trim(),
+          slug,
+          packageId: packageId.trim() || initialApp?.packageId || `com.zenthionix.${slug.replace(/-/g, '')}`,
+          version: normVer,
+          fileSizeBytes: initialApp?.fileSizeBytes ?? 0,
+          fileSizeLabel:
+            fileSizeLabelInput.trim() ||
+            initialApp?.fileSizeLabel ||
+            (trimmedExternalApk ? 'External APK' : '0.0 MB'),
+          category,
+          releaseDate: releaseDate.trim(),
+          minAndroid: minAndroid.trim() || 'Android 9.0+',
+          description: description.trim(),
+          releaseNotes: releaseNotes.trim(),
+          iconUrl: clearIcon ? '' : trimmedIconUrl || initialApp?.iconUrl || '',
+          screenshots: combinedKeepShots,
+          accentColor,
+          apkFileName: initialApp?.apkFileName || dlName,
+          downloadFileName: dlName,
+          externalApkUrl: trimmedExternalApk || initialApp?.externalApkUrl || '',
+          sha256: initialApp?.sha256 || '0'.repeat(64),
+          downloads: initialApp?.downloads ?? 0,
+          featured,
+          published,
+          hasCustomApk: Boolean(trimmedExternalApk || initialApp?.hasCustomApk),
+          createdAt: initialApp?.createdAt || now,
+          updatedAt: now,
+        };
+        if (
+          mode === 'edit' &&
+          initialApp &&
+          shouldArchivePreviousRelease(initialApp, saved)
+        ) {
+          const snapshot = createVersionSnapshotFromApp(initialApp, now);
+          const { nextHistory } = appendArchivedVersion(initialApp.versionHistory, snapshot);
+          saved.versionHistory = nextHistory;
+        }
+        setProgress(100);
+      }
+
+      if (cloudConnected) {
+        await syncAppToFirestore(saved, mode === 'edit');
+        if (
+          mode === 'edit' &&
+          initialApp &&
+          shouldArchivePreviousRelease(initialApp, saved)
+        ) {
+          const snapshot =
+            saved.versionHistory?.[0] ?? createVersionSnapshotFromApp(initialApp);
+          await saveAppVersionEntryToFirestore(saved.id, snapshot).catch(() => undefined);
+        }
+      }
       onSuccess(saved, mode === 'edit');
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : 'Failed to save app release.');
@@ -285,7 +409,14 @@ export function AdminAppForm({
     }
   };
 
-  const previewIconUrl = clearIcon ? '' : iconPreviewUrl || initialApp?.iconUrl || '';
+  const previewIconUrl = clearIcon
+    ? ''
+    : iconPreviewUrl ||
+      (iconUrlInput.trim() && isSafeHttpsUrl(iconUrlInput.trim(), 300)
+        ? iconUrlInput.trim()
+        : '') ||
+      initialApp?.iconUrl ||
+      '';
   const computedDownloadName = buildApkDownloadFilename(name || 'MyApp', version || 'v1.0.0');
 
   return (
@@ -365,6 +496,23 @@ export function AdminAppForm({
                 />
               ))}
             </div>
+          </div>
+          <div>
+            <label htmlFor="app-icon-url" className="sr-only">
+              Permanent Icon URL (optional https://)
+            </label>
+            <input
+              id="app-icon-url"
+              type="url"
+              maxLength={300}
+              value={iconUrlInput}
+              onChange={(e) => {
+                setIconUrlInput(e.target.value);
+                setClearIcon(false);
+              }}
+              placeholder="Or paste permanent https:// icon image URL (survives server restarts)"
+              className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-slate-50 px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:bg-white focus:outline-none dark:border-slate-400/18 dark:bg-[#090d1c] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-cyan-400/60"
+            />
           </div>
           {fieldErrors.icon && (
             <p className="text-xs text-orange-700 dark:text-orange-300">{fieldErrors.icon}</p>
@@ -650,6 +798,23 @@ export function AdminAppForm({
             {fieldErrors.screenshots}
           </p>
         )}
+
+        <div className="mt-3">
+          <label
+            htmlFor="app-screenshot-urls"
+            className="block text-[11px] font-medium text-slate-600 dark:text-slate-400"
+          >
+            Or paste permanent https:// screenshot links (one per line — never lost on Render)
+          </label>
+          <textarea
+            id="app-screenshot-urls"
+            rows={2}
+            value={screenshotUrlsText}
+            onChange={(e) => setScreenshotUrlsText(e.target.value)}
+            placeholder={'https://example.com/screen-1.png\nhttps://example.com/screen-2.png'}
+            className="mt-1.5 w-full rounded-lg border border-slate-300 bg-slate-50 p-2.5 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:bg-white focus:outline-none dark:border-slate-400/18 dark:bg-[#090d1c] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-cyan-400/60"
+          />
+        </div>
       </div>
 
       {/* APK Binary Upload Zone */}
@@ -734,6 +899,53 @@ export function AdminAppForm({
         {fieldErrors.apk && (
           <p className="mt-1.5 text-xs text-orange-700 dark:text-orange-300">{fieldErrors.apk}</p>
         )}
+
+        {/* Permanent External APK URL + Display Size (survives Render restarts) */}
+        <div className="mt-4 grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:grid-cols-3 dark:border-slate-400/14 dark:bg-[#090d1c]">
+          <div className="sm:col-span-2">
+            <label
+              htmlFor="app-external-apk-url"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              Permanent External APK Link (https:// — Recommended for Render)
+            </label>
+            <input
+              id="app-external-apk-url"
+              type="url"
+              maxLength={500}
+              value={externalApkUrl}
+              onChange={(e) => setExternalApkUrl(e.target.value)}
+              placeholder="https://github.com/user/repo/releases/download/v1.0/app.apk"
+              className="mt-1.5 min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-400/20 dark:bg-[#0d1225] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-cyan-400/60"
+            />
+            {fieldErrors.externalApkUrl && (
+              <p className="mt-1 text-xs text-orange-700 dark:text-orange-300">
+                {fieldErrors.externalApkUrl}
+              </p>
+            )}
+          </div>
+          <div>
+            <label
+              htmlFor="app-size-label"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              File Size Label (optional)
+            </label>
+            <input
+              id="app-size-label"
+              type="text"
+              maxLength={24}
+              value={fileSizeLabelInput}
+              onChange={(e) => setFileSizeLabelInput(e.target.value)}
+              placeholder="e.g. 24.5 MB"
+              className="mt-1.5 min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-400/20 dark:bg-[#0d1225] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-cyan-400/60"
+            />
+          </div>
+          <p className="sm:col-span-3 text-[11px] text-slate-500 dark:text-slate-400">
+            Host your .apk on GitHub Releases, Cloudflare R2, or any direct https:// link so
+            downloads never disappear after Render restarts.
+          </p>
+        </div>
       </div>
 
       {/* Visibility toggles */}
