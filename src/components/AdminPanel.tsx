@@ -371,7 +371,7 @@ export function AdminPanel({
       if (!isFirebaseAdminUser(user)) {
         await signOutFirebase().catch(() => undefined);
         setAuthError(
-          `Only the authorized admin Google account (${ADMIN_BOOTSTRAP_EMAIL}) can sign in.`,
+          'Only the authorized admin Google account can sign in.',
         );
         return;
       }
@@ -532,7 +532,7 @@ export function AdminPanel({
               <span>
                 {googleSubmitting
                   ? 'Connecting Google Cloud…'
-                  : `Continue with Google (${ADMIN_BOOTSTRAP_EMAIL})`}
+                  : 'Continue with Google'}
               </span>
             </button>
             <p className="mt-2 text-center text-[11px] text-slate-500 dark:text-slate-400">
