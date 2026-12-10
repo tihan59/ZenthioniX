@@ -5,13 +5,13 @@ import { DEFAULT_SITE_CONTENT } from '../data/defaultSiteContent';
 import type { ResolvedTheme } from '../utils/theme';
 
 interface HeaderProps {
-  currentRoute: 'store' | 'admin';
+  currentRoute: 'store' | 'shop' | 'admin';
   resolvedTheme: ResolvedTheme;
   isSystemTheme: boolean;
   brandName?: string;
   visibility?: SiteVisibilitySettings;
   onToggleTheme: () => void;
-  onNavigate: (route: 'store' | 'admin') => void;
+  onNavigate: (route: 'store' | 'shop' | 'admin') => void;
   onJumpToSection: (sectionId: string) => void;
   onOpenInstallGuide: () => void;
   onFocusSearch: () => void;
@@ -95,7 +95,7 @@ export function Header({
         {/* Zone 2: Clean single-line text nav links */}
         <nav
           aria-label="Primary navigation"
-          className="hidden md:flex items-center gap-5 lg:gap-7 text-sm font-medium text-slate-600 dark:text-slate-300"
+          className="hidden md:flex items-center gap-4 lg:gap-6 text-sm font-medium text-slate-600 dark:text-slate-300"
         >
           <button
             type="button"
@@ -113,6 +113,25 @@ export function Header({
               Services
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => onJumpToSection('guides')}
+            className="underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:hover:text-white"
+          >
+            Guides
+          </button>
+          <a
+            href="/shop"
+            onClick={(e) => {
+              e.preventDefault();
+              onNavigate('shop');
+            }}
+            className={`underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 dark:hover:text-white ${
+              currentRoute === 'shop' ? 'text-cyan-700 underline dark:text-cyan-300' : ''
+            }`}
+          >
+            Shop
+          </a>
           {visibility.showShowcase && (
             <button
               type="button"
@@ -223,6 +242,27 @@ export function Header({
                 Cyber Services
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => handleNavClick(() => onJumpToSection('guides'))}
+              className="flex min-h-[44px] items-center rounded-lg px-3 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/70"
+            >
+              Safety Guides
+            </button>
+            <a
+              href="/shop"
+              onClick={(e) => {
+                e.preventDefault();
+                handleNavClick(() => onNavigate('shop'));
+              }}
+              className={`flex min-h-[44px] items-center rounded-lg px-3 text-sm font-medium hover:bg-slate-100 dark:hover:bg-slate-800/70 ${
+                currentRoute === 'shop'
+                  ? 'text-cyan-700 dark:text-cyan-300'
+                  : 'text-slate-800 dark:text-slate-200'
+              }`}
+            >
+              Shop
+            </a>
             {visibility.showShowcase && (
               <button
                 type="button"

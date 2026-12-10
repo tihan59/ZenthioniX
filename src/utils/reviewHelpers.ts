@@ -20,13 +20,28 @@ export function isSafeScreenshotUrl(url: unknown): url is string {
   }
 }
 
+export const SHOP_REVIEW_PREFIX = 'shop:';
+
+export function toShopReviewTargetId(productId: string): string {
+  const clean = productId.trim();
+  return clean.startsWith(SHOP_REVIEW_PREFIX) ? clean : `${SHOP_REVIEW_PREFIX}${clean}`;
+}
+
+export function isShopReviewTargetId(targetId: string): boolean {
+  return targetId.startsWith(SHOP_REVIEW_PREFIX);
+}
+
 /**
- * Projects an approved app review inquiry to a strictly minimal public record.
- * Never exposes private fields such as contactValue (email), adminNote, status,
+ * Projects an approved app or shop review inquiry to a strictly minimal public record.
+ * Never exposes private fields such as contactValue (email/phone), adminNote, status,
  * targetScope, or cybersecurity service inquiries.
  */
 export function toPublicReview(item: ServiceInquiry): PublicAppReview | null {
-  if (item.kind !== 'app_review' || item.isPublic !== true || !item.appId) {
+  if (
+    (item.kind !== 'app_review' && item.kind !== 'shop_review') ||
+    item.isPublic !== true ||
+    !item.appId
+  ) {
     return null;
   }
   const authorName = (item.name || '').trim() || 'Anonymous User';
@@ -56,6 +71,32 @@ export function filterPublicReviewsForApp(
   const results: PublicAppReview[] = [];
   for (const item of inquiries) {
     if (item.appId !== targetId) continue;
+    const pub = toPublicReview(item);
+    if (pub) results.push(pub);
+  }
+  return results.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+export function filterPublicReviewsForShopProduct(
+  inquiries: readonly ServiceInquiry[],
+  productId: string,
+): PublicAppReview[] {
+  const targetId = toShopReviewTargetId(productId);
+  const results: PublicAppReview[] = [];
+  for (const item of inquiries) {
+    if (item.kind !== 'shop_review' || item.appId !== targetId) continue;
+    const pub = toPublicReview(item);
+    if (pub) results.push(pub);
+  }
+  return results.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+export function filterAllPublicShopReviews(
+  inquiries: readonly ServiceInquiry[],
+): PublicAppReview[] {
+  const results: PublicAppReview[] = [];
+  for (const item of inquiries) {
+    if (item.kind !== 'shop_review') continue;
     const pub = toPublicReview(item);
     if (pub) results.push(pub);
   }

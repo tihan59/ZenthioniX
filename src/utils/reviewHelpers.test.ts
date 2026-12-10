@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ServiceInquiry } from '../types';
 import {
+  filterAllPublicShopReviews,
   filterPublicReviewsForApp,
+  filterPublicReviewsForShopProduct,
   isSafeScreenshotUrl,
   reconcileKeptScreenshots,
   summarizeReviewRatings,
   toPublicReview,
+  toShopReviewTargetId,
 } from './reviewHelpers';
 
 function makeInquiry(overrides: Partial<ServiceInquiry> = {}): ServiceInquiry {
@@ -126,3 +129,42 @@ test('isSafeScreenshotUrl and reconcileKeptScreenshots block traversal and unown
     '/api/screenshots/app-2.jpg',
   ]);
 });
+
+test('shop_review inquiries filter cleanly per product and strip PII', () => {
+  const targetId = toShopReviewTargetId('zenthionix-obsidian-hoodie');
+  const items: ServiceInquiry[] = [
+    makeInquiry({
+      id: 'sr_1',
+      kind: 'shop_review',
+      appId: targetId,
+      appName: 'ZenthioniX Heavyweight Obsidian Hoodie',
+      appVersion: 'Cloths',
+      name: 'Nabil',
+      contactValue: '+8801700000000',
+      rating: 5,
+      message: 'Heavy cotton fabric, super comfortable.',
+      isPublic: true,
+    }),
+    makeInquiry({
+      id: 'sr_pending',
+      kind: 'shop_review',
+      appId: targetId,
+      isPublic: false,
+    }),
+    makeInquiry({
+      id: 'app_1',
+      kind: 'app_review',
+      appId: 'faizoworld',
+      isPublic: true,
+    }),
+  ];
+
+  const productReviews = filterPublicReviewsForShopProduct(items, 'zenthionix-obsidian-hoodie');
+  assert.equal(productReviews.length, 1);
+  assert.equal(productReviews[0].authorName, 'Nabil');
+  assert.equal('contactValue' in productReviews[0], false);
+
+  const allShopReviews = filterAllPublicShopReviews(items);
+  assert.equal(allShopReviews.length, 1);
+});
+

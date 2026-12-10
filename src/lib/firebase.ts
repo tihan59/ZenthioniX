@@ -29,6 +29,13 @@ import firebaseConfig from '../../firebase-applet-config.json';
 import { sanitizeSiteContent } from '../utils/siteContentHelpers';
 import { isSafeIconUrl, isSafeHttpsUrl, isValidCategory } from '../utils/apkHelpers';
 import { isSafeScreenshotUrl } from '../utils/reviewHelpers';
+import { sanitizeSafetyGuide } from '../utils/guideHelpers';
+import {
+  cloneDefaultShopConfig,
+  sanitizeShopConfig,
+  sanitizeShopProduct,
+  slugifyShopId,
+} from '../utils/shopHelpers';
 import type {
   AppRelease,
   AppVersionEntry,
@@ -36,7 +43,10 @@ import type {
   DailyDownloadRecord,
   InquiryStatus,
   PublicAppReview,
+  SafetyGuide,
   ServiceInquiry,
+  ShopConfig,
+  ShopProduct,
   SiteContactSettings,
   SiteContentSettings,
   Stage3DSettings,
@@ -637,6 +647,193 @@ export async function removeServiceFromFirestore(
   }
 }
 
+// ---------------- SAFETY GUIDES COLLECTION & META ----------------
+
+function mapDocToSafetyGuide(id: string, data: Record<string, unknown>): SafetyGuide {
+  return sanitizeSafetyGuide({
+    id,
+    language: (data.language === 'bn' || data.language === 'en' ? data.language : undefined) as SafetyGuide['language'],
+    title: String(data.title ?? ''),
+    category: (data.category || 'Mobile Security') as SafetyGuide['category'],
+    readTime: String(data.readTime ?? '4 min read'),
+    updatedDate: String(data.updatedDate ?? new Date().toISOString().slice(0, 10)),
+    summary: String(data.summary ?? ''),
+    steps: Array.isArray(data.steps)
+      ? data.steps.filter((s): s is string => typeof s === 'string')
+      : [],
+    proTip: String(data.proTip ?? ''),
+    accentColor:
+      data.accentColor === 'violet' || data.accentColor === 'orange'
+        ? data.accentColor
+        : 'cyan',
+    published: Boolean(data.published),
+    sortOrder: Number(data.sortOrder ?? 0),
+  });
+}
+
+export async function fetchGuidesFromFirestore(): Promise<{
+  initialized: boolean;
+  guides: SafetyGuide[];
+}> {
+  try {
+    const metaSnap = await getDoc(doc(db, 'config', 'guidesMeta'));
+    const initialized = metaSnap.exists() && Boolean(metaSnap.data()?.initialized);
+    const q = query(collection(db, 'guides'), where('published', '==', true), limit(50));
+    const snap = await getDocs(q);
+
+    const rows = snap.docs
+      .map((d) => mapDocToSafetyGuide(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+
+    return {
+      initialized: initialized || rows.length > 0,
+      guides: rows,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'guides');
+  }
+}
+
+export async function fetchAllGuidesFromFirestore(): Promise<{
+  initialized: boolean;
+  guides: SafetyGuide[];
+}> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) {
+    return { initialized: false, guides: [] };
+  }
+  try {
+    const metaSnap = await getDoc(doc(db, 'config', 'guidesMeta'));
+    const initialized = metaSnap.exists() && Boolean(metaSnap.data()?.initialized);
+    const q = query(collection(db, 'guides'), limit(60));
+    const snap = await getDocs(q);
+
+    const rows = snap.docs
+      .map((d) => mapDocToSafetyGuide(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+
+    return {
+      initialized: initialized || rows.length > 0,
+      guides: rows,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'guides');
+  }
+}
+
+async function ensureGuidesSeededInFirestore(seedGuides: readonly SafetyGuide[]): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+
+  const metaRef = doc(db, 'config', 'guidesMeta');
+  const metaSnap = await getDoc(metaRef);
+  if (metaSnap.exists() && metaSnap.data()?.initialized === true) {
+    return;
+  }
+
+  const batch = writeBatch(db);
+  batch.set(metaRef, {
+    initialized: true,
+    ownerId: user.uid,
+    updatedAt: serverTimestamp(),
+  });
+
+  seedGuides.slice(0, 40).forEach((rawGuide, idx) => {
+    const g = sanitizeSafetyGuide(rawGuide);
+    const docId = safeDocId(g.id, 'guide');
+    batch.set(doc(db, 'guides', docId), {
+      language: g.language,
+      title: g.title,
+      category: g.category,
+      readTime: g.readTime,
+      updatedDate: g.updatedDate,
+      summary: g.summary,
+      steps: g.steps,
+      proTip: g.proTip,
+      accentColor: g.accentColor,
+      published: g.published,
+      sortOrder: typeof g.sortOrder === 'number' ? Math.max(0, Math.min(1000, Math.round(g.sortOrder))) : idx,
+      ownerId: user.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  });
+
+  await batch.commit();
+}
+
+export async function syncGuideToFirestore(
+  guide: SafetyGuide,
+  sortOrder: number,
+  isUpdate: boolean,
+  initialSeedGuides: readonly SafetyGuide[] = [],
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+
+  const clean = sanitizeSafetyGuide(guide);
+  const docId = safeDocId(clean.id, 'guide');
+  const docPath = `guides/${docId}`;
+  try {
+    await ensureGuidesSeededInFirestore(initialSeedGuides);
+    const payload = {
+      language: clean.language,
+      title: clean.title,
+      category: clean.category,
+      readTime: clean.readTime,
+      updatedDate: clean.updatedDate,
+      summary: clean.summary,
+      steps: clean.steps,
+      proTip: clean.proTip,
+      accentColor: clean.accentColor,
+      published: clean.published,
+      sortOrder: Math.max(0, Math.min(1000, Math.round(sortOrder))),
+      updatedAt: serverTimestamp(),
+    };
+
+    if (isUpdate) {
+      try {
+        await updateDoc(doc(db, 'guides', docId), payload);
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('No document to update')) {
+          await setDoc(doc(db, 'guides', docId), {
+            ...payload,
+            ownerId: user.uid,
+            createdAt: serverTimestamp(),
+          });
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      await setDoc(doc(db, 'guides', docId), {
+        ...payload,
+        ownerId: user.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, isUpdate ? OperationType.UPDATE : OperationType.CREATE, docPath);
+  }
+}
+
+export async function removeGuideFromFirestore(
+  guideId: string,
+  remainingGuides: readonly SafetyGuide[] = [],
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+
+  const docId = safeDocId(guideId, 'guide');
+  const docPath = `guides/${docId}`;
+  try {
+    await ensureGuidesSeededInFirestore(remainingGuides);
+    await deleteDoc(doc(db, 'guides', docId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, docPath);
+  }
+}
+
 // ---------------- CONFIG DOCUMENTS ----------------
 
 export async function fetchSiteContentFromFirestore(): Promise<SiteContentSettings | null> {
@@ -758,7 +955,7 @@ export async function saveStage3DSettingsToFirestore(stage: Stage3DSettings): Pr
 export async function submitInquiryToFirestore(entry: {
   id: string;
   referenceCode: string;
-  kind: 'service' | 'app_review';
+  kind: 'service' | 'app_review' | 'shop_order' | 'shop_review';
   name: string;
   contactMethod: 'whatsapp' | 'email' | 'facebook' | 'none';
   contactValue: string;
@@ -818,7 +1015,14 @@ export async function fetchInquiriesFromFirestore(): Promise<ServiceInquiry[]> {
       return {
         id: d.id,
         referenceCode: String(data.referenceCode ?? ''),
-        kind: data.kind === 'app_review' ? 'app_review' : 'service',
+        kind:
+          data.kind === 'app_review'
+            ? 'app_review'
+            : data.kind === 'shop_order'
+              ? 'shop_order'
+              : data.kind === 'shop_review'
+                ? 'shop_review'
+                : 'service',
         name: String(data.name ?? ''),
         contactMethod: (data.contactMethod || 'none') as ServiceInquiry['contactMethod'],
         contactValue: String(data.contactValue ?? ''),
@@ -865,7 +1069,7 @@ export async function updateInquiryInFirestore(
       updatedAt: serverTimestamp(),
     });
 
-    if (item.kind === 'app_review' && item.appId) {
+    if ((item.kind === 'app_review' || item.kind === 'shop_review') && item.appId) {
       const reviewRef = doc(db, 'reviews', docId);
       if (nextIsPublic) {
         const ratingNum =
@@ -923,6 +1127,35 @@ export async function fetchApprovedReviewsFromFirestore(
       list.push({
         id: d.id,
         appId: String(data.appId ?? ''),
+        appName: String(data.appName ?? ''),
+        appVersion: String(data.appVersion ?? ''),
+        authorName: String(data.authorName ?? 'Anonymous User'),
+        ...(ratingNum >= 1 && ratingNum <= 5 ? { rating: ratingNum } : {}),
+        comment: String(data.comment ?? ''),
+        createdAt: toIsoString(data.createdAt, now),
+      });
+    }
+    return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fetchApprovedShopReviewsFromFirestore(): Promise<PublicAppReview[]> {
+  const path = 'reviews';
+  try {
+    const q = query(collection(db, path), where('approved', '==', true), limit(150));
+    const snap = await getDocs(q);
+    const now = new Date().toISOString();
+    const list: PublicAppReview[] = [];
+    for (const d of snap.docs) {
+      const data = d.data();
+      const targetId = String(data.appId ?? '');
+      if (!targetId.startsWith('shop:')) continue;
+      const ratingNum = Number(data.rating ?? 0);
+      list.push({
+        id: d.id,
+        appId: targetId,
         appName: String(data.appName ?? ''),
         appVersion: String(data.appVersion ?? ''),
         authorName: String(data.authorName ?? 'Anonymous User'),
@@ -1012,3 +1245,233 @@ export async function saveDownloadStatDayToFirestore(record: DailyDownloadRecord
   }
 }
 
+// ---------------- SHOP CONFIG & PRODUCTS ----------------
+
+function docToShopProduct(id: string, data: Record<string, unknown>): ShopProduct {
+  return sanitizeShopProduct({
+    id,
+    title: String(data.title ?? ''),
+    sectorId: String(data.sectorId ?? 'cloths'),
+    sectorName: String(data.sectorName ?? 'Cloths'),
+    priceText: String(data.priceText ?? ''),
+    specs: String(data.specs ?? ''),
+    description: String(data.description ?? ''),
+    imageUrl: String(data.imageUrl ?? ''),
+    inStock: data.inStock !== false,
+    featured: Boolean(data.featured),
+    published: data.published !== false,
+    accentColor:
+      data.accentColor === 'violet' || data.accentColor === 'orange' ? data.accentColor : 'cyan',
+    sortOrder: Number(data.sortOrder ?? 0),
+    createdAt: toIsoString(data.createdAt, new Date().toISOString()),
+    updatedAt: toIsoString(data.updatedAt, new Date().toISOString()),
+  });
+}
+
+export async function fetchShopConfigFromFirestore(): Promise<ShopConfig | null> {
+  const docPath = 'config/shopConfig';
+  try {
+    const snap = await getDoc(doc(db, 'config', 'shopConfig'));
+    if (!snap.exists()) return null;
+    return sanitizeShopConfig(snap.data());
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, docPath);
+  }
+}
+
+export async function fetchShopProductsFromFirestore(): Promise<{
+  initialized: boolean;
+  products: ShopProduct[];
+}> {
+  const path = 'shopProducts';
+  try {
+    const metaSnap = await getDoc(doc(db, 'config', 'shopConfig'));
+    const initialized = metaSnap.exists() && metaSnap.data()?.initialized === true;
+    const q = query(collection(db, path), where('published', '==', true), limit(100));
+    const snap = await getDocs(q);
+    if (snap.empty && !initialized) {
+      return { initialized: false, products: [] };
+    }
+    const products = snap.docs
+      .map((d) => docToShopProduct(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+    return { initialized: true, products };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fetchAllShopProductsFromFirestore(): Promise<{
+  initialized: boolean;
+  products: ShopProduct[];
+}> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) {
+    return { initialized: false, products: [] };
+  }
+  const path = 'shopProducts';
+  try {
+    const metaSnap = await getDoc(doc(db, 'config', 'shopConfig'));
+    const initialized = metaSnap.exists() && metaSnap.data()?.initialized === true;
+    const snap = await getDocs(query(collection(db, path), limit(100)));
+    if (snap.empty && !initialized) {
+      return { initialized: false, products: [] };
+    }
+    const products = snap.docs
+      .map((d) => docToShopProduct(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+    return { initialized: true, products };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+async function ensureShopSeededInFirestore(
+  fallbackConfig: ShopConfig,
+  seedProducts: readonly ShopProduct[],
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+
+  const metaRef = doc(db, 'config', 'shopConfig');
+  const metaSnap = await getDoc(metaRef);
+  if (metaSnap.exists() && metaSnap.data()?.initialized === true) {
+    return;
+  }
+
+  const cleanConfig = sanitizeShopConfig(fallbackConfig, cloneDefaultShopConfig());
+  const batch = writeBatch(db);
+  batch.set(metaRef, {
+    isLocked: cleanConfig.isLocked,
+    lockTitle: cleanConfig.lockTitle,
+    lockSubtitle: cleanConfig.lockSubtitle,
+    sectors: cleanConfig.sectors,
+    initialized: true,
+    ownerId: user.uid,
+    updatedAt: serverTimestamp(),
+  });
+
+  seedProducts.forEach((product, idx) => {
+    const clean = sanitizeShopProduct(product);
+    const docId = safeDocId(clean.id, `prod_${idx}`);
+    batch.set(doc(db, 'shopProducts', docId), {
+      title: clean.title,
+      sectorId: clean.sectorId,
+      sectorName: clean.sectorName,
+      priceText: clean.priceText,
+      specs: clean.specs,
+      description: clean.description,
+      imageUrl: clean.imageUrl,
+      inStock: clean.inStock,
+      featured: clean.featured,
+      published: clean.published,
+      accentColor: clean.accentColor,
+      sortOrder: idx,
+      ownerId: user.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  });
+
+  await batch.commit();
+}
+
+export async function saveShopConfigToFirestore(
+  config: ShopConfig,
+  seedProducts: readonly ShopProduct[] = [],
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+
+  const clean = sanitizeShopConfig(config, cloneDefaultShopConfig());
+  const docPath = 'config/shopConfig';
+  try {
+    await ensureShopSeededInFirestore(clean, seedProducts);
+    await setDoc(doc(db, 'config', 'shopConfig'), {
+      isLocked: clean.isLocked,
+      lockTitle: clean.lockTitle,
+      lockSubtitle: clean.lockSubtitle,
+      sectors: clean.sectors,
+      initialized: true,
+      ownerId: user.uid,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+export async function syncShopProductToFirestore(
+  product: ShopProduct,
+  sortOrder: number,
+  isUpdate: boolean,
+  fallbackConfig: ShopConfig,
+  seedProducts: readonly ShopProduct[] = [],
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+
+  const clean = sanitizeShopProduct(product);
+  const docId = safeDocId(slugifyShopId(clean.id, 'product'), 'product');
+  const docPath = `shopProducts/${docId}`;
+  try {
+    await ensureShopSeededInFirestore(fallbackConfig, seedProducts);
+    const payload = {
+      title: clean.title,
+      sectorId: clean.sectorId,
+      sectorName: clean.sectorName,
+      priceText: clean.priceText,
+      specs: clean.specs,
+      description: clean.description,
+      imageUrl: clean.imageUrl,
+      inStock: clean.inStock,
+      featured: clean.featured,
+      published: clean.published,
+      accentColor: clean.accentColor,
+      sortOrder: Math.max(0, Math.min(1000, Math.round(sortOrder))),
+      updatedAt: serverTimestamp(),
+    };
+
+    if (isUpdate) {
+      try {
+        await updateDoc(doc(db, 'shopProducts', docId), payload);
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('No document to update')) {
+          await setDoc(doc(db, 'shopProducts', docId), {
+            ...payload,
+            ownerId: user.uid,
+            createdAt: serverTimestamp(),
+          });
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      await setDoc(doc(db, 'shopProducts', docId), {
+        ...payload,
+        ownerId: user.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, isUpdate ? OperationType.UPDATE : OperationType.CREATE, docPath);
+  }
+}
+
+export async function removeShopProductFromFirestore(
+  productId: string,
+  fallbackConfig: ShopConfig,
+  remainingProducts: readonly ShopProduct[] = [],
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+
+  const docId = safeDocId(productId, 'product');
+  const docPath = `shopProducts/${docId}`;
+  try {
+    await ensureShopSeededInFirestore(fallbackConfig, remainingProducts);
+    await deleteDoc(doc(db, 'shopProducts', docId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, docPath);
+  }
+}

@@ -53,8 +53,15 @@ const METHOD_LABEL: Record<ServiceInquiry['contactMethod'], string> = {
   none: 'Not provided',
 };
 
-function getInquiryKind(item: ServiceInquiry): 'service' | 'app_review' {
-  return item.kind === 'app_review' ? 'app_review' : 'service';
+function getInquiryKind(item: ServiceInquiry): 'service' | 'app_review' | 'shop_order' | 'shop_review' {
+  if (item.kind === 'app_review') return 'app_review';
+  if (item.kind === 'shop_order') return 'shop_order';
+  if (item.kind === 'shop_review') return 'shop_review';
+  return 'service';
+}
+
+function isReviewKind(kind: 'service' | 'app_review' | 'shop_order' | 'shop_review'): boolean {
+  return kind === 'app_review' || kind === 'shop_review';
 }
 
 function formatDateTime(iso: string): string {
@@ -114,7 +121,9 @@ export function AdminInboxTab({
   onNotify,
 }: AdminInboxTabProps) {
   const [filter, setFilter] = useState<'all' | InquiryStatus>('all');
-  const [kindFilter, setKindFilter] = useState<'all' | 'service' | 'app_review'>('all');
+  const [kindFilter, setKindFilter] = useState<
+    'all' | 'service' | 'shop_order' | 'shop_review' | 'app_review'
+  >('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
   const [savingId, setSavingId] = useState<string | null>(null);
@@ -186,7 +195,8 @@ export function AdminInboxTab({
   };
 
   const handleTogglePublic = async (item: ServiceInquiry) => {
-    if (getInquiryKind(item) !== 'app_review') return;
+    const k = getInquiryKind(item);
+    if (!isReviewKind(k)) return;
     const nextPublic = !item.isPublic;
     setSavingId(item.id);
     try {
@@ -194,8 +204,8 @@ export function AdminInboxTab({
       onUpdated(updated);
       onNotify(
         nextPublic
-          ? `Approved & published review ${item.referenceCode} on ${item.appName || 'app page'}.`
-          : `Hid review ${item.referenceCode} from public app page.`,
+          ? `Approved & published review ${item.referenceCode} on ${item.appName || (k === 'shop_review' ? 'shop product' : 'app page')}.`
+          : `Hid review ${item.referenceCode} from public listing.`,
       );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to update review visibility.');
@@ -237,6 +247,8 @@ export function AdminInboxTab({
   const kindCounts = {
     all: inquiries.length,
     service: inquiries.filter((i) => getInquiryKind(i) === 'service').length,
+    shop_order: inquiries.filter((i) => getInquiryKind(i) === 'shop_order').length,
+    shop_review: inquiries.filter((i) => getInquiryKind(i) === 'shop_review').length,
     app_review: inquiries.filter((i) => getInquiryKind(i) === 'app_review').length,
   };
 
@@ -262,6 +274,8 @@ export function AdminInboxTab({
               [
                 ['all', 'All'],
                 ['service', 'Services'],
+                ['shop_order', 'Shop Orders'],
+                ['shop_review', 'Shop Reviews'],
                 ['app_review', 'App Reviews'],
               ] as const
             ).map(([key, label]) => {
@@ -406,12 +420,23 @@ export function AdminInboxTab({
                       ·
                     </span>
                     <span className="text-slate-500 dark:text-slate-400">{item.referenceCode}</span>
-                    {getInquiryKind(item) === 'app_review' && (
+                    {getInquiryKind(item) === 'shop_order' && (
                       <>
                         <span aria-hidden="true" className="text-slate-400 dark:text-slate-600">
                           ·
                         </span>
-                        <span className="text-violet-700 dark:text-violet-300">Review</span>
+                        <span className="text-cyan-700 font-medium dark:text-cyan-300">Shop Order</span>
+                      </>
+                    )}
+                    {(getInquiryKind(item) === 'app_review' ||
+                      getInquiryKind(item) === 'shop_review') && (
+                      <>
+                        <span aria-hidden="true" className="text-slate-400 dark:text-slate-600">
+                          ·
+                        </span>
+                        <span className="text-violet-700 dark:text-violet-300">
+                          {getInquiryKind(item) === 'shop_review' ? 'Shop Review' : 'App Review'}
+                        </span>
                         {item.isPublic && (
                           <span className="text-emerald-700 font-semibold dark:text-emerald-300">
                             · Public
@@ -451,6 +476,16 @@ export function AdminInboxTab({
                 <div>
                   <p className="font-mono text-xs text-slate-500 dark:text-slate-400">
                     {selected.referenceCode} · {formatDateTime(selected.createdAt)}
+                    {getInquiryKind(selected) === 'shop_order' && (
+                      <span className="ml-2 text-cyan-700 dark:text-cyan-300">
+                        · Shop Order
+                      </span>
+                    )}
+                    {getInquiryKind(selected) === 'shop_review' && (
+                      <span className="ml-2 text-violet-700 dark:text-violet-300">
+                        · Shop Review
+                      </span>
+                    )}
                     {getInquiryKind(selected) === 'app_review' && (
                       <span className="ml-2 text-violet-700 dark:text-violet-300">
                         · App Review
@@ -516,7 +551,13 @@ export function AdminInboxTab({
                 </div>
                 <div>
                   <p className="text-[11px] text-slate-500">
-                    {getInquiryKind(selected) === 'app_review' ? 'App Build' : 'Target Website / App'}
+                    {getInquiryKind(selected) === 'app_review'
+                      ? 'App Build'
+                      : getInquiryKind(selected) === 'shop_review'
+                        ? 'Shop Product'
+                        : getInquiryKind(selected) === 'shop_order'
+                          ? 'Delivery Location & Order Summary'
+                          : 'Target Website / App'}
                   </p>
                   <p className="mt-1 break-all text-xs text-slate-700 dark:text-slate-200">
                     {selected.targetScope || 'Not specified'}
@@ -560,21 +601,29 @@ export function AdminInboxTab({
               {/* Message / Review Text */}
               <div className="mt-5">
                 <p className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                  {getInquiryKind(selected) === 'app_review'
-                    ? 'User Comment / Review'
-                    : 'Customer Message'}
+                  {getInquiryKind(selected) === 'app_review' ||
+                  getInquiryKind(selected) === 'shop_review'
+                    ? 'Customer Review'
+                    : getInquiryKind(selected) === 'shop_order'
+                      ? 'Order Details (Name, Phone, Location & Items)'
+                      : 'Customer Message'}
                 </p>
                 <p className="mt-2 whitespace-pre-wrap rounded-lg border border-slate-200 bg-slate-50 p-4 text-sm leading-relaxed text-slate-800 dark:border-slate-400/10 dark:bg-[#0a0f20] dark:text-slate-200">
                   {selected.message}
                 </p>
               </div>
 
-              {/* Public Storefront Moderation (App Reviews ONLY — service requests stay strictly confidential) */}
-              {getInquiryKind(selected) === 'app_review' && (
+              {/* Public Storefront Moderation (App Reviews & Shop Reviews — orders & cyber inquiries stay strictly private) */}
+              {(getInquiryKind(selected) === 'app_review' ||
+                getInquiryKind(selected) === 'shop_review') && (
                 <div className="mt-5 flex flex-col gap-3 rounded-lg border border-slate-200 bg-slate-50 p-4 sm:flex-row sm:items-center sm:justify-between dark:border-slate-400/14 dark:bg-[#090d1c]">
                   <div className="min-w-0">
                     <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                      {selected.isPublic ? 'Published on App Page' : 'Private (Pending Approval)'}
+                      {selected.isPublic
+                        ? getInquiryKind(selected) === 'shop_review'
+                          ? 'Published on Shop Product'
+                          : 'Published on App Page'
+                        : 'Private (Pending Approval)'}
                     </p>
                     <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
                       Only the reviewer&apos;s name, star rating, and comment appear publicly — email

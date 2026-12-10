@@ -8,6 +8,8 @@ import multer from 'multer';
 import { GoogleGenAI } from '@google/genai';
 import { SEED_APPS } from './src/data/seedApps.ts';
 import { CYBER_SERVICES } from './src/data/cyberServices.ts';
+import { STARTER_SAFETY_GUIDES } from './src/data/safetyGuides.ts';
+import { STARTER_SHOP_PRODUCTS } from './src/data/shopCatalog.ts';
 import { cloneDefaultSiteContent } from './src/data/defaultSiteContent.ts';
 import {
   buildApkDownloadFilename,
@@ -25,10 +27,12 @@ import { validateAppFeedback } from './src/utils/feedbackHelpers.ts';
 import {
   MAX_SCREENSHOTS,
   MAX_SCREENSHOT_BYTES,
+  filterAllPublicShopReviews,
   filterPublicReviewsForApp,
   isSafeScreenshotUrl,
   reconcileKeptScreenshots,
   summarizeReviewRatings,
+  toShopReviewTargetId,
 } from './src/utils/reviewHelpers.ts';
 import {
   buildRobotsTxt,
@@ -42,6 +46,25 @@ import {
   slugifyServiceId,
   validateCyberServiceInput,
 } from './src/utils/serviceHelpers.ts';
+import {
+  MAX_SAFETY_GUIDES,
+  isValidSafetyGuideRecord,
+  sanitizeSafetyGuide,
+  slugifyGuideId,
+  validateSafetyGuideInput,
+} from './src/utils/guideHelpers.ts';
+import {
+  MAX_SHOP_CART_ITEMS,
+  MAX_SHOP_ITEM_QTY,
+  MAX_SHOP_PRODUCTS,
+  buildUniqueShopProductId,
+  cloneDefaultShopConfig,
+  computeShopCartTotals,
+  formatCartOrderSummary,
+  sanitizeShopConfig,
+  sanitizeShopProduct,
+  validateShopProductInput,
+} from './src/utils/shopHelpers.ts';
 import { sanitizeSiteContent } from './src/utils/siteContentHelpers.ts';
 import {
   recordDownloadInBuckets,
@@ -69,7 +92,10 @@ import {
   type InquiryContactMethod,
   type InquiryStatus,
   type InquiryUrgency,
+  type SafetyGuide,
   type ServiceInquiry,
+  type ShopConfig,
+  type ShopProduct,
   type SiteContactSettings,
   type SiteContentSettings,
   type Stage3DSettings,
@@ -95,6 +121,9 @@ const SETTINGS_FILE = path.resolve(DATA_DIR, 'site-settings.json');
 const STAGE_3D_FILE = path.resolve(DATA_DIR, 'stage-3d.json');
 const INQUIRIES_FILE = path.resolve(DATA_DIR, 'inquiries.json');
 const SERVICES_FILE = path.resolve(DATA_DIR, 'services.json');
+const GUIDES_FILE = path.resolve(DATA_DIR, 'guides.json');
+const SHOP_CONFIG_FILE = path.resolve(DATA_DIR, 'shop-config.json');
+const SHOP_PRODUCTS_FILE = path.resolve(DATA_DIR, 'shop-products.json');
 const SITE_CONTENT_FILE = path.resolve(DATA_DIR, 'site-content.json');
 const DOWNLOAD_STATS_FILE = path.resolve(DATA_DIR, 'download-stats.json');
 const FIREBASE_CONFIG_FILE = path.resolve(__dirname, 'firebase-applet-config.json');
@@ -2224,6 +2253,501 @@ async function createServer() {
     res.json({ ok: true, id: targetId, services: existing });
   });
 
+  // ---------------- CYBER SAFETY & TECH GUIDES CRUD ----------------
+
+  const loadGuides = (): SafetyGuide[] => {
+    try {
+      if (!fs.existsSync(GUIDES_FILE)) {
+        return STARTER_SAFETY_GUIDES.map((g, idx) => ({ ...g, sortOrder: g.sortOrder ?? idx }));
+      }
+      const parsed = JSON.parse(fs.readFileSync(GUIDES_FILE, 'utf8'));
+      if (!Array.isArray(parsed)) {
+        return STARTER_SAFETY_GUIDES.map((g, idx) => ({ ...g, sortOrder: g.sortOrder ?? idx }));
+      }
+      return parsed.filter(isValidSafetyGuideRecord).map((g, idx) =>
+        sanitizeSafetyGuide({ ...g, sortOrder: typeof g.sortOrder === 'number' ? g.sortOrder : idx }),
+      );
+    } catch {
+      return STARTER_SAFETY_GUIDES.map((g, idx) => ({ ...g, sortOrder: g.sortOrder ?? idx }));
+    }
+  };
+
+  const saveGuides = (items: SafetyGuide[]): void => {
+    const tmpPath = `${GUIDES_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(items, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, GUIDES_FILE);
+  };
+
+  app.get('/api/guides', (_req, res) => {
+    res.json({ guides: loadGuides().filter((g) => g.published) });
+  });
+
+  app.get('/api/admin/guides', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+    res.json({ guides: loadGuides() });
+  });
+
+  app.post('/api/admin/guides', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const validated = validateSafetyGuideInput(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const existing = loadGuides();
+    if (existing.length >= MAX_SAFETY_GUIDES) {
+      res.status(400).json({ error: `Maximum ${MAX_SAFETY_GUIDES} safety guides allowed.` });
+      return;
+    }
+    const id = slugifyGuideId(
+      validated.value.title,
+      existing.map((g) => g.id),
+      validated.value.language,
+    );
+    const created: SafetyGuide = sanitizeSafetyGuide({
+      id,
+      ...validated.value,
+      sortOrder: existing.length,
+    });
+    const next = [...existing, created];
+    saveGuides(next);
+    res.status(201).json({ guide: created, guides: next });
+  });
+
+  app.put('/api/admin/guides/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const targetId = req.params.id;
+    const validated = validateSafetyGuideInput(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const existing = loadGuides();
+    const idx = existing.findIndex((g) => g.id === targetId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Guide not found.' });
+      return;
+    }
+    const updated: SafetyGuide = sanitizeSafetyGuide({
+      id: targetId,
+      ...validated.value,
+      sortOrder: existing[idx].sortOrder ?? idx,
+    });
+    existing[idx] = updated;
+    saveGuides(existing);
+    res.json({ guide: updated, guides: existing });
+  });
+
+  app.delete('/api/admin/guides/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const targetId = req.params.id;
+    const existing = loadGuides();
+    const idx = existing.findIndex((g) => g.id === targetId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Guide not found.' });
+      return;
+    }
+    existing.splice(idx, 1);
+    saveGuides(existing);
+    res.json({ ok: true, id: targetId, guides: existing });
+  });
+
+  // ---------------- ZENTHIONIX SHOP MODULE (LOCK + SECTORS + PRODUCTS) ----------------
+
+  const loadShopConfig = (): ShopConfig => {
+    try {
+      if (!fs.existsSync(SHOP_CONFIG_FILE)) {
+        return cloneDefaultShopConfig();
+      }
+      const parsed = JSON.parse(fs.readFileSync(SHOP_CONFIG_FILE, 'utf8'));
+      return sanitizeShopConfig(parsed, cloneDefaultShopConfig());
+    } catch {
+      return cloneDefaultShopConfig();
+    }
+  };
+
+  const saveShopConfig = (config: ShopConfig): void => {
+    const tmpPath = `${SHOP_CONFIG_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(config, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, SHOP_CONFIG_FILE);
+  };
+
+  const loadShopProducts = (): ShopProduct[] => {
+    try {
+      if (!fs.existsSync(SHOP_PRODUCTS_FILE)) {
+        return STARTER_SHOP_PRODUCTS.map((p, idx) =>
+          sanitizeShopProduct({ ...p, sortOrder: p.sortOrder ?? idx }),
+        );
+      }
+      const parsed = JSON.parse(fs.readFileSync(SHOP_PRODUCTS_FILE, 'utf8'));
+      if (!Array.isArray(parsed)) {
+        return STARTER_SHOP_PRODUCTS.map((p, idx) =>
+          sanitizeShopProduct({ ...p, sortOrder: p.sortOrder ?? idx }),
+        );
+      }
+      return parsed
+        .filter((item): item is Partial<ShopProduct> & { id: string } => Boolean(item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string'))
+        .map((item, idx) => sanitizeShopProduct({ ...item, sortOrder: typeof item.sortOrder === 'number' ? item.sortOrder : idx }));
+    } catch {
+      return STARTER_SHOP_PRODUCTS.map((p, idx) =>
+        sanitizeShopProduct({ ...p, sortOrder: p.sortOrder ?? idx }),
+      );
+    }
+  };
+
+  const saveShopProducts = (products: ShopProduct[]): void => {
+    const tmpPath = `${SHOP_PRODUCTS_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(products, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, SHOP_PRODUCTS_FILE);
+  };
+
+  app.get('/api/shop', (_req, res) => {
+    const config = loadShopConfig();
+    const products = config.isLocked ? [] : loadShopProducts().filter((p) => p.published);
+    res.json({ config, products });
+  });
+
+  app.get('/api/admin/shop', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+    res.json({
+      config: loadShopConfig(),
+      products: loadShopProducts(),
+    });
+  });
+
+  app.put('/api/admin/shop/config', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const current = loadShopConfig();
+    const next = sanitizeShopConfig(req.body, current);
+    next.initialized = true;
+    saveShopConfig(next);
+
+    // Sync renamed sector names onto existing products
+    const sectorById = new Map(next.sectors.map((s) => [s.id, s.name]));
+    const products = loadShopProducts();
+    let productsChanged = false;
+    const updatedProducts = products.map((product) => {
+      const latestName = sectorById.get(product.sectorId);
+      if (latestName && latestName !== product.sectorName) {
+        productsChanged = true;
+        return { ...product, sectorName: latestName };
+      }
+      return product;
+    });
+    if (productsChanged) {
+      saveShopProducts(updatedProducts);
+    }
+
+    res.json({ config: next, products: updatedProducts });
+  });
+
+  app.post('/api/admin/shop/products', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const config = loadShopConfig();
+    const validated = validateShopProductInput(req.body, config.sectors);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const existing = loadShopProducts();
+    if (existing.length >= MAX_SHOP_PRODUCTS) {
+      res.status(400).json({ error: `Maximum ${MAX_SHOP_PRODUCTS} shop products allowed.` });
+      return;
+    }
+    const id = buildUniqueShopProductId(
+      validated.value.title,
+      existing.map((p) => p.id),
+    );
+    const nowIso = new Date().toISOString();
+    const created: ShopProduct = sanitizeShopProduct({
+      id,
+      ...validated.value,
+      sortOrder: existing.length,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+    const next = [...existing, created];
+    saveShopProducts(next);
+    res.status(201).json({ product: created, products: next });
+  });
+
+  app.put('/api/admin/shop/products/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const targetId = req.params.id;
+    const config = loadShopConfig();
+    const validated = validateShopProductInput(req.body, config.sectors);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const existing = loadShopProducts();
+    const idx = existing.findIndex((p) => p.id === targetId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Shop product not found.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const updated: ShopProduct = sanitizeShopProduct({
+      id: targetId,
+      ...validated.value,
+      sortOrder: existing[idx].sortOrder ?? idx,
+      createdAt: existing[idx].createdAt ?? nowIso,
+      updatedAt: nowIso,
+    });
+    existing[idx] = updated;
+    saveShopProducts(existing);
+    res.json({ product: updated, products: existing });
+  });
+
+  app.delete('/api/admin/shop/products/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const targetId = req.params.id;
+    const existing = loadShopProducts();
+    const idx = existing.findIndex((p) => p.id === targetId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Shop product not found.' });
+      return;
+    }
+    existing.splice(idx, 1);
+    saveShopProducts(existing);
+    res.json({ ok: true, id: targetId, products: existing });
+  });
+
+  app.post('/api/shop/inquiries', (req: Request, res: Response) => {
+    const ip = req.ip || 'unknown';
+    if (!checkInquiryRateLimit(ip)) {
+      res.status(429).json({
+        error: 'Too many order inquiries sent recently. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (typeof body.companyWebsite === 'string' && body.companyWebsite.trim().length > 0) {
+      res.status(201).json({
+        ok: true,
+        referenceCode: `SHP-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+        message: 'Thank you! Your order inquiry has been received.',
+      });
+      return;
+    }
+
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    const rawMethod = typeof body.contactMethod === 'string' ? body.contactMethod.trim() : 'whatsapp';
+    const contactMethod: InquiryContactMethod = ALLOWED_METHODS.has(rawMethod as InquiryContactMethod)
+      ? (rawMethod as InquiryContactMethod)
+      : 'whatsapp';
+    const contactValue = typeof body.contactValue === 'string' ? body.contactValue.trim() : '';
+    const location = typeof body.location === 'string' ? body.location.trim().slice(0, 240) : '';
+    const productId = typeof body.productId === 'string' ? body.productId.trim().slice(0, 80) : '';
+    const productTitle =
+      typeof body.productTitle === 'string' ? body.productTitle.trim().slice(0, 80) : 'Shop Item';
+    const sectorName =
+      typeof body.sectorName === 'string' ? body.sectorName.trim().slice(0, 36) : 'Shop';
+    const priceText =
+      typeof body.priceText === 'string' ? body.priceText.trim().slice(0, 48) : '';
+    const variantNote =
+      typeof body.variantNote === 'string' ? body.variantNote.trim().slice(0, 80) : '';
+    const rawMessage = typeof body.message === 'string' ? body.message.trim() : '';
+
+    // Parse optional multi-item cart payload
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    const cartItems = rawItems
+      .slice(0, MAX_SHOP_CART_ITEMS)
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+      .map((entry) => ({
+        productId: String(entry.productId || 'item').trim().slice(0, 80),
+        title: String(entry.title || 'Shop Item').trim().slice(0, 80),
+        sectorName: String(entry.sectorName || 'Shop').trim().slice(0, 36),
+        priceText: String(entry.priceText || '').trim().slice(0, 48),
+        imageUrl: '',
+        quantity: Math.max(1, Math.min(MAX_SHOP_ITEM_QTY, Math.round(Number(entry.quantity) || 1))),
+        note: String(entry.note || '').trim().slice(0, 80),
+      }))
+      .filter((item) => item.title.length > 0);
+
+    if (name.length < 2 || name.length > 80) {
+      res.status(400).json({ error: 'Please enter your name (2–80 characters).' });
+      return;
+    }
+    if (contactValue.length < 4 || contactValue.length > 160) {
+      res.status(400).json({ error: 'Please enter a valid phone/WhatsApp number, email, or Facebook link.' });
+      return;
+    }
+    if (contactMethod === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactValue)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (contactMethod === 'whatsapp') {
+      const digits = contactValue.replace(/\D/g, '');
+      if (!/^[+\d\s\-()]+$/.test(contactValue) || digits.length < 7 || digits.length > 15) {
+        res.status(400).json({ error: 'Please enter a valid phone / WhatsApp number (7–15 digits).' });
+        return;
+      }
+    }
+
+    const isCartOrder = cartItems.length > 0;
+    if (isCartOrder && location.length < 4) {
+      res.status(400).json({ error: 'Please enter your delivery location / address (at least 4 characters).' });
+      return;
+    }
+    if (!isCartOrder && location.length === 0 && rawMessage.length < 4) {
+      res.status(400).json({ error: 'Please include delivery location or order details (4–2000 characters).' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const referenceCode = `SHP-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+
+    let serviceId = `shop:${productId || 'custom'}`;
+    let serviceTitle = `Shop Order — ${productTitle}`;
+    let targetScope = [location ? `Location: ${location}` : '', sectorName, priceText, variantNote]
+      .filter(Boolean)
+      .join(' · ')
+      .slice(0, 200);
+    let formattedMessage = rawMessage;
+
+    if (isCartOrder) {
+      const totals = computeShopCartTotals(cartItems);
+      serviceId = 'shop:cart';
+      serviceTitle = `Shop Cart Order (${totals.totalItems} ${totals.totalItems === 1 ? 'item' : 'items'})`;
+      targetScope = [
+        `Location: ${location}`,
+        totals.subtotalLabel ? `Total: ${totals.subtotalLabel}` : `${totals.totalItems} items`,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+        .slice(0, 200);
+      formattedMessage = formatCartOrderSummary(cartItems, {
+        name,
+        phone: contactValue,
+        location,
+        note: rawMessage,
+      });
+    } else if (location) {
+      formattedMessage = [
+        `Customer: ${name}`,
+        `Contact (${contactMethod}): ${contactValue}`,
+        `Delivery Location: ${location}`,
+        `Product: ${productTitle} (${sectorName}) — ${priceText}`,
+        variantNote ? `Variant / Qty: ${variantNote}` : '',
+        rawMessage ? `Note: ${rawMessage}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+        .slice(0, 2000);
+    }
+
+    const entry: ServiceInquiry = {
+      id: `shp_${crypto.randomBytes(8).toString('hex')}`,
+      referenceCode,
+      kind: 'shop_order',
+      name,
+      contactMethod,
+      contactValue,
+      serviceId,
+      serviceTitle,
+      targetScope,
+      urgency: 'standard',
+      message: formattedMessage,
+      status: 'new',
+      adminNote: '',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const existing = loadInquiries();
+    existing.unshift(entry);
+    saveInquiries(existing.slice(0, 500));
+
+    res.status(201).json({
+      ok: true,
+      id: entry.id,
+      referenceCode,
+      inquiry: entry,
+      message: 'Thank you! Your order has been received. We will contact you shortly.',
+    });
+  });
+
+  // Public approved Shop product reviews (zero PII)
+  app.get('/api/shop/reviews', (_req: Request, res: Response) => {
+    const reviews = filterAllPublicShopReviews(loadInquiries());
+    res.json({ reviews });
+  });
+
+  // Public customer review submission for a Shop product (held in Admin Inbox until approved)
+  app.post('/api/shop/products/:id/reviews', (req: Request, res: Response) => {
+    const ip = req.ip || 'unknown';
+    if (!checkInquiryRateLimit(ip)) {
+      res.status(429).json({
+        error: 'Too many reviews sent recently. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
+    const rawId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(rawId)) {
+      res.status(400).json({ error: 'Invalid product identifier.' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (typeof body.companyWebsite === 'string' && body.companyWebsite.trim().length > 0) {
+      res.status(201).json({
+        ok: true,
+        referenceCode: `SR-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+        message: 'Thank you! Your product review has been submitted.',
+      });
+      return;
+    }
+
+    const productRecord = loadShopProducts().find((p) => p.id === rawId && p.published);
+    const productTitle =
+      productRecord?.title ||
+      (typeof body.productTitle === 'string' && body.productTitle.trim().slice(0, 80)) ||
+      'Shop Product';
+    const sectorName =
+      productRecord?.sectorName ||
+      (typeof body.sectorName === 'string' && body.sectorName.trim().slice(0, 36)) ||
+      'Shop';
+
+    const validated = validateAppFeedback(body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const referenceCode = `SR-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const hasEmail = validated.value.email.length > 0;
+    const targetAppId = toShopReviewTargetId(rawId);
+
+    const entry: ServiceInquiry = {
+      id: `sr_${crypto.randomBytes(8).toString('hex')}`,
+      referenceCode,
+      kind: 'shop_review',
+      name: validated.value.name,
+      contactMethod: hasEmail ? 'email' : 'none',
+      contactValue: hasEmail ? validated.value.email : '',
+      serviceId: targetAppId,
+      serviceTitle: `Shop Review — ${productTitle}`,
+      targetScope: `${productTitle} (${sectorName})`,
+      appId: targetAppId,
+      appName: productTitle,
+      appVersion: sectorName,
+      ...(validated.value.rating !== undefined ? { rating: validated.value.rating } : {}),
+      urgency: 'standard',
+      message: validated.value.comment,
+      status: 'new',
+      adminNote: '',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const existing = loadInquiries();
+    existing.unshift(entry);
+    saveInquiries(existing.slice(0, 500));
+
+    res.status(201).json({
+      ok: true,
+      id: entry.id,
+      referenceCode,
+      inquiry: entry,
+      message: 'Thank you for your review! It will appear on the product once approved.',
+    });
+  });
+
   // ---------------- A-Z SITE CONTENT CMS ----------------
 
   const loadSiteContent = (): SiteContentSettings => {
@@ -2555,9 +3079,9 @@ async function createServer() {
         res.status(400).json({ error: 'isPublic must be a boolean.' });
         return;
       }
-      if (next.kind !== 'app_review') {
+      if (next.kind !== 'app_review' && next.kind !== 'shop_review') {
         res.status(400).json({
-          error: 'Only app reviews can be published publicly. Service requests stay strictly private.',
+          error: 'Only app or shop reviews can be published publicly. Orders and service requests stay strictly private.',
         });
         return;
       }

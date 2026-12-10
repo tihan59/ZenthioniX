@@ -52,6 +52,19 @@ service cloud.firestore {
       ];
     }
 
+    function isValidGuideCategory(cat) {
+      return cat in [
+        'Mobile Security',
+        'APK Safety',
+        'Scam Defense',
+        'Account Defense'
+      ];
+    }
+
+    function isValidGuideLanguage(lang) {
+      return lang in ['bn', 'en'];
+    }
+
     function isValidAccent(color) {
       return color in ['cyan', 'violet', 'orange'];
     }
@@ -282,6 +295,57 @@ service cloud.firestore {
       data.updatedAt is timestamp;
     }
 
+    function isValidSafetyGuide(data) {
+      return data.keys().hasAll([
+        'language',
+        'title',
+        'category',
+        'readTime',
+        'updatedDate',
+        'summary',
+        'steps',
+        'proTip',
+        'accentColor',
+        'published',
+        'sortOrder',
+        'ownerId',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'language',
+        'title',
+        'category',
+        'readTime',
+        'updatedDate',
+        'summary',
+        'steps',
+        'proTip',
+        'accentColor',
+        'published',
+        'sortOrder',
+        'ownerId',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.language is string && data.language.size() == 2 && isValidGuideLanguage(data.language) &&
+      data.title is string && data.title.size() >= 4 && data.title.size() <= 160 &&
+      data.category is string && data.category.size() <= 32 && isValidGuideCategory(data.category) &&
+      data.readTime is string && data.readTime.size() >= 2 && data.readTime.size() <= 32 &&
+      data.updatedDate is string && data.updatedDate.size() == 10 &&
+        data.updatedDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+      data.summary is string && data.summary.size() >= 12 && data.summary.size() <= 480 &&
+      data.steps is list && data.steps.size() >= 1 && data.steps.size() <= 12 &&
+        data.steps[0] is string &&
+      data.proTip is string && data.proTip.size() <= 360 &&
+      data.accentColor is string && data.accentColor.size() <= 16 && isValidAccent(data.accentColor) &&
+      data.published is bool &&
+      data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000 &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
     function isValidContactConfig(data) {
       return data.keys().hasAll(['facebookUrl', 'whatsappNumber', 'email', 'ownerId', 'updatedAt']) &&
         data.keys().hasOnly(['facebookUrl', 'whatsappNumber', 'email', 'ownerId', 'updatedAt']) &&
@@ -480,7 +544,7 @@ service cloud.firestore {
         'updatedAt'
       ]) &&
       data.referenceCode is string && data.referenceCode.size() >= 3 && data.referenceCode.size() <= 24 &&
-      data.kind is string && data.kind.size() <= 16 && data.kind in ['service', 'app_review'] &&
+      data.kind is string && data.kind.size() <= 16 && data.kind in ['service', 'app_review', 'shop_order', 'shop_review'] &&
       data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
       data.contactMethod is string && data.contactMethod.size() <= 16 && data.contactMethod in ['whatsapp', 'email', 'facebook', 'none'] &&
       data.contactValue is string && data.contactValue.size() <= 160 &&
@@ -557,6 +621,87 @@ service cloud.firestore {
       data.date is string && data.date.size() == 10 && data.date == dateKey &&
       data.total is number && data.total >= 0 && data.total <= 100000000 &&
       data.byApp is map && data.byApp.size() <= 100 &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidShopConfig(data) {
+      return data.keys().hasAll([
+        'isLocked',
+        'lockTitle',
+        'lockSubtitle',
+        'sectors',
+        'initialized',
+        'ownerId',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'isLocked',
+        'lockTitle',
+        'lockSubtitle',
+        'sectors',
+        'initialized',
+        'ownerId',
+        'updatedAt'
+      ]) &&
+      data.isLocked is bool &&
+      data.lockTitle is string && data.lockTitle.size() >= 2 && data.lockTitle.size() <= 100 &&
+      data.lockSubtitle is string && data.lockSubtitle.size() >= 2 && data.lockSubtitle.size() <= 360 &&
+      data.sectors is list && data.sectors.size() <= 16 &&
+        (data.sectors.size() == 0 || data.sectors[0] is map) &&
+      data.initialized is bool &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidShopProduct(data) {
+      return data.keys().hasAll([
+        'title',
+        'sectorId',
+        'sectorName',
+        'priceText',
+        'specs',
+        'description',
+        'imageUrl',
+        'inStock',
+        'featured',
+        'published',
+        'accentColor',
+        'sortOrder',
+        'ownerId',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'title',
+        'sectorId',
+        'sectorName',
+        'priceText',
+        'specs',
+        'description',
+        'imageUrl',
+        'inStock',
+        'featured',
+        'published',
+        'accentColor',
+        'sortOrder',
+        'ownerId',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.title is string && data.title.size() >= 2 && data.title.size() <= 80 &&
+      data.sectorId is string && data.sectorId.size() >= 1 && data.sectorId.size() <= 64 &&
+      data.sectorName is string && data.sectorName.size() >= 1 && data.sectorName.size() <= 36 &&
+      data.priceText is string && data.priceText.size() >= 1 && data.priceText.size() <= 48 &&
+      data.specs is string && data.specs.size() <= 120 &&
+      data.description is string && data.description.size() >= 6 && data.description.size() <= 600 &&
+      isSafeAppIconUrl(data.imageUrl) &&
+      data.inStock is bool &&
+      data.featured is bool &&
+      data.published is bool &&
+      data.accentColor is string && data.accentColor.size() <= 16 && isValidAccent(data.accentColor) &&
+      data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000 &&
       data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
@@ -691,6 +836,44 @@ service cloud.firestore {
       allow delete: if isVerifiedUser() && isValidId(serviceId) && isAdmin();
     }
 
+    // Evergreen Cyber Safety & Tech Guides
+    match /guides/{guideId} {
+      allow get: if isValidId(guideId) && ((resource != null && existing().published == true) || isAdmin());
+      allow list: if existing().published == true || isAdmin();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(guideId) &&
+        isValidSafetyGuide(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+
+      allow update: if isVerifiedUser() &&
+        isValidId(guideId) &&
+        isValidSafetyGuide(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'language',
+          'title',
+          'category',
+          'readTime',
+          'updatedDate',
+          'summary',
+          'steps',
+          'proTip',
+          'accentColor',
+          'published',
+          'sortOrder',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser() && isValidId(guideId) && isAdmin();
+    }
+
     // Storefront Singleton Configuration Documents
     match /config/siteContent {
       allow get: if true;
@@ -734,6 +917,67 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         isAdmin();
       allow delete: if isVerifiedUser() && isAdmin();
+    }
+
+    match /config/guidesMeta {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isVerifiedUser() &&
+        isValidServicesMetaConfig(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow delete: if isVerifiedUser() && isAdmin();
+    }
+
+    match /config/shopConfig {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isVerifiedUser() &&
+        isValidShopConfig(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow delete: if isVerifiedUser() && isAdmin();
+    }
+
+    // ZenthioniX Shop Product Catalog
+    match /shopProducts/{productId} {
+      allow get: if isValidId(productId) && ((resource != null && existing().published == true) || isAdmin());
+      allow list: if existing().published == true || isAdmin();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(productId) &&
+        isValidShopProduct(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+
+      allow update: if isVerifiedUser() &&
+        isValidId(productId) &&
+        isValidShopProduct(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'sectorId',
+          'sectorName',
+          'priceText',
+          'specs',
+          'description',
+          'imageUrl',
+          'inStock',
+          'featured',
+          'published',
+          'accentColor',
+          'sortOrder',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser() && isValidId(productId) && isAdmin();
     }
 
     // Private Admin Inbox (Customer service inquiries + pending app reviews)

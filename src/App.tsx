@@ -5,16 +5,24 @@ import {
   DEFAULT_STAGE_3D_SETTINGS,
   type AppRelease,
   type CyberService,
+  type SafetyGuide,
   type SemanticMatch,
+  type ShopConfig,
+  type ShopProduct,
   type SiteContactSettings,
   type SiteContentSettings,
   type Stage3DSettings,
 } from './types';
 import { CYBER_SERVICES } from './data/cyberServices';
+import { STARTER_SAFETY_GUIDES } from './data/safetyGuides';
+import { STARTER_SHOP_PRODUCTS } from './data/shopCatalog';
 import { DEFAULT_SITE_CONTENT } from './data/defaultSiteContent';
 import {
+  fetchAdminShop,
   fetchPublicApps,
+  fetchPublicGuides,
   fetchPublicServices,
+  fetchPublicShop,
   fetchSiteContent,
   fetchSiteSettings,
   fetchStage3DSettings,
@@ -26,9 +34,13 @@ import {
 } from './lib/api';
 import {
   ADMIN_BOOTSTRAP_EMAIL,
+  fetchAllShopProductsFromFirestore,
   fetchContactSettingsFromFirestore,
+  fetchGuidesFromFirestore,
   fetchPublishedAppsFromFirestore,
   fetchServicesFromFirestore,
+  fetchShopConfigFromFirestore,
+  fetchShopProductsFromFirestore,
   fetchSiteContentFromFirestore,
   fetchStage3DSettingsFromFirestore,
   getFirebaseIdToken,
@@ -37,6 +49,7 @@ import {
   subscribeToFirebaseAuth,
 } from './lib/firebase';
 import { filterAppsLocal, formatDownloads, formatFileSize, isSafeHttpsUrl } from './utils/apkHelpers';
+import { cloneDefaultShopConfig } from './utils/shopHelpers';
 import {
   applyThemeToDocument,
   getSystemPrefersDark,
@@ -53,6 +66,8 @@ import { AppCard } from './components/AppCard';
 import { AppDetailModal } from './components/AppDetailModal';
 import { InstallGuideModal } from './components/InstallGuideModal';
 import { CyberServicesSection } from './components/CyberServicesSection';
+import { SafetyGuidesSection } from './components/SafetyGuidesSection';
+import { ShopView } from './components/ShopView';
 import { FaqSection } from './components/FaqSection';
 import { LegalModal } from './components/LegalModal';
 import { AboutSection } from './components/AboutSection';
@@ -63,8 +78,10 @@ const AdminPanel = lazy(() =>
   import('./components/AdminPanel').then((mod) => ({ default: mod.AdminPanel })),
 );
 
-function getRouteFromPath(pathname: string): 'store' | 'admin' {
-  return pathname === '/admin' || pathname.startsWith('/admin/') ? 'admin' : 'store';
+function getRouteFromPath(pathname: string): 'store' | 'shop' | 'admin' {
+  if (pathname === '/admin' || pathname.startsWith('/admin/')) return 'admin';
+  if (pathname === '/shop' || pathname.startsWith('/shop/')) return 'shop';
+  return 'store';
 }
 
 function getSafeExternalUrl(raw: string): string | null {
@@ -100,9 +117,10 @@ function WhatsAppIcon({ className = 'h-4 w-4' }: { className?: string }) {
 }
 
 export default function App() {
-  const [route, setRoute] = useState<'store' | 'admin'>(() =>
+  const [route, setRoute] = useState<'store' | 'shop' | 'admin'>(() =>
     getRouteFromPath(window.location.pathname),
   );
+  const [requestedAdminTab, setRequestedAdminTab] = useState<'shop' | null>(null);
   const [apps, setApps] = useState<AppRelease[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(true);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -137,8 +155,19 @@ export default function App() {
     DEFAULT_CONTACT_SETTINGS,
   );
 
-  // Cybersecurity services & A-Z site content loaded from server
+  // Cybersecurity services, Safety Guides & A-Z site content loaded from server / Firestore
   const [services, setServices] = useState<CyberService[]>(CYBER_SERVICES);
+  const [guides, setGuides] = useState<SafetyGuide[]>(STARTER_SAFETY_GUIDES);
+  const [shopConfig, setShopConfig] = useState<ShopConfig>(() => cloneDefaultShopConfig());
+  const [shopProducts, setShopProducts] = useState<ShopProduct[]>(STARTER_SHOP_PRODUCTS);
+  const [shopLoading, setShopLoading] = useState(true);
+  const [initialGuideId] = useState<string | null>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('guide');
+    } catch {
+      return null;
+    }
+  });
   const [siteContent, setSiteContent] = useState<SiteContentSettings>(DEFAULT_SITE_CONTENT);
 
   // Admin-configured 3D hero stage defaults loaded from server
@@ -276,6 +305,54 @@ export default function App() {
       },
     );
 
+    void Promise.allSettled([fetchPublicGuides(), fetchGuidesFromFirestore()]).then(
+      ([srv, fs]) => {
+        if (fs.status === 'fulfilled' && fs.value.initialized) {
+          setGuides(fs.value.guides);
+        } else if (srv.status === 'fulfilled') {
+          setGuides(srv.value);
+        }
+      },
+    );
+
+    let shopCloudConfigApplied = false;
+    let shopCloudProductsApplied = false;
+
+    void fetchPublicShop()
+      .then((srv) => {
+        if (!shopCloudConfigApplied) {
+          setShopConfig(srv.config);
+        }
+        if (!shopCloudProductsApplied && !srv.config.isLocked) {
+          setShopProducts(srv.products);
+        }
+        setShopLoading(false);
+      })
+      .catch(() => {
+        // Firestore or defaults will handle state
+      });
+
+    void Promise.allSettled([
+      fetchShopConfigFromFirestore(),
+      fetchShopProductsFromFirestore(),
+    ]).then(([fsCfg, fsProds]) => {
+      if (fsCfg.status === 'fulfilled' && fsCfg.value) {
+        shopCloudConfigApplied = true;
+        setShopConfig(fsCfg.value);
+        if (fsCfg.value.isLocked) {
+          shopCloudProductsApplied = true;
+          setShopProducts([]);
+        }
+      }
+      if (fsProds.status === 'fulfilled' && fsProds.value.initialized) {
+        shopCloudProductsApplied = true;
+        if (!(fsCfg.status === 'fulfilled' && fsCfg.value?.isLocked)) {
+          setShopProducts(fsProds.value.products);
+        }
+      }
+      setShopLoading(false);
+    });
+
     void Promise.allSettled([fetchSiteContent(), fetchSiteContentFromFirestore()]).then(
       ([srv, fs]) => {
         if (fs.status === 'fulfilled' && fs.value) {
@@ -304,11 +381,44 @@ export default function App() {
     );
   }, [loadPublicCatalog]);
 
+  // Refresh full Shop inventory (including drafts/locked catalog) whenever admin signs in
+  useEffect(() => {
+    if (!adminSession?.token) return;
+    let cancelled = false;
+    void Promise.allSettled([
+      fetchAdminShop(adminSession.token),
+      cloudConnected ? fetchShopConfigFromFirestore() : Promise.resolve(null),
+      cloudConnected
+        ? fetchAllShopProductsFromFirestore()
+        : Promise.resolve({ initialized: false, products: [] as ShopProduct[] }),
+    ]).then(([srv, fsCfg, fsProds]) => {
+      if (cancelled) return;
+      if (fsCfg.status === 'fulfilled' && fsCfg.value) {
+        setShopConfig(fsCfg.value);
+      } else if (srv.status === 'fulfilled') {
+        setShopConfig(srv.value.config);
+      }
+      if (fsProds.status === 'fulfilled' && fsProds.value.initialized) {
+        setShopProducts(fsProds.value.products);
+      } else if (srv.status === 'fulfilled') {
+        setShopProducts(srv.value.products);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [adminSession?.token, cloudConnected]);
+
   // Keep browser tab title synchronized with live brand settings
   useEffect(() => {
     const brand = siteContent.brand.name || DEFAULT_SITE_CONTENT.brand.name;
     const suffix = siteContent.brand.pageTitleSuffix || DEFAULT_SITE_CONTENT.brand.pageTitleSuffix;
-    document.title = route === 'admin' ? `Admin Console — ${brand}` : `${brand} — ${suffix}`;
+    document.title =
+      route === 'admin'
+        ? `Admin Console — ${brand}`
+        : route === 'shop'
+          ? `Shop — ${brand}`
+          : `${brand} — ${suffix}`;
   }, [route, siteContent.brand.name, siteContent.brand.pageTitleSuffix]);
 
   // Browser back/forward SPA navigation
@@ -320,8 +430,8 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const navigate = useCallback((target: 'store' | 'admin') => {
-    const targetPath = target === 'admin' ? '/admin' : '/';
+  const navigate = useCallback((target: 'store' | 'shop' | 'admin') => {
+    const targetPath = target === 'admin' ? '/admin' : target === 'shop' ? '/shop' : '/';
     if (window.location.pathname !== targetPath) {
       window.history.pushState(null, '', targetPath);
     }
@@ -573,8 +683,17 @@ export default function App() {
               onContactSaved={setContactSettings}
               services={services}
               onServicesChanged={setServices}
+              guides={guides}
+              onGuidesChanged={setGuides}
+              shopConfig={shopConfig}
+              onShopConfigChanged={setShopConfig}
+              shopProducts={shopProducts}
+              onShopProductsChanged={setShopProducts}
               siteContent={siteContent}
               onSiteContentSaved={setSiteContent}
+              requestedTab={requestedAdminTab}
+              onRequestedTabHandled={() => setRequestedAdminTab(null)}
+              onOpenShopPage={() => navigate('shop')}
               onAuthChange={setAdminSession}
               onCatalogMutated={loadPublicCatalog}
               onEdit3DStage={
@@ -584,6 +703,21 @@ export default function App() {
             />
           </Suspense>
         </div>
+      ) : route === 'shop' ? (
+        <ShopView
+          config={shopConfig}
+          products={shopProducts}
+          loading={shopLoading}
+          isAdmin={isAdmin}
+          brandName={siteContent.brand.name}
+          contactSettings={contactSettings}
+          onBackToStore={() => navigate('store')}
+          onOpenAdminShop={() => {
+            setRequestedAdminTab('shop');
+            navigate('admin');
+          }}
+          onNotify={showToast}
+        />
       ) : (
         <main className="flex-1">
           {/* Full-Bleed Three.js 3D Studio Showcase (controls restricted to Admin) */}
@@ -841,6 +975,14 @@ export default function App() {
             />
           )}
 
+          {/* Evergreen Cyber Safety & Tech Guides */}
+          <SafetyGuidesSection
+            guides={guides}
+            initialGuideId={initialGuideId}
+            onRequestHelp={() => jumpToSection('services')}
+            onNotify={showToast}
+          />
+
           {/* Frequently Asked Questions & Policy Shortcuts */}
           {siteContent.visibility.showFaq && (
             <FaqSection
@@ -969,6 +1111,13 @@ export default function App() {
               >
                 How to Install APK
               </button>
+              <button
+                type="button"
+                onClick={() => jumpToSection('guides')}
+                className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
+              >
+                Safety Guides
+              </button>
               {siteContent.visibility.showFaq && (
                 <button
                   type="button"
@@ -1001,6 +1150,16 @@ export default function App() {
                   About Me
                 </button>
               )}
+              <a
+                href="/shop"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate('shop');
+                }}
+                className="transition-colors hover:text-slate-900 dark:hover:text-slate-200"
+              >
+                Shop
+              </a>
               <a
                 href="/admin"
                 onClick={(e) => {
@@ -1059,7 +1218,7 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 right-5 z-50 flex max-w-sm items-center gap-3 rounded-xl border border-cyan-500/35 bg-white px-4 py-3 text-xs font-medium text-slate-900 shadow-2xl dark:border-cyan-400/35 dark:bg-[#0e152c] dark:text-slate-100"
+          className="fixed bottom-5 left-5 z-40 flex max-w-sm items-center gap-3 rounded-xl border border-cyan-500/35 bg-white px-4 py-3 text-xs font-medium text-slate-900 shadow-2xl dark:border-cyan-400/35 dark:bg-[#0e152c] dark:text-slate-100"
         >
           <span className="flex-1 leading-snug">{toast}</span>
           <button

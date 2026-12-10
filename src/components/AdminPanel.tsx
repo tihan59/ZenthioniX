@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  BookOpen,
   Box,
   CheckCircle2,
   Cloud,
@@ -14,6 +15,7 @@ import {
   Plus,
   Save,
   Shield,
+  ShoppingBag,
   SlidersHorizontal,
   Trash2,
   X,
@@ -23,7 +25,10 @@ import type {
   AuthStatus,
   CyberService,
   DailyDownloadRecord,
+  SafetyGuide,
   ServiceInquiry,
+  ShopConfig,
+  ShopProduct,
   SiteContactSettings,
   SiteContentSettings,
 } from '../types';
@@ -31,7 +36,9 @@ import {
   deleteAppRelease,
   fetchAdminApps,
   fetchAdminDownloadStats,
+  fetchAdminGuides,
   fetchAdminInquiries,
+  fetchAdminShop,
   fetchAuthStatus,
   getApkDownloadUrl,
   getVersionApkDownloadUrl,
@@ -43,8 +50,11 @@ import {
 import {
   ADMIN_BOOTSTRAP_EMAIL,
   fetchAllAppsFromFirestore,
+  fetchAllGuidesFromFirestore,
+  fetchAllShopProductsFromFirestore,
   fetchDownloadStatsFromFirestore,
   fetchInquiriesFromFirestore,
+  fetchShopConfigFromFirestore,
   formatFirebaseAuthError,
   getFirebaseIdToken,
   isFirebaseAdminUser,
@@ -59,8 +69,10 @@ import { mergeDailyStats } from '../utils/downloadStatsHelpers';
 import { AppIcon } from './AppIcon';
 import { AdminAppForm } from './AdminAppForm';
 import { AdminDownloadChart } from './AdminDownloadChart';
+import { AdminGuidesTab } from './AdminGuidesTab';
 import { AdminInboxTab } from './AdminInboxTab';
 import { AdminServicesTab } from './AdminServicesTab';
+import { AdminShopTab } from './AdminShopTab';
 import { AdminSiteContentTab } from './AdminSiteContentTab';
 import { VersionHistoryModal } from './VersionHistoryModal';
 
@@ -72,8 +84,17 @@ interface AdminPanelProps {
   onContactSaved: (next: SiteContactSettings) => void;
   services: CyberService[];
   onServicesChanged: (next: CyberService[]) => void;
+  guides: SafetyGuide[];
+  onGuidesChanged: (next: SafetyGuide[]) => void;
+  shopConfig: ShopConfig;
+  onShopConfigChanged: (next: ShopConfig) => void;
+  shopProducts: ShopProduct[];
+  onShopProductsChanged: (next: ShopProduct[]) => void;
   siteContent: SiteContentSettings;
   onSiteContentSaved: (next: SiteContentSettings) => void;
+  requestedTab?: 'manage' | 'upload' | 'services' | 'guides' | 'shop' | 'content' | 'inbox' | 'contact' | null;
+  onRequestedTabHandled?: () => void;
+  onOpenShopPage: () => void;
   onAuthChange: (
     session: { token: string; username: string; provider?: 'server' | 'firebase' } | null,
   ) => void;
@@ -90,8 +111,17 @@ export function AdminPanel({
   onContactSaved,
   services,
   onServicesChanged,
+  guides,
+  onGuidesChanged,
+  shopConfig,
+  onShopConfigChanged,
+  shopProducts,
+  onShopProductsChanged,
   siteContent,
   onSiteContentSaved,
+  requestedTab = null,
+  onRequestedTabHandled,
+  onOpenShopPage,
   onAuthChange,
   onCatalogMutated,
   onEdit3DStage,
@@ -110,8 +140,8 @@ export function AdminPanel({
 
   // Dashboard state
   const [activeTab, setActiveTab] = useState<
-    'manage' | 'upload' | 'services' | 'content' | 'inbox' | 'contact'
-  >('manage');
+    'manage' | 'upload' | 'services' | 'guides' | 'shop' | 'content' | 'inbox' | 'contact'
+  >(requestedTab || 'manage');
   const [apps, setApps] = useState<AppRelease[]>([]);
   const [appsLoading, setAppsLoading] = useState(false);
   const [appsError, setAppsError] = useState<string | null>(null);
@@ -301,16 +331,69 @@ export function AdminPanel({
     }
   };
 
+  const loadAdminGuides = async (token: string) => {
+    try {
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || token;
+      const [srvRes, fsRes] = await Promise.allSettled([
+        fetchAdminGuides(activeToken),
+        cloudConnected
+          ? fetchAllGuidesFromFirestore()
+          : Promise.resolve({ initialized: false, guides: [] as SafetyGuide[] }),
+      ]);
+      if (fsRes.status === 'fulfilled' && fsRes.value.initialized) {
+        onGuidesChanged(fsRes.value.guides);
+      } else if (srvRes.status === 'fulfilled') {
+        onGuidesChanged(srvRes.value);
+      }
+    } catch {
+      // keep existing guides if refresh fails
+    }
+  };
+
+  const loadAdminShop = async (token: string) => {
+    try {
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || token;
+      const [srvRes, fsConfigRes, fsProductsRes] = await Promise.allSettled([
+        fetchAdminShop(activeToken),
+        cloudConnected ? fetchShopConfigFromFirestore() : Promise.resolve(null),
+        cloudConnected
+          ? fetchAllShopProductsFromFirestore()
+          : Promise.resolve({ initialized: false, products: [] as ShopProduct[] }),
+      ]);
+      if (fsConfigRes.status === 'fulfilled' && fsConfigRes.value) {
+        onShopConfigChanged(fsConfigRes.value);
+      } else if (srvRes.status === 'fulfilled') {
+        onShopConfigChanged(srvRes.value.config);
+      }
+      if (fsProductsRes.status === 'fulfilled' && fsProductsRes.value.initialized) {
+        onShopProductsChanged(fsProductsRes.value.products);
+      } else if (srvRes.status === 'fulfilled') {
+        onShopProductsChanged(srvRes.value.products);
+      }
+    } catch {
+      // keep existing shop state if refresh fails
+    }
+  };
+
   useEffect(() => {
     void loadStatus(authToken);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
+    if (requestedTab) {
+      setActiveTab(requestedTab);
+      onRequestedTabHandled?.();
+    }
+  }, [requestedTab, onRequestedTabHandled]);
+
+  useEffect(() => {
     if (authToken) {
       void loadAdminCatalog(authToken);
       void loadAdminInquiries(authToken);
       void loadDownloadStats(authToken);
+      void loadAdminGuides(authToken);
+      void loadAdminShop(authToken);
     } else {
       setApps([]);
       setInquiries([]);
@@ -708,6 +791,33 @@ export function AdminPanel({
             </button>
             <button
               type="button"
+              onClick={() => setActiveTab('guides')}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activeTab === 'guides'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1a2240] dark:text-white dark:shadow-none'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+              <span>Guides ({guides.length})</span>
+            </button>
+            <button
+              type="button"
+              data-testid="admin-tab-shop"
+              onClick={() => setActiveTab('shop')}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activeTab === 'shop'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1a2240] dark:text-white dark:shadow-none'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              <ShoppingBag className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+              <span>
+                Shop ({shopProducts.length}) · {shopConfig.isLocked ? 'Locked' : 'Live'}
+              </span>
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('content')}
               className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 activeTab === 'content'
@@ -942,6 +1052,25 @@ export function AdminPanel({
           cloudConnected={cloudConnected}
           services={services}
           onServicesChanged={onServicesChanged}
+          onNotify={onNotify}
+        />
+      ) : activeTab === 'guides' ? (
+        <AdminGuidesTab
+          authToken={authToken}
+          cloudConnected={cloudConnected}
+          guides={guides}
+          onGuidesChanged={onGuidesChanged}
+          onNotify={onNotify}
+        />
+      ) : activeTab === 'shop' ? (
+        <AdminShopTab
+          authToken={authToken}
+          cloudConnected={cloudConnected}
+          shopConfig={shopConfig}
+          shopProducts={shopProducts}
+          onShopConfigChanged={onShopConfigChanged}
+          onShopProductsChanged={onShopProductsChanged}
+          onOpenShopPage={onOpenShopPage}
           onNotify={onNotify}
         />
       ) : activeTab === 'content' ? (

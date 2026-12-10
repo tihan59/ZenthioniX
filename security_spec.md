@@ -5,8 +5,9 @@
 2. **Public Read Isolation**:
    - `/apps/{appId}`: Public callers may `get` or `list` only documents where `resource.data.published == true`. Draft apps (`published == false`) are strictly restricted to verified admins.
    - `/services/{serviceId}`: Public callers may `get` or `list` only documents where `resource.data.active == true`. Inactive services are admin-only.
+   - `/guides/{guideId}`: Public callers may `get` or `list` only documents where `resource.data.published == true`. Draft guides (`published == false`) are strictly restricted to verified admins.
    - `/reviews/{reviewId}`: Public callers may `get` or `list` only documents where `resource.data.approved == true` (zero PII stored in this collection).
-   - `/config/{configId}`: Only fixed public storefront config document IDs (`siteContent`, `contact`, `stage`, `servicesMeta`) may be read via `get`; `list` is explicitly denied (`allow list: if false;`).
+   - `/config/{configId}`: Only fixed public storefront config document IDs (`siteContent`, `contact`, `stage`, `servicesMeta`, `guidesMeta`) may be read via `get`; `list` is explicitly denied (`allow list: if false;`).
 3. **PII Split-Collection Isolation**:
    - `/inquiries/{inquiryId}` contains private customer contact info (`contactValue`, `adminNote`, `targetScope`). Only verified admins (`isAdmin()`) may `get`, `list`, `update`, or `delete`. Public visitors may `create` new inquiries only when enforcing `status == 'new'`, `adminNote == ''`, `isPublic == false`, server timestamps (`request.time`), and strict length bounds.
    - Approved app reviews are projected (stripped of email/contact/adminNote) into `/reviews/{reviewId}` solely by a verified admin.

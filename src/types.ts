@@ -124,7 +124,7 @@ export interface CyberService {
   iconKey: CyberServiceIconKey;
 }
 
-export type InquiryKind = 'service' | 'app_review';
+export type InquiryKind = 'service' | 'app_review' | 'shop_order' | 'shop_review';
 export type InquiryContactMethod = 'whatsapp' | 'email' | 'facebook' | 'none';
 export type InquiryUrgency = 'standard' | 'urgent';
 export type InquiryStatus = 'new' | 'in_progress' | 'replied' | 'closed';
@@ -253,3 +253,74 @@ export interface DailyDownloadRecord {
 }
 
 export type DownloadRangeDays = 7 | 14 | 30 | 90;
+
+export const SAFETY_GUIDE_CATEGORIES = [
+  'Mobile Security',
+  'APK Safety',
+  'Scam Defense',
+  'Account Defense',
+] as const;
+
+export type SafetyGuideCategory = (typeof SAFETY_GUIDE_CATEGORIES)[number];
+
+export type GuideLanguage = 'bn' | 'en';
+
+export interface SafetyGuide {
+  id: string;
+  language: GuideLanguage;
+  title: string;
+  category: SafetyGuideCategory;
+  readTime: string;
+  updatedDate: string; // YYYY-MM-DD
+  summary: string;
+  steps: string[];
+  proTip: string;
+  accentColor: AccentColor;
+  published: boolean;
+  sortOrder?: number;
+}
+
+export interface ShopSector {
+  id: string;
+  name: string;
+  slug: string;
+  sortOrder: number;
+}
+
+export interface ShopConfig {
+  isLocked: boolean;
+  lockTitle: string;
+  lockSubtitle: string;
+  sectors: ShopSector[];
+  initialized: boolean;
+}
+
+export interface ShopProduct {
+  id: string;
+  title: string;
+  sectorId: string;
+  sectorName: string;
+  priceText: string;
+  specs: string;
+  description: string;
+  imageUrl: string;
+  inStock: boolean;
+  featured: boolean;
+  published: boolean;
+  accentColor: AccentColor;
+  sortOrder: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface ShopCartItem {
+  productId: string;
+  title: string;
+  sectorName: string;
+  priceText: string;
+  imageUrl: string;
+  quantity: number;
+  note: string;
+}
+
+

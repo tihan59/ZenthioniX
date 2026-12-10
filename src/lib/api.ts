@@ -8,13 +8,19 @@ import type {
   InquiryStatus,
   InquiryUrgency,
   PublicAppReview,
+  SafetyGuide,
   SemanticMatch,
   ServiceInquiry,
+  ShopCartItem,
+  ShopConfig,
+  ShopProduct,
   SiteContactSettings,
   SiteContentSettings,
   Stage3DSettings,
 } from '../types';
 import type { CyberServiceInput } from '../utils/serviceHelpers';
+import type { SafetyGuideInput } from '../utils/guideHelpers';
+import type { ShopProductInput } from '../utils/shopHelpers';
 import type { ManualVersionInput, TimelineVersionItem } from '../utils/versionHistoryHelpers';
 
 function authHeaders(token: string | null): Record<string, string> {
@@ -418,6 +424,62 @@ export async function deleteAdminService(id: string, token: string): Promise<Cyb
   return data.services;
 }
 
+// ---------------- CYBER SAFETY & TECH GUIDES ----------------
+
+export async function fetchPublicGuides(): Promise<SafetyGuide[]> {
+  const resp = await fetch('/api/guides');
+  const data = await parseJsonResponse<{ guides: SafetyGuide[] }>(resp);
+  return data.guides;
+}
+
+export async function fetchAdminGuides(token: string): Promise<SafetyGuide[]> {
+  const resp = await fetch('/api/admin/guides', {
+    headers: authHeaders(token),
+  });
+  const data = await parseJsonResponse<{ guides: SafetyGuide[] }>(resp);
+  return data.guides;
+}
+
+export async function createAdminGuide(
+  input: SafetyGuideInput,
+  token: string,
+): Promise<{ guide: SafetyGuide; guides: SafetyGuide[] }> {
+  const resp = await fetch('/api/admin/guides', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(input),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function updateAdminGuide(
+  id: string,
+  input: SafetyGuideInput,
+  token: string,
+): Promise<{ guide: SafetyGuide; guides: SafetyGuide[] }> {
+  const resp = await fetch(`/api/admin/guides/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(input),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function deleteAdminGuide(id: string, token: string): Promise<SafetyGuide[]> {
+  const resp = await fetch(`/api/admin/guides/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: authHeaders(token),
+  });
+  const data = await parseJsonResponse<{ ok: boolean; guides: SafetyGuide[] }>(resp);
+  return data.guides;
+}
+
 // ---------------- A-Z SITE CONTENT CMS ----------------
 
 export async function fetchSiteContent(): Promise<SiteContentSettings> {
@@ -465,5 +527,142 @@ export async function uploadAdminAvatar(
   return parseJsonResponse(resp);
 }
 
+// ---------------- SHOP MODULE ----------------
 
+export async function fetchPublicShop(): Promise<{
+  config: ShopConfig;
+  products: ShopProduct[];
+}> {
+  const resp = await fetch('/api/shop');
+  return parseJsonResponse(resp);
+}
+
+export async function fetchAdminShop(token: string): Promise<{
+  config: ShopConfig;
+  products: ShopProduct[];
+}> {
+  const resp = await fetch('/api/admin/shop', {
+    headers: authHeaders(token),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function updateAdminShopConfig(
+  config: ShopConfig,
+  token: string,
+): Promise<ShopConfig> {
+  const resp = await fetch('/api/admin/shop/config', {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(config),
+  });
+  const data = await parseJsonResponse<{ config: ShopConfig }>(resp);
+  return data.config;
+}
+
+export async function createAdminShopProduct(
+  input: ShopProductInput,
+  token: string,
+): Promise<{ product: ShopProduct; products: ShopProduct[] }> {
+  const resp = await fetch('/api/admin/shop/products', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(input),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function updateAdminShopProduct(
+  id: string,
+  input: ShopProductInput,
+  token: string,
+): Promise<{ product: ShopProduct; products: ShopProduct[] }> {
+  const resp = await fetch(`/api/admin/shop/products/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(input),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function deleteAdminShopProduct(
+  id: string,
+  token: string,
+): Promise<ShopProduct[]> {
+  const resp = await fetch(`/api/admin/shop/products/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: authHeaders(token),
+  });
+  const data = await parseJsonResponse<{ ok: boolean; products: ShopProduct[] }>(resp);
+  return data.products;
+}
+
+export async function submitShopOrderInquiry(payload: {
+  name: string;
+  contactMethod: InquiryContactMethod;
+  contactValue: string;
+  location?: string;
+  productId?: string;
+  productTitle?: string;
+  sectorName?: string;
+  priceText?: string;
+  variantNote?: string;
+  items?: ShopCartItem[];
+  message?: string;
+  companyWebsite?: string;
+}): Promise<{
+  ok: boolean;
+  id?: string;
+  referenceCode: string;
+  inquiry?: ServiceInquiry;
+  message: string;
+}> {
+  const resp = await fetch('/api/shop/inquiries', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function fetchPublicShopReviews(): Promise<PublicAppReview[]> {
+  const resp = await fetch('/api/shop/reviews');
+  const data = await parseJsonResponse<{ reviews: PublicAppReview[] }>(resp);
+  return data.reviews;
+}
+
+export async function submitShopProductReview(
+  productId: string,
+  payload: {
+    productTitle: string;
+    sectorName: string;
+    name: string;
+    email?: string;
+    rating?: number;
+    comment: string;
+    companyWebsite?: string;
+  },
+): Promise<{
+  ok: boolean;
+  id?: string;
+  referenceCode: string;
+  inquiry?: ServiceInquiry;
+  message: string;
+}> {
+  const resp = await fetch(`/api/shop/products/${encodeURIComponent(productId)}/reviews`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
 
