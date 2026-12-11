@@ -55,14 +55,21 @@ import {
 } from './src/utils/guideHelpers.ts';
 import {
   MAX_SHOP_CART_ITEMS,
+  MAX_SHOP_COUPONS,
   MAX_SHOP_ITEM_QTY,
   MAX_SHOP_PRODUCTS,
   buildUniqueShopProductId,
+  calculateCouponDiscount,
   cloneDefaultShopConfig,
   computeShopCartTotals,
   formatCartOrderSummary,
+  getOrderStageInfo,
+  normalizeCouponCode,
+  parsePriceNumericValue,
   sanitizeShopConfig,
+  sanitizeShopCoupon,
   sanitizeShopProduct,
+  validateShopCouponInput,
   validateShopProductInput,
 } from './src/utils/shopHelpers.ts';
 import { sanitizeSiteContent } from './src/utils/siteContentHelpers.ts';
@@ -92,9 +99,11 @@ import {
   type InquiryContactMethod,
   type InquiryStatus,
   type InquiryUrgency,
+  type OrderTrackingStatus,
   type SafetyGuide,
   type ServiceInquiry,
   type ShopConfig,
+  type ShopCoupon,
   type ShopProduct,
   type SiteContactSettings,
   type SiteContentSettings,
@@ -124,6 +133,7 @@ const SERVICES_FILE = path.resolve(DATA_DIR, 'services.json');
 const GUIDES_FILE = path.resolve(DATA_DIR, 'guides.json');
 const SHOP_CONFIG_FILE = path.resolve(DATA_DIR, 'shop-config.json');
 const SHOP_PRODUCTS_FILE = path.resolve(DATA_DIR, 'shop-products.json');
+const SHOP_COUPONS_FILE = path.resolve(DATA_DIR, 'shop-coupons.json');
 const SITE_CONTENT_FILE = path.resolve(DATA_DIR, 'site-content.json');
 const DOWNLOAD_STATS_FILE = path.resolve(DATA_DIR, 'download-stats.json');
 const FIREBASE_CONFIG_FILE = path.resolve(__dirname, 'firebase-applet-config.json');
@@ -2504,6 +2514,158 @@ async function createServer() {
     res.json({ ok: true, id: targetId, products: existing });
   });
 
+  const loadShopCoupons = (): ShopCoupon[] => {
+    try {
+      if (!fs.existsSync(SHOP_COUPONS_FILE)) return [];
+      const parsed = JSON.parse(fs.readFileSync(SHOP_COUPONS_FILE, 'utf8'));
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .filter((item): item is Partial<ShopCoupon> & { code: string } =>
+          Boolean(item && typeof item === 'object' && typeof (item as { code?: unknown }).code === 'string'),
+        )
+        .map((item) => sanitizeShopCoupon(item));
+    } catch {
+      return [];
+    }
+  };
+
+  const saveShopCoupons = (coupons: ShopCoupon[]): void => {
+    const tmpPath = `${SHOP_COUPONS_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(coupons, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, SHOP_COUPONS_FILE);
+  };
+
+  app.get('/api/admin/shop/coupons', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+    res.json({ coupons: loadShopCoupons() });
+  });
+
+  app.post('/api/admin/shop/coupons', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const validated = validateShopCouponInput(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const existing = loadShopCoupons();
+    if (existing.length >= MAX_SHOP_COUPONS) {
+      res.status(400).json({ error: `Maximum ${MAX_SHOP_COUPONS} promo codes allowed.` });
+      return;
+    }
+    if (existing.some((c) => c.code === validated.value.code)) {
+      res.status(409).json({ error: `Promo code ${validated.value.code} already exists.` });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const created: ShopCoupon = {
+      ...validated.value,
+      usedCount: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const next = [created, ...existing];
+    saveShopCoupons(next);
+    res.status(201).json({ coupon: created, coupons: next });
+  });
+
+  app.patch('/api/admin/shop/coupons/:code', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const targetCode = normalizeCouponCode(req.params.code || '');
+    const existing = loadShopCoupons();
+    const idx = existing.findIndex((c) => c.code === targetCode);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Promo code not found.' });
+      return;
+    }
+    const current = existing[idx];
+    const body = (req.body || {}) as Record<string, unknown>;
+    const merged = validateShopCouponInput({
+      code: current.code,
+      discountType: body.discountType ?? current.discountType,
+      amount: body.amount ?? current.amount,
+      minOrderAmount: body.minOrderAmount ?? current.minOrderAmount,
+      active: body.active !== undefined ? Boolean(body.active) : current.active,
+      label: body.label ?? current.label,
+    });
+    if (!merged.ok) {
+      res.status(400).json({ error: merged.error });
+      return;
+    }
+    const updated: ShopCoupon = {
+      ...merged.value,
+      usedCount: current.usedCount,
+      createdAt: current.createdAt,
+      updatedAt: new Date().toISOString(),
+    };
+    existing[idx] = updated;
+    saveShopCoupons(existing);
+    res.json({ coupon: updated, coupons: existing });
+  });
+
+  app.delete('/api/admin/shop/coupons/:code', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const targetCode = normalizeCouponCode(req.params.code || '');
+    const existing = loadShopCoupons();
+    const idx = existing.findIndex((c) => c.code === targetCode);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Promo code not found.' });
+      return;
+    }
+    existing.splice(idx, 1);
+    saveShopCoupons(existing);
+    res.json({ ok: true, code: targetCode, coupons: existing });
+  });
+
+  // Public single promo code validation (never lists all coupons)
+  app.post('/api/shop/coupons/validate', (req: Request, res: Response) => {
+    const rawCode = typeof req.body?.code === 'string' ? req.body.code : '';
+    const cleanCode = normalizeCouponCode(rawCode);
+    if (cleanCode.length < 2) {
+      res.status(400).json({ error: 'Enter a valid promo code.' });
+      return;
+    }
+    const found = loadShopCoupons().find((c) => c.code === cleanCode && c.active);
+    if (!found) {
+      res.status(404).json({ error: 'Promo code is invalid or expired.' });
+      return;
+    }
+    const subtotalAmount = Number(req.body?.subtotalAmount);
+    if (Number.isFinite(subtotalAmount) && subtotalAmount > 0) {
+      const calc = calculateCouponDiscount(subtotalAmount, found);
+      if (!calc.valid) {
+        res.status(400).json({ error: calc.reason || 'Coupon does not apply to this order.' });
+        return;
+      }
+      res.json({ coupon: found, discountAmount: calc.discountAmount, finalTotal: calc.finalTotal });
+      return;
+    }
+    res.json({ coupon: found });
+  });
+
+  // Public PII-stripped Shop Order Tracking lookup by referenceCode
+  app.get('/api/shop/orders/track/:ref', (req: Request, res: Response) => {
+    const rawRef = typeof req.params.ref === 'string' ? req.params.ref : '';
+    const cleanRef = rawRef.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+    if (cleanRef.length < 3) {
+      res.status(400).json({ error: 'Enter a valid order reference code (e.g. SHP-A1B2).' });
+      return;
+    }
+    const found = loadInquiries().find(
+      (i) => i.kind === 'shop_order' && i.referenceCode.toUpperCase() === cleanRef,
+    );
+    if (!found) {
+      res.status(404).json({ error: `No shop order found with reference ${cleanRef}.` });
+      return;
+    }
+    const stage = getOrderStageInfo(found.status);
+    const tracking: OrderTrackingStatus = {
+      referenceCode: found.referenceCode,
+      status: found.status,
+      stageLabel: stage.label,
+      itemSummary: found.serviceTitle.replace(/^Shop Order\s*—\s*/i, '').slice(0, 200),
+      trackingNote: (found.trackingNote || '').slice(0, 240),
+      createdAt: found.createdAt,
+      updatedAt: found.updatedAt,
+    };
+    res.json({ tracking });
+  });
+
   app.post('/api/shop/inquiries', (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
     if (!checkInquiryRateLimit(ip)) {
@@ -2539,6 +2701,7 @@ async function createServer() {
       typeof body.priceText === 'string' ? body.priceText.trim().slice(0, 48) : '';
     const variantNote =
       typeof body.variantNote === 'string' ? body.variantNote.trim().slice(0, 80) : '';
+    const rawCouponCode = typeof body.couponCode === 'string' ? normalizeCouponCode(body.couponCode) : '';
     const rawMessage = typeof body.message === 'string' ? body.message.trim() : '';
 
     // Parse optional multi-item cart payload
@@ -2554,6 +2717,9 @@ async function createServer() {
         imageUrl: '',
         quantity: Math.max(1, Math.min(MAX_SHOP_ITEM_QTY, Math.round(Number(entry.quantity) || 1))),
         note: String(entry.note || '').trim().slice(0, 80),
+        ...(typeof entry.selectedVariant === 'string' && entry.selectedVariant.trim()
+          ? { selectedVariant: entry.selectedVariant.trim().slice(0, 32) }
+          : {}),
       }))
       .filter((item) => item.title.length > 0);
 
@@ -2587,34 +2753,72 @@ async function createServer() {
       return;
     }
 
+    const couponsList = loadShopCoupons();
+    let appliedCoupon: ShopCoupon | null = null;
+    if (rawCouponCode) {
+      const foundCoupon = couponsList.find((c) => c.code === rawCouponCode && c.active);
+      if (foundCoupon) {
+        if (isCartOrder) {
+          const preTotals = computeShopCartTotals(cartItems, foundCoupon);
+          if (!preTotals.couponError) {
+            appliedCoupon = foundCoupon;
+          }
+        } else {
+          const parsedSingle = parsePriceNumericValue(priceText);
+          if (parsedSingle) {
+            const calc = calculateCouponDiscount(parsedSingle.amount, foundCoupon);
+            if (calc.valid) {
+              appliedCoupon = foundCoupon;
+            }
+          }
+        }
+      }
+    }
+
     const nowIso = new Date().toISOString();
     const referenceCode = `SHP-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
-    let serviceId = `shop:${productId || 'custom'}`;
-    let serviceTitle = `Shop Order — ${productTitle}`;
-    let targetScope = [location ? `Location: ${location}` : '', sectorName, priceText, variantNote]
+    const safeProductId = productId.replace(/[^a-zA-Z0-9:_.-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
+    let serviceId = `shop:${safeProductId || 'custom'}`;
+    let serviceTitle = `Shop Order — ${productTitle}`.slice(0, 120);
+    let targetScope = [
+      location ? `Location: ${location}` : '',
+      sectorName,
+      priceText,
+      variantNote,
+      appliedCoupon ? `Coupon: ${appliedCoupon.code}` : '',
+    ]
       .filter(Boolean)
       .join(' · ')
       .slice(0, 200);
     let formattedMessage = rawMessage;
 
     if (isCartOrder) {
-      const totals = computeShopCartTotals(cartItems);
+      const totals = computeShopCartTotals(cartItems, appliedCoupon);
       serviceId = 'shop:cart';
       serviceTitle = `Shop Cart Order (${totals.totalItems} ${totals.totalItems === 1 ? 'item' : 'items'})`;
       targetScope = [
         `Location: ${location}`,
-        totals.subtotalLabel ? `Total: ${totals.subtotalLabel}` : `${totals.totalItems} items`,
+        totals.finalTotalLabel
+          ? `Total: ${totals.finalTotalLabel}`
+          : totals.subtotalLabel
+            ? `Total: ${totals.subtotalLabel}`
+            : `${totals.totalItems} items`,
+        appliedCoupon ? `Coupon: ${appliedCoupon.code}` : '',
       ]
         .filter(Boolean)
         .join(' · ')
         .slice(0, 200);
-      formattedMessage = formatCartOrderSummary(cartItems, {
-        name,
-        phone: contactValue,
-        location,
-        note: rawMessage,
-      });
+      formattedMessage = formatCartOrderSummary(
+        cartItems,
+        {
+          name,
+          phone: contactValue,
+          location,
+          note: rawMessage,
+        },
+        appliedCoupon,
+      );
     } else if (location) {
       formattedMessage = [
         `Customer: ${name}`,
@@ -2622,11 +2826,21 @@ async function createServer() {
         `Delivery Location: ${location}`,
         `Product: ${productTitle} (${sectorName}) — ${priceText}`,
         variantNote ? `Variant / Qty: ${variantNote}` : '',
+        appliedCoupon ? `Promo Code Applied: ${appliedCoupon.code} (${appliedCoupon.label})` : '',
         rawMessage ? `Note: ${rawMessage}` : '',
       ]
         .filter(Boolean)
         .join('\n')
         .slice(0, 2000);
+    }
+
+    if (appliedCoupon) {
+      const updatedCoupons = couponsList.map((c) =>
+        c.code === appliedCoupon!.code
+          ? { ...c, usedCount: (c.usedCount || 0) + 1, updatedAt: nowIso }
+          : c,
+      );
+      saveShopCoupons(updatedCoupons);
     }
 
     const entry: ServiceInquiry = {
@@ -2643,6 +2857,8 @@ async function createServer() {
       message: formattedMessage,
       status: 'new',
       adminNote: '',
+      trackingNote: '',
+      ...(appliedCoupon ? { couponCode: appliedCoupon.code } : {}),
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -2656,7 +2872,7 @@ async function createServer() {
       id: entry.id,
       referenceCode,
       inquiry: entry,
-      message: 'Thank you! Your order has been received. We will contact you shortly.',
+      message: 'Thank you! Your order has been received. Save your reference code to track delivery status.',
     });
   });
 
@@ -2952,6 +3168,102 @@ async function createServer() {
     });
   });
 
+  // Public Custom App / Feature Proposal Request -> Admin Inbox (kind: 'app_request')
+  app.post('/api/requests', (req: Request, res: Response) => {
+    const ip = req.ip || 'unknown';
+    if (!checkInquiryRateLimit(ip)) {
+      res.status(429).json({
+        error: 'Too many requests sent recently. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (typeof body.companyWebsite === 'string' && body.companyWebsite.trim().length > 0) {
+      res.status(201).json({
+        ok: true,
+        referenceCode: `AR-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+        message: 'Thank you! Your app request has been sent to our studio.',
+      });
+      return;
+    }
+
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    const rawMethod = typeof body.contactMethod === 'string' ? body.contactMethod.trim() : 'whatsapp';
+    const contactMethod: InquiryContactMethod = ALLOWED_METHODS.has(rawMethod as InquiryContactMethod)
+      ? (rawMethod as InquiryContactMethod)
+      : 'whatsapp';
+    const contactValue = typeof body.contactValue === 'string' ? body.contactValue.trim() : '';
+    const appTitle = typeof body.appTitle === 'string' ? body.appTitle.trim() : '';
+    const platformFocus = typeof body.platformFocus === 'string' ? body.platformFocus.trim().slice(0, 60) : 'Custom Android App';
+    const description = typeof body.description === 'string' ? body.description.trim() : '';
+    const rawUrgency = typeof body.urgency === 'string' ? body.urgency.trim() : 'standard';
+    const urgency: InquiryUrgency = ALLOWED_URGENCY.has(rawUrgency as InquiryUrgency)
+      ? (rawUrgency as InquiryUrgency)
+      : 'standard';
+
+    if (name.length < 2 || name.length > 80) {
+      res.status(400).json({ error: 'Please enter your name (2–80 characters).' });
+      return;
+    }
+    if (contactValue.length < 4 || contactValue.length > 160) {
+      res.status(400).json({ error: 'Please enter a valid WhatsApp number, email, or Facebook link.' });
+      return;
+    }
+    if (contactMethod === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactValue)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (contactMethod === 'whatsapp') {
+      const digits = contactValue.replace(/\D/g, '');
+      if (!/^[+\d\s\-()]+$/.test(contactValue) || digits.length < 7 || digits.length > 15) {
+        res.status(400).json({ error: 'Please enter a valid WhatsApp number (7–15 digits).' });
+        return;
+      }
+    }
+    if (appTitle.length < 2 || appTitle.length > 80) {
+      res.status(400).json({ error: 'Please enter a short app or feature title (2–80 characters).' });
+      return;
+    }
+    if (description.length < 10 || description.length > 2000) {
+      res.status(400).json({ error: 'Please describe the app or feature idea (10–2000 characters).' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const referenceCode = `AR-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const entry: ServiceInquiry = {
+      id: `req_${crypto.randomBytes(8).toString('hex')}`,
+      referenceCode,
+      kind: 'app_request',
+      name,
+      contactMethod,
+      contactValue,
+      serviceId: 'app_request:custom',
+      serviceTitle: `App Request — ${appTitle}`.slice(0, 120),
+      targetScope: platformFocus,
+      appName: appTitle,
+      urgency,
+      message: description,
+      status: 'new',
+      adminNote: '',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const existing = loadInquiries();
+    existing.unshift(entry);
+    saveInquiries(existing.slice(0, 500));
+
+    res.status(201).json({
+      ok: true,
+      id: entry.id,
+      referenceCode,
+      inquiry: entry,
+      message: 'Thank you! Your custom app / feature request has been received.',
+    });
+  });
+
   // Public app comment/review submission -> lands directly in the Admin Inbox
   app.post('/api/apps/:id/feedback', (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
@@ -3074,6 +3386,13 @@ async function createServer() {
       }
       next.adminNote = body.adminNote.trim();
     }
+    if (typeof body.trackingNote === 'string') {
+      if (body.trackingNote.length > 240) {
+        res.status(400).json({ error: 'Public tracking note is too long (max 240 characters).' });
+        return;
+      }
+      next.trackingNote = body.trackingNote.trim();
+    }
     if (body.isPublic !== undefined) {
       if (typeof body.isPublic !== 'boolean') {
         res.status(400).json({ error: 'isPublic must be a boolean.' });
@@ -3155,7 +3474,10 @@ async function createServer() {
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);

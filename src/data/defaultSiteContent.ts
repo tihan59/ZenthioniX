@@ -144,7 +144,7 @@ export const DEFAULT_SITE_CONTENT: SiteContentSettings = {
         body: 'To request deletion of a past review or inquiry, email our support address with your reference ID.',
       },
     ],
-    securitySections: [
+      securitySections: [
       {
         id: 'sec-apk',
         title: '1. Official Direct APK Distribution',
@@ -166,6 +166,13 @@ export const DEFAULT_SITE_CONTENT: SiteContentSettings = {
         body: 'Apps are provided by ZenthioniX Studio for lawful personal or business use. Redistributing repackaged or tampered copies of ZenthioniX APKs is prohibited.',
       },
     ],
+  },
+  announcement: {
+    enabled: false,
+    text: 'New builds and verified gear drop weekly — verify every APK SHA-256 checksum inside App Details or Security Tools.',
+    ctaLabel: 'Open Tools',
+    ctaHref: '#security-tools',
+    accentColor: 'cyan',
   },
 };
 

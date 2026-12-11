@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { ImagePlus, Loader2, Network, Search, X } from 'lucide-react';
-import { APP_CATEGORIES } from '../types';
+import { Heart, ImagePlus, Loader2, Network, Search, X } from 'lucide-react';
+import { APP_CATEGORIES, type SiteLanguage } from '../types';
+import { getUiText } from '../utils/i18n';
 
 export type SearchMode = 'keyword' | 'semantic';
 export type SortOption = 'featured' | 'newest' | 'downloads' | 'size';
@@ -25,6 +26,8 @@ interface SmartSearchBarProps {
   onClearAll: () => void;
   resultCount: number;
   totalCount: number;
+  savedCount?: number;
+  language?: SiteLanguage;
 }
 
 const EXAMPLE_PROMPTS = [
@@ -54,9 +57,12 @@ export function SmartSearchBar({
   onClearAll,
   resultCount,
   totalCount,
+  savedCount = 0,
+  language = 'en',
 }: SmartSearchBarProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [imagePreview, setImagePreview] = useState<string | null>(null);
+  const t = getUiText(language).catalog;
 
   useEffect(() => {
     if (!imageFile) {
@@ -85,7 +91,7 @@ export function SmartSearchBar({
     onImageFileChange(file);
   };
 
-  const categories = ['All', ...APP_CATEGORIES];
+  const categories = ['All', 'Saved', ...APP_CATEGORIES];
   const hasFilters = Boolean(query.trim() || category !== 'All' || imageFile || semanticActive);
 
   return (
@@ -145,7 +151,7 @@ export function SmartSearchBar({
             placeholder={
               searchMode === 'semantic'
                 ? 'Describe what you need (e.g. “offline password vault”) or upload an image…'
-                : 'Search apps by name, version, package, or keyword…'
+                : t.searchPlaceholder
             }
             className="min-h-[42px] w-full rounded-lg bg-slate-50 pl-9 pr-9 text-sm text-slate-900 placeholder:text-slate-400 border border-slate-200 focus:border-cyan-500 focus:bg-white focus:outline-none dark:bg-[#090d1c] dark:text-slate-100 dark:placeholder:text-slate-500 dark:border-slate-400/12 dark:focus:border-cyan-400/50 dark:focus:bg-[#090d1c]"
           />
@@ -285,18 +291,32 @@ export function SmartSearchBar({
         >
           {categories.map((cat) => {
             const active = category === cat;
+            const isSavedTab = cat === 'Saved';
             return (
               <button
                 key={cat}
                 type="button"
+                data-testid={`cat-tab-${cat.toLowerCase()}`}
                 onClick={() => onCategoryChange(cat)}
-                className={`min-h-[36px] rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   active
                     ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-[#070913]'
                     : 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#11162a] dark:hover:text-slate-100'
                 }`}
               >
-                {cat}
+                {isSavedTab && (
+                  <Heart
+                    className={`h-3 w-3 ${active ? 'fill-current' : 'text-rose-500'}`}
+                    aria-hidden="true"
+                  />
+                )}
+                <span>
+                  {cat === 'All'
+                    ? t.allCategories
+                    : isSavedTab
+                      ? `${t.savedFilter} (${savedCount})`
+                      : cat}
+                </span>
               </button>
             );
           })}

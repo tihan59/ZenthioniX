@@ -1,4 +1,5 @@
 import { type FormEvent, useEffect, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   Box,
   Check,
@@ -7,16 +8,18 @@ import {
   ChevronRight,
   Copy,
   Download,
+  Heart,
   History,
   Info,
   Loader2,
   MessageSquare,
   Network,
+  QrCode,
   Send,
   Star,
   X,
 } from 'lucide-react';
-import type { AppRelease, PublicAppReview, SemanticMatch } from '../types';
+import type { AppRelease, PublicAppReview, SemanticMatch, SiteLanguage } from '../types';
 import { fetchPublicAppReviews, fetchSimilarApps, submitAppFeedback } from '../lib/api';
 import {
   fetchApprovedReviewsFromFirestore,
@@ -29,33 +32,42 @@ import {
   FEEDBACK_MAX_NAME,
   validateAppFeedback,
 } from '../utils/feedbackHelpers';
+import { getUiText } from '../utils/i18n';
 import { isSafeScreenshotUrl, summarizeReviewRatings } from '../utils/reviewHelpers';
 import { AppIcon } from './AppIcon';
 
 interface AppDetailModalProps {
   app: AppRelease | null;
   canControl3D: boolean;
+  isSaved?: boolean;
+  language?: SiteLanguage;
   onClose: () => void;
   onDownload: (app: AppRelease) => void;
   onPreviewIn3D: (app: AppRelease) => void;
   onSelectApp: (app: AppRelease) => void;
   onOpenInstallGuide: () => void;
   onOpenVersionHistory?: (app: AppRelease) => void;
+  onToggleSave?: (app: AppRelease) => void;
   onNotify?: (message: string) => void;
 }
 
 export function AppDetailModal({
   app,
   canControl3D,
+  isSaved = false,
+  language = 'en',
   onClose,
   onDownload,
   onPreviewIn3D,
   onSelectApp,
   onOpenInstallGuide,
   onOpenVersionHistory,
+  onToggleSave,
   onNotify,
 }: AppDetailModalProps) {
   const [copiedHash, setCopiedHash] = useState(false);
+  const [copiedApkLink, setCopiedApkLink] = useState(false);
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [similar, setSimilar] = useState<SemanticMatch[] | null>(null);
   const [similarLoading, setSimilarLoading] = useState(false);
   const [similarError, setSimilarError] = useState<string | null>(null);
@@ -159,6 +171,39 @@ export function AppDetailModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [app, lightboxIdx, safeScreenshots.length, onClose]);
 
+  const t = getUiText(language).catalog;
+
+  const apkTargetUrl = app
+    ? app.externalApkUrl?.trim()
+      ? app.externalApkUrl.trim()
+      : typeof window !== 'undefined'
+        ? `${window.location.origin}/api/apks/${encodeURIComponent(app.id)}/download`
+        : `/api/apks/${encodeURIComponent(app.id)}/download`
+    : '';
+
+  useEffect(() => {
+    if (!apkTargetUrl) {
+      setQrDataUrl(null);
+      return;
+    }
+    let cancelled = false;
+    setCopiedApkLink(false);
+    void QRCode.toDataURL(apkTargetUrl, {
+      width: 168,
+      margin: 1,
+      color: { dark: '#0f172a', light: '#ffffff' },
+    })
+      .then((url) => {
+        if (!cancelled) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setQrDataUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [apkTargetUrl]);
+
   if (!app) return null;
 
   const handleCopySha = async () => {
@@ -168,6 +213,17 @@ export function AppDetailModal({
       window.setTimeout(() => setCopiedHash(false), 1800);
     } catch {
       setCopiedHash(false);
+    }
+  };
+
+  const handleCopyApkLink = async () => {
+    if (!apkTargetUrl) return;
+    try {
+      await navigator.clipboard.writeText(apkTargetUrl);
+      setCopiedApkLink(true);
+      window.setTimeout(() => setCopiedApkLink(false), 1800);
+    } catch {
+      setCopiedApkLink(false);
     }
   };
 
@@ -213,6 +269,7 @@ export function AppDetailModal({
 
       let refCode = '';
       let docId = '';
+      let hadServerPersist = false;
       try {
         const res = await submitAppFeedback(app.id, {
           comment: check.value.comment,
@@ -223,12 +280,13 @@ export function AppDetailModal({
         });
         refCode = res.referenceCode;
         docId = res.id || `rev-${Date.now()}`;
+        hadServerPersist = Boolean(refCode);
       } catch {
         docId = `rev-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         refCode = `ZX-REV-${Math.floor(10000 + Math.random() * 90000)}`;
       }
 
-      await submitInquiryToFirestore({
+      const firestorePromise = submitInquiryToFirestore({
         id: docId,
         referenceCode: refCode,
         kind: 'app_review',
@@ -244,9 +302,18 @@ export function AppDetailModal({
         rating: check.value.rating,
         urgency: 'standard',
         message: check.value.comment,
-      }).catch((fsErr) => {
-        if (!refCode) throw fsErr;
       });
+
+      if (hadServerPersist) {
+        await Promise.race([
+          firestorePromise.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, 3500);
+          }),
+        ]);
+      } else {
+        await firestorePromise;
+      }
 
       setFeedbackReceipt(refCode);
       setComment('');
@@ -351,7 +418,7 @@ export function AppDetailModal({
           </div>
         </dl>
 
-        {/* Primary download CTA */}
+        {/* Primary download CTA + Wishlist heart */}
         <div className="mt-6 flex flex-wrap items-center gap-3">
           <button
             type="button"
@@ -361,6 +428,22 @@ export function AppDetailModal({
             <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>Download {app.downloadFileName}</span>
           </button>
+          {onToggleSave && (
+            <button
+              type="button"
+              onClick={() => onToggleSave(app)}
+              aria-pressed={isSaved}
+              aria-label={isSaved ? `Remove ${app.name} from saved` : `Save ${app.name}`}
+              className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border px-3.5 py-2.5 text-xs font-semibold transition-colors cursor-pointer ${
+                isSaved
+                  ? 'border-rose-400/60 bg-rose-50 text-rose-600 dark:border-rose-400/45 dark:bg-rose-500/14 dark:text-rose-300'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-rose-300 hover:text-rose-600 dark:border-slate-400/20 dark:bg-[#131932] dark:text-slate-200 dark:hover:text-rose-300'
+              }`}
+            >
+              <Heart className={`h-4 w-4 ${isSaved ? 'fill-current' : ''}`} aria-hidden="true" />
+              <span>{isSaved ? 'Saved' : 'Save'}</span>
+            </button>
+          )}
           {canControl3D && (
             <button
               type="button"
@@ -411,6 +494,52 @@ export function AppDetailModal({
             </button>
           </span>
         </p>
+
+        {/* Instant Mobile QR Code APK Download */}
+        <div
+          data-testid="app-detail-qr-box"
+          className="mt-5 flex flex-col gap-4 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:flex-row sm:items-center dark:border-slate-400/14 dark:bg-[#090d1c]"
+        >
+          <div className="flex h-[108px] w-[108px] shrink-0 items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-white p-1.5 dark:border-slate-400/20">
+            {qrDataUrl ? (
+              <img
+                src={qrDataUrl}
+                alt={`QR code to download ${app.name} APK`}
+                className="h-full w-full object-contain"
+              />
+            ) : (
+              <QrCode className="h-8 w-8 text-slate-400" aria-hidden="true" />
+            )}
+          </div>
+          <div className="min-w-0 flex-1 space-y-2">
+            <p className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+              <QrCode className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" aria-hidden="true" />
+              <span>{t.qrTitle}</span>
+            </p>
+            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+              {t.qrSubtitle}
+            </p>
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <button
+                type="button"
+                onClick={() => void handleCopyApkLink()}
+                className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:border-cyan-500/45 hover:text-cyan-800 cursor-pointer dark:border-slate-400/20 dark:bg-[#131932] dark:text-slate-200 dark:hover:text-cyan-300"
+              >
+                {copiedApkLink ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-300" />
+                    <span>{t.linkCopied}</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    <span>{t.copyLink}</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
 
         {/* App Screenshots Gallery (shown whenever screenshots are uploaded by Admin) */}
         {safeScreenshots.length > 0 && (

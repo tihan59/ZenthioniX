@@ -1,19 +1,31 @@
 import { useState } from 'react';
-import { ArrowLeft, Menu, Moon, Search, Sun, X } from 'lucide-react';
-import type { SiteVisibilitySettings } from '../types';
+import { ArrowLeft, Globe, Menu, Moon, Search, Sun, X } from 'lucide-react';
+import type { SiteLanguage, SiteVisibilitySettings } from '../types';
 import { DEFAULT_SITE_CONTENT } from '../data/defaultSiteContent';
+import { getUiText } from '../utils/i18n';
 import type { ResolvedTheme } from '../utils/theme';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface HeaderProps {
   currentRoute: 'store' | 'shop' | 'admin';
   resolvedTheme: ResolvedTheme;
   isSystemTheme: boolean;
+  language?: SiteLanguage;
   brandName?: string;
   visibility?: SiteVisibilitySettings;
+  pwa?: {
+    canInstallPrompt: boolean;
+    isInstalled: boolean;
+    isIOS: boolean;
+    onInstall: () => Promise<'accepted' | 'dismissed' | 'unavailable'>;
+  };
   onToggleTheme: () => void;
+  onToggleLanguage?: () => void;
   onNavigate: (route: 'store' | 'shop' | 'admin') => void;
   onJumpToSection: (sectionId: string) => void;
   onOpenInstallGuide: () => void;
+  onOpenAppRequest?: () => void;
+  onOpenTrackOrder?: () => void;
   onFocusSearch: () => void;
 }
 
@@ -54,12 +66,17 @@ export function Header({
   currentRoute,
   resolvedTheme,
   isSystemTheme,
+  language = 'en',
   brandName = DEFAULT_SITE_CONTENT.brand.name,
   visibility = DEFAULT_SITE_CONTENT.visibility,
+  pwa,
   onToggleTheme,
+  onToggleLanguage,
   onNavigate,
   onJumpToSection,
   onOpenInstallGuide,
+  onOpenAppRequest,
+  onOpenTrackOrder,
   onFocusSearch,
 }: HeaderProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -69,6 +86,7 @@ export function Header({
     action();
   };
 
+  const t = getUiText(language);
   const isDark = resolvedTheme === 'dark';
   const themeToggleLabel = isDark ? 'Switch to light mode' : 'Switch to dark mode';
   const themeToggleTitle = isDark
@@ -77,7 +95,7 @@ export function Header({
 
   return (
     <header className="sticky top-0 z-40 h-16 border-b border-slate-200/90 bg-white transition-colors duration-200 md:bg-white/95 md:backdrop-blur-sm dark:border-slate-400/12 dark:bg-[#070913] md:dark:bg-[#070913]/95">
-      <div className="mx-auto flex h-full max-w-[1280px] items-center justify-between gap-4 px-5 sm:gap-8 sm:px-8">
+      <div className="mx-auto flex h-full max-w-[1280px] items-center justify-between gap-3 px-4 sm:gap-5 sm:px-8">
         {/* Zone 1: Single-line Brand wordmark */}
         <a
           href="/"
@@ -95,14 +113,21 @@ export function Header({
         {/* Zone 2: Clean single-line text nav links */}
         <nav
           aria-label="Primary navigation"
-          className="hidden md:flex items-center gap-4 lg:gap-6 text-sm font-medium text-slate-600 dark:text-slate-300"
+          className="hidden md:flex items-center gap-3.5 lg:gap-5 text-xs lg:text-sm font-medium text-slate-600 dark:text-slate-300"
         >
           <button
             type="button"
             onClick={() => onJumpToSection('catalog')}
             className="underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:hover:text-white"
           >
-            Apps
+            {t.nav.apps}
+          </button>
+          <button
+            type="button"
+            onClick={() => onJumpToSection('security-tools')}
+            className="underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:hover:text-white"
+          >
+            {t.nav.tools}
           </button>
           {visibility.showServices && (
             <button
@@ -110,7 +135,7 @@ export function Header({
               onClick={() => onJumpToSection('services')}
               className="underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:hover:text-white"
             >
-              Services
+              {t.nav.services}
             </button>
           )}
           <button
@@ -118,7 +143,7 @@ export function Header({
             onClick={() => onJumpToSection('guides')}
             className="underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:hover:text-white"
           >
-            Guides
+            {t.nav.guides}
           </button>
           <a
             href="/shop"
@@ -130,31 +155,24 @@ export function Header({
               currentRoute === 'shop' ? 'text-cyan-700 underline dark:text-cyan-300' : ''
             }`}
           >
-            Shop
+            {t.nav.shop}
           </a>
           {visibility.showShowcase && (
             <button
               type="button"
               onClick={() => onJumpToSection('showcase')}
-              className="underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:hover:text-white"
+              className="hidden xl:inline-block underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:hover:text-white"
             >
               3D Stage
             </button>
           )}
-          <button
-            type="button"
-            onClick={onOpenInstallGuide}
-            className="underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:hover:text-white"
-          >
-            Install Guide
-          </button>
-          {visibility.showAbout && (
+          {onOpenTrackOrder && (
             <button
               type="button"
-              onClick={() => onJumpToSection('about')}
-              className="underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:hover:text-white"
+              onClick={onOpenTrackOrder}
+              className="hidden lg:inline-block underline-offset-8 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer dark:hover:text-white"
             >
-              About Me
+              {t.nav.trackOrder}
             </button>
           )}
           <a
@@ -169,12 +187,37 @@ export function Header({
                 : 'text-slate-500 dark:text-slate-400'
             }`}
           >
-            Admin
+            {t.nav.admin}
           </a>
         </nav>
 
-        {/* Zone 3: Theme switch button + primary header action */}
+        {/* Zone 3: Language toggle + PWA install + Theme switch + primary CTA */}
         <div className="flex items-center gap-2 shrink-0">
+          {onToggleLanguage && (
+            <button
+              type="button"
+              data-testid="lang-toggle-btn"
+              onClick={onToggleLanguage}
+              aria-label={language === 'en' ? 'Switch site language to Bangla' : 'Switch site language to English'}
+              title={language === 'en' ? 'বাংলা ভাষায় দেখুন' : 'View in English'}
+              className="inline-flex h-10 sm:h-[38px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 font-mono text-xs font-semibold text-slate-700 transition-colors hover:border-cyan-500/50 hover:bg-slate-100 hover:text-slate-950 shrink-0 cursor-pointer dark:border-slate-400/20 dark:bg-[#11162a] dark:text-slate-200 dark:hover:border-cyan-400/45 dark:hover:bg-[#171e38] dark:hover:text-white"
+            >
+              <Globe className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+              <span>{language === 'en' ? 'বাং' : 'EN'}</span>
+            </button>
+          )}
+
+          {pwa && (
+            <PWAInstallButton
+              canInstallPrompt={pwa.canInstallPrompt}
+              isInstalled={pwa.isInstalled}
+              isIOS={pwa.isIOS}
+              language={language}
+              onInstall={pwa.onInstall}
+              variant="header"
+            />
+          )}
+
           <button
             type="button"
             onClick={onToggleTheme}
@@ -194,26 +237,26 @@ export function Header({
             <button
               type="button"
               onClick={onFocusSearch}
-              className="hidden sm:inline-flex min-h-[38px] items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:border-cyan-500/50 hover:bg-slate-100 hover:text-slate-950 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-400/20 dark:bg-[#11162a] dark:text-slate-200 dark:hover:border-cyan-400/45 dark:hover:bg-[#171e38] dark:hover:text-white"
+              className="hidden sm:inline-flex min-h-[38px] items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:border-cyan-500/50 hover:bg-slate-100 hover:text-slate-950 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-400/20 dark:bg-[#11162a] dark:text-slate-200 dark:hover:border-cyan-400/45 dark:hover:bg-[#171e38] dark:hover:text-white"
             >
               <Search className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
-              <span>Find APK</span>
+              <span>{language === 'bn' ? 'খুঁজুন' : 'Find APK'}</span>
             </button>
           ) : (
             <button
               type="button"
               onClick={() => onNavigate('store')}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:border-cyan-500/50 hover:bg-slate-100 hover:text-slate-950 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-400/20 dark:bg-[#11162a] dark:text-slate-200 dark:hover:border-cyan-400/45 dark:hover:bg-[#171e38] dark:hover:text-white"
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:border-cyan-500/50 hover:bg-slate-100 hover:text-slate-950 whitespace-nowrap shrink-0 cursor-pointer dark:border-slate-400/20 dark:bg-[#11162a] dark:text-slate-200 dark:hover:border-cyan-400/45 dark:hover:bg-[#171e38] dark:hover:text-white"
             >
               <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Back to Store</span>
+              <span>{t.shop.backToApps}</span>
             </button>
           )}
 
           <button
             type="button"
             onClick={() => setMobileMenuOpen((prev) => !prev)}
-            aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+            aria-label={mobileMenuOpen ? t.nav.closeMenu : t.nav.openMenu}
             aria-expanded={mobileMenuOpen}
             className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 md:hidden cursor-pointer dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-200 dark:hover:bg-[#171e38]"
           >
@@ -231,7 +274,14 @@ export function Header({
               onClick={() => handleNavClick(() => onJumpToSection('catalog'))}
               className="flex min-h-[44px] items-center rounded-lg px-3 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/70"
             >
-              Apps
+              {t.nav.apps}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleNavClick(() => onJumpToSection('security-tools'))}
+              className="flex min-h-[44px] items-center rounded-lg px-3 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/70"
+            >
+              {t.nav.tools}
             </button>
             {visibility.showServices && (
               <button
@@ -239,7 +289,7 @@ export function Header({
                 onClick={() => handleNavClick(() => onJumpToSection('services'))}
                 className="flex min-h-[44px] items-center rounded-lg px-3 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/70"
               >
-                Cyber Services
+                {t.nav.services}
               </button>
             )}
             <button
@@ -247,7 +297,7 @@ export function Header({
               onClick={() => handleNavClick(() => onJumpToSection('guides'))}
               className="flex min-h-[44px] items-center rounded-lg px-3 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/70"
             >
-              Safety Guides
+              {t.nav.guides}
             </button>
             <a
               href="/shop"
@@ -261,7 +311,7 @@ export function Header({
                   : 'text-slate-800 dark:text-slate-200'
               }`}
             >
-              Shop
+              {t.nav.shop}
             </a>
             {visibility.showShowcase && (
               <button
@@ -270,6 +320,24 @@ export function Header({
                 className="flex min-h-[44px] items-center rounded-lg px-3 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/70"
               >
                 3D Stage
+              </button>
+            )}
+            {onOpenTrackOrder && (
+              <button
+                type="button"
+                onClick={() => handleNavClick(onOpenTrackOrder)}
+                className="flex min-h-[44px] items-center rounded-lg px-3 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/70"
+              >
+                {t.nav.trackOrder}
+              </button>
+            )}
+            {onOpenAppRequest && (
+              <button
+                type="button"
+                onClick={() => handleNavClick(onOpenAppRequest)}
+                className="flex min-h-[44px] items-center rounded-lg px-3 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/70"
+              >
+                {t.nav.requestApp}
               </button>
             )}
             <button
@@ -284,7 +352,7 @@ export function Header({
               onClick={() => handleNavClick(onOpenInstallGuide)}
               className="flex min-h-[44px] items-center rounded-lg px-3 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/70"
             >
-              Install Guide
+              {t.hero.howToInstall}
             </button>
             {visibility.showAbout && (
               <button
@@ -295,6 +363,16 @@ export function Header({
                 About Me
               </button>
             )}
+            {pwa && (
+              <PWAInstallButton
+                canInstallPrompt={pwa.canInstallPrompt}
+                isInstalled={pwa.isInstalled}
+                isIOS={pwa.isIOS}
+                language={language}
+                onInstall={pwa.onInstall}
+                variant="menu"
+              />
+            )}
             <a
               href="/admin"
               onClick={(e) => {
@@ -303,8 +381,23 @@ export function Header({
               }}
               className="flex min-h-[44px] items-center rounded-lg px-3 text-sm font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-white"
             >
-              Admin Console
+              {t.nav.adminConsole}
             </a>
+            {onToggleLanguage && (
+              <button
+                type="button"
+                onClick={() => handleNavClick(onToggleLanguage)}
+                className="flex min-h-[44px] items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 text-left text-sm font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-400/15 dark:bg-[#11162a] dark:text-slate-200 dark:hover:bg-slate-800/70"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Globe className="h-4 w-4 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+                  <span>{language === 'en' ? 'বাংলা ভাষা' : 'English'}</span>
+                </span>
+                <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                  {language === 'en' ? 'বাং' : 'EN'}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => handleNavClick(onToggleTheme)}

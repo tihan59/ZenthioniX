@@ -15,6 +15,14 @@ service cloud.firestore {
       return id is string && id.size() == 10 && id.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
     }
 
+    function isValidCouponCode(code) {
+      return code is string && code.size() >= 2 && code.size() <= 24 && code.matches('^[A-Z0-9_-]+$');
+    }
+
+    function isValidTrackingRef(ref) {
+      return ref is string && ref.size() >= 3 && ref.size() <= 24 && ref.matches('^[A-Z0-9_-]+$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -38,6 +46,11 @@ service cloud.firestore {
     function isAdmin() {
       return isBootstrapAdmin() ||
         (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isShopUnlocked() {
+      return exists(/databases/$(database)/documents/config/shopConfig) &&
+        get(/databases/$(database)/documents/config/shopConfig).data.isLocked == false;
     }
 
     function isValidCategory(cat) {
@@ -76,23 +89,26 @@ service cloud.firestore {
     function isSafeAppIconUrl(url) {
       return url is string &&
         url.size() <= 300 &&
+        !url.matches('.*[.][.].*') &&
         (
           url == '' ||
           url.matches('^/(src/assets/images|api/icons|assets)/[a-zA-Z0-9._/-]+$') ||
-          url.matches('^https://[^ ]+$')
+          url.matches('^https://[^\\s"<>]+$')
         );
     }
 
     function isSafeHttpsOrEmpty(url, maxLen) {
       return url is string &&
         url.size() <= maxLen &&
-        (url == '' || url.matches('^https://[^ ]+$'));
+        !url.matches('.*[.][.].*') &&
+        (url == '' || url.matches('^https://[^\\s"<>]+$'));
     }
 
     function isSafeWebUrlOrEmpty(url, maxLen) {
       return url is string &&
         url.size() <= maxLen &&
-        (url == '' || url.matches('^https?://[^ ]+$'));
+        !url.matches('.*[.][.].*') &&
+        (url == '' || url.matches('^https?://[^\\s"<>]+$'));
     }
 
     function isValidAppRelease(data) {
@@ -442,7 +458,7 @@ service cloud.firestore {
         data.about.keys().hasOnly(['heading', 'name', 'avatarUrl', 'bioLines']) &&
         data.about.heading is string && data.about.heading.size() <= 60 &&
         data.about.name is string && data.about.name.size() <= 80 &&
-        data.about.avatarUrl is string && data.about.avatarUrl.size() <= 300 &&
+        isSafeAppIconUrl(data.about.avatarUrl) &&
         data.about.bioLines is list && data.about.bioLines.size() <= 10 &&
         (data.about.bioLines.size() == 0 || data.about.bioLines[0] is string) &&
         data.installGuide is map &&
@@ -461,6 +477,29 @@ service cloud.firestore {
         (data.legal.privacySections.size() == 0 || data.legal.privacySections[0] is map) &&
         data.legal.securitySections is list && data.legal.securitySections.size() <= 15 &&
         (data.legal.securitySections.size() == 0 || data.legal.securitySections[0] is map);
+    }
+
+    function isSafeAnnouncementHref(href) {
+      return href is string &&
+        href.size() <= 240 &&
+        !href.matches('.*[.][.].*') &&
+        (
+          href == '' ||
+          href.matches('^#[a-zA-Z0-9_-]{1,64}$') ||
+          href.matches('^/[a-zA-Z0-9._/?#=-]{0,239}$') ||
+          href.matches('^https?://[^\\s"<>]+$')
+        );
+    }
+
+    function isValidSiteAnnouncement(a) {
+      return a is map &&
+        a.keys().hasAll(['enabled', 'text', 'ctaLabel', 'ctaHref', 'accentColor']) &&
+        a.keys().hasOnly(['enabled', 'text', 'ctaLabel', 'ctaHref', 'accentColor']) &&
+        a.enabled is bool &&
+        a.text is string && a.text.size() <= 180 &&
+        a.ctaLabel is string && a.ctaLabel.size() <= 32 &&
+        isSafeAnnouncementHref(a.ctaHref) &&
+        a.accentColor is string && a.accentColor.size() <= 16 && isValidAccent(a.accentColor);
     }
 
     function isValidSiteContentConfig(data) {
@@ -487,6 +526,7 @@ service cloud.firestore {
         'about',
         'installGuide',
         'legal',
+        'announcement',
         'ownerId',
         'updatedAt'
       ]) &&
@@ -496,6 +536,7 @@ service cloud.firestore {
       isValidSiteCatalog(data.catalog) &&
       isValidSiteServicesSection(data.servicesSection) &&
       isValidSiteMiscSections(data) &&
+      (!('announcement' in data) || isValidSiteAnnouncement(data.announcement)) &&
       data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
       data.updatedAt is timestamp;
     }
@@ -539,19 +580,26 @@ service cloud.firestore {
         'message',
         'status',
         'adminNote',
+        'trackingNote',
+        'couponCode',
         'isPublic',
         'createdAt',
         'updatedAt'
       ]) &&
       data.referenceCode is string && data.referenceCode.size() >= 3 && data.referenceCode.size() <= 24 &&
-      data.kind is string && data.kind.size() <= 16 && data.kind in ['service', 'app_review', 'shop_order', 'shop_review'] &&
+        data.referenceCode.matches('^[a-zA-Z0-9_-]+$') &&
+      data.kind is string && data.kind.size() <= 16 &&
+        data.kind in ['service', 'app_review', 'shop_order', 'shop_review', 'app_request'] &&
       data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
       data.contactMethod is string && data.contactMethod.size() <= 16 && data.contactMethod in ['whatsapp', 'email', 'facebook', 'none'] &&
       data.contactValue is string && data.contactValue.size() <= 160 &&
+      (data.kind in ['app_review', 'shop_review'] || (data.contactMethod != 'none' && data.contactValue.size() >= 3)) &&
       data.serviceId is string && data.serviceId.size() >= 1 && data.serviceId.size() <= 120 &&
+        data.serviceId.matches('^[a-zA-Z0-9:_.-]+$') &&
       data.serviceTitle is string && data.serviceTitle.size() >= 1 && data.serviceTitle.size() <= 120 &&
       data.targetScope is string && data.targetScope.size() <= 200 &&
       data.appId is string && data.appId.size() <= 128 &&
+        (data.appId == '' || data.appId.matches('^[a-zA-Z0-9:_.-]+$')) &&
       data.appName is string && data.appName.size() <= 80 &&
       data.appVersion is string && data.appVersion.size() <= 32 &&
       data.rating is number && data.rating >= 0 && data.rating <= 5 &&
@@ -559,7 +607,10 @@ service cloud.firestore {
       data.message is string && data.message.size() >= 3 && data.message.size() <= 2000 &&
       data.status is string && data.status.size() <= 16 && data.status in ['new', 'in_progress', 'replied', 'closed'] &&
       data.adminNote is string && data.adminNote.size() <= 1000 &&
+      (!('trackingNote' in data) || (data.trackingNote is string && data.trackingNote.size() <= 240)) &&
+      (!('couponCode' in data) || (data.couponCode is string && data.couponCode.size() <= 24)) &&
       data.isPublic is bool &&
+      (data.isPublic == false || data.kind in ['app_review', 'shop_review']) &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
     }
@@ -590,6 +641,7 @@ service cloud.firestore {
         'updatedAt'
       ]) &&
       data.appId is string && data.appId.size() >= 1 && data.appId.size() <= 128 &&
+        data.appId.matches('^[a-zA-Z0-9:_.-]+$') &&
       data.appName is string && data.appName.size() <= 80 &&
       data.appVersion is string && data.appVersion.size() <= 32 &&
       data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 60 &&
@@ -626,6 +678,18 @@ service cloud.firestore {
       data.updatedAt is timestamp;
     }
 
+    function isValidShopSector(s) {
+      return s is map &&
+        s.keys().hasAll(['id', 'name', 'slug', 'sortOrder']) &&
+        s.keys().hasOnly(['id', 'name', 'slug', 'sortOrder']) &&
+        s.id is string && s.id.size() >= 1 && s.id.size() <= 64 &&
+          s.id.matches('^[a-z0-9_-]+$') &&
+        s.name is string && s.name.size() >= 2 && s.name.size() <= 36 &&
+        s.slug is string && s.slug.size() >= 1 && s.slug.size() <= 64 &&
+          s.slug.matches('^[a-z0-9_-]+$') &&
+        s.sortOrder is number && s.sortOrder >= 0 && s.sortOrder <= 1000;
+    }
+
     function isValidShopConfig(data) {
       return data.keys().hasAll([
         'isLocked',
@@ -649,7 +713,7 @@ service cloud.firestore {
       data.lockTitle is string && data.lockTitle.size() >= 2 && data.lockTitle.size() <= 100 &&
       data.lockSubtitle is string && data.lockSubtitle.size() >= 2 && data.lockSubtitle.size() <= 360 &&
       data.sectors is list && data.sectors.size() <= 16 &&
-        (data.sectors.size() == 0 || data.sectors[0] is map) &&
+        (data.sectors.size() == 0 || isValidShopSector(data.sectors[0])) &&
       data.initialized is bool &&
       data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
       data.updatedAt is timestamp;
@@ -678,9 +742,13 @@ service cloud.firestore {
         'sectorId',
         'sectorName',
         'priceText',
+        'compareAtPriceText',
         'specs',
         'description',
         'imageUrl',
+        'galleryImages',
+        'variants',
+        'stockCount',
         'inStock',
         'featured',
         'published',
@@ -692,17 +760,88 @@ service cloud.firestore {
       ]) &&
       data.title is string && data.title.size() >= 2 && data.title.size() <= 80 &&
       data.sectorId is string && data.sectorId.size() >= 1 && data.sectorId.size() <= 64 &&
+        data.sectorId.matches('^[a-z0-9_-]+$') &&
       data.sectorName is string && data.sectorName.size() >= 1 && data.sectorName.size() <= 36 &&
       data.priceText is string && data.priceText.size() >= 1 && data.priceText.size() <= 48 &&
+      (!('compareAtPriceText' in data) || (data.compareAtPriceText is string && data.compareAtPriceText.size() <= 48)) &&
       data.specs is string && data.specs.size() <= 120 &&
       data.description is string && data.description.size() >= 6 && data.description.size() <= 600 &&
       isSafeAppIconUrl(data.imageUrl) &&
+      (!('galleryImages' in data) || (data.galleryImages is list && data.galleryImages.size() <= 5 && (data.galleryImages.size() == 0 || isSafeAppIconUrl(data.galleryImages[0])))) &&
+      (!('variants' in data) || (data.variants is list && data.variants.size() <= 10 && (data.variants.size() == 0 || (data.variants[0] is string && data.variants[0].size() <= 32)))) &&
+      (!('stockCount' in data) || (data.stockCount is number && data.stockCount >= 0 && data.stockCount <= 10000)) &&
       data.inStock is bool &&
       data.featured is bool &&
       data.published is bool &&
       data.accentColor is string && data.accentColor.size() <= 16 && isValidAccent(data.accentColor) &&
       data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000 &&
       data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidShopCoupon(data, codeKey) {
+      return data.keys().hasAll([
+        'code',
+        'discountType',
+        'amount',
+        'minOrderAmount',
+        'active',
+        'label',
+        'usedCount',
+        'ownerId',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'code',
+        'discountType',
+        'amount',
+        'minOrderAmount',
+        'active',
+        'label',
+        'usedCount',
+        'ownerId',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.code is string && data.code == codeKey && isValidCouponCode(data.code) &&
+      data.discountType is string && data.discountType in ['percent', 'fixed'] &&
+      data.amount is number && data.amount > 0 &&
+        ((data.discountType == 'percent' && data.amount <= 90) || (data.discountType == 'fixed' && data.amount <= 500000)) &&
+      data.minOrderAmount is number && data.minOrderAmount >= 0 && data.minOrderAmount <= 1000000 &&
+      data.active is bool &&
+      data.label is string && data.label.size() <= 60 &&
+      data.usedCount is number && data.usedCount >= 0 && data.usedCount <= 10000000 &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidOrderStatusDoc(data, refKey) {
+      return data.keys().hasAll([
+        'referenceCode',
+        'status',
+        'stageLabel',
+        'itemSummary',
+        'trackingNote',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'referenceCode',
+        'status',
+        'stageLabel',
+        'itemSummary',
+        'trackingNote',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.referenceCode is string && data.referenceCode == refKey && isValidTrackingRef(data.referenceCode) &&
+      data.status is string && data.status in ['new', 'in_progress', 'replied', 'closed'] &&
+      data.stageLabel is string && data.stageLabel.size() >= 2 && data.stageLabel.size() <= 60 &&
+      data.itemSummary is string && data.itemSummary.size() >= 2 && data.itemSummary.size() <= 200 &&
+      data.trackingNote is string && data.trackingNote.size() <= 240 &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
     }
@@ -878,73 +1017,151 @@ service cloud.firestore {
     match /config/siteContent {
       allow get: if true;
       allow list: if false;
-      allow create, update: if isVerifiedUser() &&
+      allow create: if isVerifiedUser() &&
         isValidSiteContentConfig(incoming()) &&
         incoming().ownerId == request.auth.uid &&
         incoming().updatedAt == request.time &&
         isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidSiteContentConfig(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'brand',
+          'visibility',
+          'hero',
+          'catalog',
+          'servicesSection',
+          'faq',
+          'about',
+          'installGuide',
+          'legal',
+          'announcement',
+          'ownerId',
+          'updatedAt'
+        ]);
       allow delete: if isVerifiedUser() && isAdmin();
     }
 
     match /config/contact {
       allow get: if true;
       allow list: if false;
-      allow create, update: if isVerifiedUser() &&
+      allow create: if isVerifiedUser() &&
         isValidContactConfig(incoming()) &&
         incoming().ownerId == request.auth.uid &&
         incoming().updatedAt == request.time &&
         isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidContactConfig(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'facebookUrl',
+          'whatsappNumber',
+          'email',
+          'ownerId',
+          'updatedAt'
+        ]);
       allow delete: if isVerifiedUser() && isAdmin();
     }
 
     match /config/stage {
       allow get: if true;
       allow list: if false;
-      allow create, update: if isVerifiedUser() &&
+      allow create: if isVerifiedUser() &&
         isValidStageConfig(incoming()) &&
         incoming().ownerId == request.auth.uid &&
         incoming().updatedAt == request.time &&
         isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidStageConfig(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'appId',
+          'finish',
+          'exploded',
+          'cameraPreset',
+          'ownerId',
+          'updatedAt'
+        ]);
       allow delete: if isVerifiedUser() && isAdmin();
     }
 
     match /config/servicesMeta {
       allow get: if true;
       allow list: if false;
-      allow create, update: if isVerifiedUser() &&
+      allow create: if isVerifiedUser() &&
         isValidServicesMetaConfig(incoming()) &&
         incoming().ownerId == request.auth.uid &&
         incoming().updatedAt == request.time &&
         isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidServicesMetaConfig(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'initialized',
+          'ownerId',
+          'updatedAt'
+        ]);
       allow delete: if isVerifiedUser() && isAdmin();
     }
 
     match /config/guidesMeta {
       allow get: if true;
       allow list: if false;
-      allow create, update: if isVerifiedUser() &&
+      allow create: if isVerifiedUser() &&
         isValidServicesMetaConfig(incoming()) &&
         incoming().ownerId == request.auth.uid &&
         incoming().updatedAt == request.time &&
         isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidServicesMetaConfig(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'initialized',
+          'ownerId',
+          'updatedAt'
+        ]);
       allow delete: if isVerifiedUser() && isAdmin();
     }
 
     match /config/shopConfig {
       allow get: if true;
       allow list: if false;
-      allow create, update: if isVerifiedUser() &&
+      allow create: if isVerifiedUser() &&
         isValidShopConfig(incoming()) &&
         incoming().ownerId == request.auth.uid &&
         incoming().updatedAt == request.time &&
         isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidShopConfig(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'isLocked',
+          'lockTitle',
+          'lockSubtitle',
+          'sectors',
+          'initialized',
+          'ownerId',
+          'updatedAt'
+        ]);
       allow delete: if isVerifiedUser() && isAdmin();
     }
 
-    // ZenthioniX Shop Product Catalog
+    // ZenthioniX Shop Product Catalog (Public reads require both published == true AND unlocked shop)
     match /shopProducts/{productId} {
-      allow get: if isValidId(productId) && ((resource != null && existing().published == true) || isAdmin());
-      allow list: if existing().published == true || isAdmin();
+      allow get: if isValidId(productId) && ((resource != null && existing().published == true && isShopUnlocked()) || isAdmin());
+      allow list: if (existing().published == true && isShopUnlocked()) || isAdmin();
 
       allow create: if isVerifiedUser() &&
         isValidId(productId) &&
@@ -966,9 +1183,13 @@ service cloud.firestore {
           'sectorId',
           'sectorName',
           'priceText',
+          'compareAtPriceText',
           'specs',
           'description',
           'imageUrl',
+          'galleryImages',
+          'variants',
+          'stockCount',
           'inStock',
           'featured',
           'published',
@@ -980,7 +1201,7 @@ service cloud.firestore {
       allow delete: if isVerifiedUser() && isValidId(productId) && isAdmin();
     }
 
-    // Private Admin Inbox (Customer service inquiries + pending app reviews)
+    // Private Admin Inbox (Customer service inquiries, shop orders, and pending reviews)
     match /inquiries/{inquiryId} {
       allow get: if isVerifiedUser() && isValidId(inquiryId) && isAdmin();
       allow list: if isVerifiedUser() && isAdmin();
@@ -996,12 +1217,28 @@ service cloud.firestore {
       allow update: if isVerifiedUser() &&
         isValidId(inquiryId) &&
         isValidInquiry(incoming()) &&
+        incoming().referenceCode == existing().referenceCode &&
+        incoming().kind == existing().kind &&
+        incoming().name == existing().name &&
+        incoming().contactMethod == existing().contactMethod &&
+        incoming().contactValue == existing().contactValue &&
+        incoming().serviceId == existing().serviceId &&
+        incoming().serviceTitle == existing().serviceTitle &&
+        incoming().targetScope == existing().targetScope &&
+        incoming().appId == existing().appId &&
+        incoming().appName == existing().appName &&
+        incoming().appVersion == existing().appVersion &&
+        incoming().rating == existing().rating &&
+        incoming().urgency == existing().urgency &&
+        incoming().message == existing().message &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
+        (incoming().isPublic == false || existing().kind in ['app_review', 'shop_review']) &&
         isAdmin() &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'status',
           'adminNote',
+          'trackingNote',
           'isPublic',
           'updatedAt'
         ]);
@@ -1009,7 +1246,70 @@ service cloud.firestore {
       allow delete: if isVerifiedUser() && isValidId(inquiryId) && isAdmin();
     }
 
-    // PII-Stripped Approved App Reviews
+    // Promo / Coupon Codes (single-code active lookup for visitors, full management for admins)
+    match /coupons/{code} {
+      allow get: if isValidCouponCode(code) && ((resource != null && existing().active == true) || isAdmin());
+      allow list: if isVerifiedUser() && isAdmin();
+
+      allow create: if isVerifiedUser() &&
+        isValidCouponCode(code) &&
+        isValidShopCoupon(incoming(), code) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+
+      allow update: if isVerifiedUser() &&
+        isValidCouponCode(code) &&
+        isValidShopCoupon(incoming(), code) &&
+        incoming().code == existing().code &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'discountType',
+          'amount',
+          'minOrderAmount',
+          'active',
+          'label',
+          'usedCount',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser() && isValidCouponCode(code) && isAdmin();
+    }
+
+    // PII-Stripped Order Tracking Status (single reference lookup only; zero listing; zero PII)
+    match /orderStatus/{refCode} {
+      allow get: if isValidTrackingRef(refCode);
+      allow list: if false;
+
+      allow create: if isValidTrackingRef(refCode) &&
+        isValidOrderStatusDoc(incoming(), refCode) &&
+        incoming().status == 'new' &&
+        incoming().trackingNote == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidTrackingRef(refCode) &&
+        isValidOrderStatusDoc(incoming(), refCode) &&
+        incoming().referenceCode == existing().referenceCode &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'stageLabel',
+          'trackingNote',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser() && isValidTrackingRef(refCode) && isAdmin();
+    }
+
+    // PII-Stripped Approved App & Shop Reviews
     match /reviews/{reviewId} {
       allow get: if isValidId(reviewId) && ((resource != null && existing().approved == true) || isAdmin());
       allow list: if existing().approved == true || isAdmin();
@@ -1025,6 +1325,7 @@ service cloud.firestore {
       allow update: if isVerifiedUser() &&
         isValidId(reviewId) &&
         isValidPublicReview(incoming()) &&
+        incoming().appId == existing().appId &&
         incoming().ownerId == existing().ownerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&

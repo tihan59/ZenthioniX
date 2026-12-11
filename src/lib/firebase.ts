@@ -32,7 +32,10 @@ import { isSafeScreenshotUrl } from '../utils/reviewHelpers';
 import { sanitizeSafetyGuide } from '../utils/guideHelpers';
 import {
   cloneDefaultShopConfig,
+  getOrderStageInfo,
+  normalizeCouponCode,
   sanitizeShopConfig,
+  sanitizeShopCoupon,
   sanitizeShopProduct,
   slugifyShopId,
 } from '../utils/shopHelpers';
@@ -41,11 +44,14 @@ import type {
   AppVersionEntry,
   CyberService,
   DailyDownloadRecord,
+  InquiryKind,
   InquiryStatus,
+  OrderTrackingStatus,
   PublicAppReview,
   SafetyGuide,
   ServiceInquiry,
   ShopConfig,
+  ShopCoupon,
   ShopProduct,
   SiteContactSettings,
   SiteContentSettings,
@@ -955,7 +961,7 @@ export async function saveStage3DSettingsToFirestore(stage: Stage3DSettings): Pr
 export async function submitInquiryToFirestore(entry: {
   id: string;
   referenceCode: string;
-  kind: 'service' | 'app_review' | 'shop_order' | 'shop_review';
+  kind: InquiryKind;
   name: string;
   contactMethod: 'whatsapp' | 'email' | 'facebook' | 'none';
   contactValue: string;
@@ -968,12 +974,15 @@ export async function submitInquiryToFirestore(entry: {
   rating?: number;
   urgency?: 'standard' | 'urgent';
   message: string;
+  couponCode?: string;
 }): Promise<void> {
   const docId = safeDocId(entry.id, 'inq');
   const docPath = `inquiries/${docId}`;
+  const safeRef = entry.referenceCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24) || 'ZX-INQ';
+  const cleanCoupon = entry.couponCode ? normalizeCouponCode(entry.couponCode) : '';
   try {
     await setDoc(doc(db, 'inquiries', docId), {
-      referenceCode: entry.referenceCode.trim().slice(0, 24) || 'ZX-INQ',
+      referenceCode: safeRef,
       kind: entry.kind,
       name: (entry.name.trim() || 'Anonymous User').slice(0, 80),
       contactMethod: entry.contactMethod,
@@ -992,10 +1001,24 @@ export async function submitInquiryToFirestore(entry: {
       message: entry.message.trim().slice(0, 2000),
       status: 'new',
       adminNote: '',
+      ...(cleanCoupon ? { couponCode: cleanCoupon } : {}),
       isPublic: false,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+
+    if (entry.kind === 'shop_order' && safeRef.length >= 3) {
+      const stage = getOrderStageInfo('new');
+      await setDoc(doc(db, 'orderStatus', safeRef), {
+        referenceCode: safeRef,
+        status: 'new',
+        stageLabel: stage.label.slice(0, 60),
+        itemSummary: (entry.serviceTitle.trim() || 'ZenthioniX Shop Order').slice(0, 200),
+        trackingNote: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }).catch(() => undefined);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, docPath);
   }
@@ -1006,23 +1029,23 @@ export async function fetchInquiriesFromFirestore(): Promise<ServiceInquiry[]> {
   if (!user || !isFirebaseAdminUser(user)) return [];
   const path = 'inquiries';
   try {
-    const q = query(collection(db, path), limit(100));
+    const q = query(collection(db, path), limit(150));
     const snap = await getDocs(q);
     const items = snap.docs.map((d) => {
       const data = d.data();
       const now = new Date().toISOString();
       const ratingNum = Number(data.rating ?? 0);
+      const kind: InquiryKind =
+        data.kind === 'app_review' ||
+        data.kind === 'shop_order' ||
+        data.kind === 'shop_review' ||
+        data.kind === 'app_request'
+          ? data.kind
+          : 'service';
       return {
         id: d.id,
         referenceCode: String(data.referenceCode ?? ''),
-        kind:
-          data.kind === 'app_review'
-            ? 'app_review'
-            : data.kind === 'shop_order'
-              ? 'shop_order'
-              : data.kind === 'shop_review'
-                ? 'shop_review'
-                : 'service',
+        kind,
         name: String(data.name ?? ''),
         contactMethod: (data.contactMethod || 'none') as ServiceInquiry['contactMethod'],
         contactValue: String(data.contactValue ?? ''),
@@ -1037,6 +1060,8 @@ export async function fetchInquiriesFromFirestore(): Promise<ServiceInquiry[]> {
         message: String(data.message ?? ''),
         status: (data.status || 'new') as ServiceInquiry['status'],
         adminNote: String(data.adminNote ?? ''),
+        ...(typeof data.trackingNote === 'string' && data.trackingNote ? { trackingNote: data.trackingNote } : {}),
+        ...(typeof data.couponCode === 'string' && data.couponCode ? { couponCode: data.couponCode } : {}),
         isPublic: Boolean(data.isPublic),
         createdAt: toIsoString(data.createdAt, now),
         updatedAt: toIsoString(data.updatedAt, now),
@@ -1050,7 +1075,7 @@ export async function fetchInquiriesFromFirestore(): Promise<ServiceInquiry[]> {
 
 export async function updateInquiryInFirestore(
   item: ServiceInquiry,
-  patch: { status?: InquiryStatus; adminNote?: string; isPublic?: boolean },
+  patch: { status?: InquiryStatus; adminNote?: string; trackingNote?: string; isPublic?: boolean },
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user || !isFirebaseAdminUser(user)) return;
@@ -1059,35 +1084,81 @@ export async function updateInquiryInFirestore(
   const docPath = `inquiries/${docId}`;
   const nextStatus = patch.status ?? item.status;
   const nextAdminNote = (patch.adminNote ?? item.adminNote).slice(0, 1000);
+  const nextTrackingNote = (patch.trackingNote ?? item.trackingNote ?? '').slice(0, 240);
   const nextIsPublic = patch.isPublic ?? Boolean(item.isPublic);
 
   try {
     await updateDoc(doc(db, 'inquiries', docId), {
       status: nextStatus,
       adminNote: nextAdminNote,
+      ...(patch.trackingNote !== undefined || item.trackingNote !== undefined
+        ? { trackingNote: nextTrackingNote }
+        : {}),
       isPublic: nextIsPublic,
       updatedAt: serverTimestamp(),
     });
 
-    if ((item.kind === 'app_review' || item.kind === 'shop_review') && item.appId) {
+    if (item.kind === 'shop_order' && item.referenceCode) {
+      const refKey = item.referenceCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+      if (refKey.length >= 3) {
+        const statusRef = doc(db, 'orderStatus', refKey);
+        const stage = getOrderStageInfo(nextStatus);
+        const existingStatus = await getDoc(statusRef).catch(() => null);
+        if (existingStatus && existingStatus.exists()) {
+          await updateDoc(statusRef, {
+            status: nextStatus,
+            stageLabel: stage.label.slice(0, 60),
+            trackingNote: nextTrackingNote,
+            updatedAt: serverTimestamp(),
+          }).catch(() => undefined);
+        } else {
+          await setDoc(statusRef, {
+            referenceCode: refKey,
+            status: nextStatus,
+            stageLabel: stage.label.slice(0, 60),
+            itemSummary: (item.serviceTitle || 'ZenthioniX Shop Order').slice(0, 200),
+            trackingNote: nextTrackingNote,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }).catch(() => undefined);
+        }
+      }
+    }
+
+    if (
+      patch.isPublic !== undefined &&
+      (item.kind === 'app_review' || item.kind === 'shop_review') &&
+      item.appId
+    ) {
       const reviewRef = doc(db, 'reviews', docId);
       if (nextIsPublic) {
         const ratingNum =
           typeof item.rating === 'number' && item.rating >= 1 && item.rating <= 5
             ? Math.round(item.rating)
             : 0;
-        await setDoc(reviewRef, {
-          appId: item.appId.slice(0, 128),
-          appName: (item.appName || '').slice(0, 80),
-          appVersion: (item.appVersion || '').slice(0, 32),
-          authorName: (item.name.trim() || 'Anonymous User').slice(0, 60),
-          rating: ratingNum,
-          comment: item.message.trim().slice(0, 500),
-          approved: true,
-          ownerId: user.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        const existingReview = await getDoc(reviewRef);
+        if (existingReview.exists()) {
+          await updateDoc(reviewRef, {
+            approved: true,
+            authorName: (item.name.trim() || 'Anonymous User').slice(0, 60),
+            comment: item.message.trim().slice(0, 500),
+            rating: ratingNum,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(reviewRef, {
+            appId: item.appId.slice(0, 128),
+            appName: (item.appName || '').slice(0, 80),
+            appVersion: (item.appVersion || '').slice(0, 32),
+            authorName: (item.name.trim() || 'Anonymous User').slice(0, 60),
+            rating: ratingNum,
+            comment: item.message.trim().slice(0, 500),
+            approved: true,
+            ownerId: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
       } else {
         await deleteDoc(reviewRef).catch(() => undefined);
       }
@@ -1254,9 +1325,13 @@ function docToShopProduct(id: string, data: Record<string, unknown>): ShopProduc
     sectorId: String(data.sectorId ?? 'cloths'),
     sectorName: String(data.sectorName ?? 'Cloths'),
     priceText: String(data.priceText ?? ''),
+    compareAtPriceText: typeof data.compareAtPriceText === 'string' ? data.compareAtPriceText : undefined,
     specs: String(data.specs ?? ''),
     description: String(data.description ?? ''),
     imageUrl: String(data.imageUrl ?? ''),
+    galleryImages: Array.isArray(data.galleryImages) ? (data.galleryImages as string[]) : undefined,
+    variants: Array.isArray(data.variants) ? (data.variants as string[]) : undefined,
+    stockCount: typeof data.stockCount === 'number' ? data.stockCount : undefined,
     inStock: data.inStock !== false,
     featured: Boolean(data.featured),
     published: data.published !== false,
@@ -1286,7 +1361,14 @@ export async function fetchShopProductsFromFirestore(): Promise<{
   const path = 'shopProducts';
   try {
     const metaSnap = await getDoc(doc(db, 'config', 'shopConfig'));
-    const initialized = metaSnap.exists() && metaSnap.data()?.initialized === true;
+    if (!metaSnap.exists()) {
+      return { initialized: false, products: [] };
+    }
+    const metaData = metaSnap.data();
+    const initialized = metaData?.initialized === true;
+    if (metaData?.isLocked !== false) {
+      return { initialized, products: [] };
+    }
     const q = query(collection(db, path), where('published', '==', true), limit(100));
     const snap = await getDocs(q);
     if (snap.empty && !initialized) {
@@ -1421,9 +1503,13 @@ export async function syncShopProductToFirestore(
       sectorId: clean.sectorId,
       sectorName: clean.sectorName,
       priceText: clean.priceText,
+      compareAtPriceText: clean.compareAtPriceText ?? '',
       specs: clean.specs,
       description: clean.description,
       imageUrl: clean.imageUrl,
+      galleryImages: clean.galleryImages ?? [],
+      variants: clean.variants ?? [],
+      ...(clean.stockCount !== undefined ? { stockCount: clean.stockCount } : {}),
       inStock: clean.inStock,
       featured: clean.featured,
       published: clean.published,
@@ -1471,6 +1557,139 @@ export async function removeShopProductFromFirestore(
   try {
     await ensureShopSeededInFirestore(fallbackConfig, remainingProducts);
     await deleteDoc(doc(db, 'shopProducts', docId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, docPath);
+  }
+}
+
+// ---------------- PROMO COUPONS & ORDER TRACKING ----------------
+
+export async function lookupOrderTrackingInFirestore(
+  refCode: string,
+): Promise<OrderTrackingStatus | null> {
+  const cleanRef = refCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+  if (cleanRef.length < 3) return null;
+  const docPath = `orderStatus/${cleanRef}`;
+  try {
+    const snap = await getDoc(doc(db, 'orderStatus', cleanRef));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    const now = new Date().toISOString();
+    const status: InquiryStatus =
+      data.status === 'in_progress' || data.status === 'replied' || data.status === 'closed'
+        ? data.status
+        : 'new';
+    return {
+      referenceCode: String(data.referenceCode ?? cleanRef),
+      status,
+      stageLabel: String(data.stageLabel ?? getOrderStageInfo(status).label),
+      itemSummary: String(data.itemSummary ?? 'Shop Order'),
+      trackingNote: String(data.trackingNote ?? ''),
+      createdAt: toIsoString(data.createdAt, now),
+      updatedAt: toIsoString(data.updatedAt, now),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, docPath);
+  }
+}
+
+export async function validateCouponInFirestore(code: string): Promise<ShopCoupon | null> {
+  const cleanCode = normalizeCouponCode(code);
+  if (cleanCode.length < 2) return null;
+  const docPath = `coupons/${cleanCode}`;
+  try {
+    const snap = await getDoc(doc(db, 'coupons', cleanCode));
+    if (!snap.exists()) return null;
+    const data = snap.data() as Record<string, unknown>;
+    return sanitizeShopCoupon({
+      code: cleanCode,
+      discountType: data.discountType === 'fixed' ? 'fixed' : 'percent',
+      amount: Number(data.amount ?? 0),
+      minOrderAmount: Number(data.minOrderAmount ?? 0),
+      active: data.active === true,
+      label: String(data.label ?? ''),
+      usedCount: Number(data.usedCount ?? 0),
+      createdAt: toIsoString(data.createdAt, new Date().toISOString()),
+      updatedAt: toIsoString(data.updatedAt, new Date().toISOString()),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, docPath);
+  }
+}
+
+export async function fetchAdminCouponsFromFirestore(): Promise<ShopCoupon[]> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return [];
+  const path = 'coupons';
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(50)));
+    return snap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return sanitizeShopCoupon({
+        code: String(data.code ?? d.id),
+        discountType: data.discountType === 'fixed' ? 'fixed' : 'percent',
+        amount: Number(data.amount ?? 0),
+        minOrderAmount: Number(data.minOrderAmount ?? 0),
+        active: data.active !== false,
+        label: String(data.label ?? ''),
+        usedCount: Number(data.usedCount ?? 0),
+        createdAt: toIsoString(data.createdAt, new Date().toISOString()),
+        updatedAt: toIsoString(data.updatedAt, new Date().toISOString()),
+      });
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveCouponToFirestore(
+  coupon: Omit<ShopCoupon, 'usedCount' | 'createdAt' | 'updatedAt'>,
+  isUpdate: boolean,
+  existingUsedCount = 0,
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+  const cleanCode = normalizeCouponCode(coupon.code);
+  if (cleanCode.length < 2) return;
+  const docPath = `coupons/${cleanCode}`;
+  try {
+    if (isUpdate) {
+      await updateDoc(doc(db, 'coupons', cleanCode), {
+        discountType: coupon.discountType,
+        amount: coupon.amount,
+        minOrderAmount: coupon.minOrderAmount,
+        active: coupon.active,
+        label: coupon.label.slice(0, 60),
+        usedCount: Math.max(0, Math.round(existingUsedCount)),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(doc(db, 'coupons', cleanCode), {
+        code: cleanCode,
+        discountType: coupon.discountType,
+        amount: coupon.amount,
+        minOrderAmount: coupon.minOrderAmount,
+        active: coupon.active,
+        label: coupon.label.slice(0, 60),
+        usedCount: Math.max(0, Math.round(existingUsedCount)),
+        ownerId: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, isUpdate ? OperationType.UPDATE : OperationType.CREATE, docPath);
+  }
+}
+
+export async function deleteCouponFromFirestore(code: string): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+  const cleanCode = normalizeCouponCode(code);
+  if (cleanCode.length < 2) return;
+  const docPath = `coupons/${cleanCode}`;
+  try {
+    await deleteDoc(doc(db, 'coupons', cleanCode));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, docPath);
   }

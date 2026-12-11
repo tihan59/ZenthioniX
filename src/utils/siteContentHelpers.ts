@@ -1,8 +1,10 @@
 import { DEFAULT_AVATAR_URL, DEFAULT_SITE_CONTENT } from '../data/defaultSiteContent';
 import type {
+  AccentColor,
   FaqItem,
   InstallStepItem,
   LegalPolicySection,
+  SiteAnnouncement,
   SiteContentSettings,
 } from '../types';
 
@@ -122,6 +124,54 @@ function sanitizeBioLines(raw: unknown, fallback: string[]): string[] {
   return lines;
 }
 
+function isSafeAnnouncementHref(raw: unknown): string {
+  if (typeof raw !== 'string') return '#security-tools';
+  const trimmed = raw.trim().slice(0, 240);
+  if (!trimmed) return '';
+  if (trimmed.startsWith('#') && /^#[a-zA-Z0-9_-]{1,64}$/.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('..')) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return '#security-tools';
+  }
+  return '#security-tools';
+}
+
+function sanitizeAnnouncement(
+  raw: unknown,
+  fallback?: SiteAnnouncement,
+): SiteAnnouncement {
+  const base: SiteAnnouncement = fallback ?? {
+    enabled: false,
+    text: 'New builds and verified gear drop weekly — verify every APK SHA-256 checksum inside App Details or Security Tools.',
+    ctaLabel: 'Open Tools',
+    ctaHref: '#security-tools',
+    accentColor: 'cyan',
+  };
+  const obj = asObj(raw);
+  const accent: AccentColor =
+    obj.accentColor === 'violet' || obj.accentColor === 'orange'
+      ? obj.accentColor
+      : obj.accentColor === 'cyan'
+        ? 'cyan'
+        : base.accentColor;
+  return {
+    enabled: cleanBool(obj.enabled, base.enabled),
+    text: cleanText(obj.text, base.text, 180),
+    ctaLabel: cleanText(obj.ctaLabel, base.ctaLabel, 32, true),
+    ctaHref: obj.ctaHref !== undefined ? isSafeAnnouncementHref(obj.ctaHref) : base.ctaHref,
+    accentColor: accent,
+  };
+}
+
 /**
  * Deeply validates and sanitizes partial or full SiteContentSettings payloads
  * against safe length caps, boolean checks, and URL allowlists.
@@ -234,5 +284,6 @@ export function sanitizeSiteContent(
         'sec',
       ),
     },
+    announcement: sanitizeAnnouncement(root.announcement, base.announcement),
   };
 }

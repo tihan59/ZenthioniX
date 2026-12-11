@@ -7,12 +7,14 @@ import type {
   InquiryContactMethod,
   InquiryStatus,
   InquiryUrgency,
+  OrderTrackingStatus,
   PublicAppReview,
   SafetyGuide,
   SemanticMatch,
   ServiceInquiry,
   ShopCartItem,
   ShopConfig,
+  ShopCoupon,
   ShopProduct,
   SiteContactSettings,
   SiteContentSettings,
@@ -353,7 +355,7 @@ export async function fetchAdminInquiries(
 
 export async function updateAdminInquiry(
   id: string,
-  patch: { status?: InquiryStatus; adminNote?: string; isPublic?: boolean },
+  patch: { status?: InquiryStatus; adminNote?: string; trackingNote?: string; isPublic?: boolean },
   token: string,
 ): Promise<ServiceInquiry> {
   const resp = await fetch(`/api/admin/inquiries/${encodeURIComponent(id)}`, {
@@ -366,6 +368,24 @@ export async function updateAdminInquiry(
   });
   const data = await parseJsonResponse<{ inquiry: ServiceInquiry }>(resp);
   return data.inquiry;
+}
+
+export async function submitAppRequest(payload: {
+  name: string;
+  contactMethod: InquiryContactMethod;
+  contactValue: string;
+  appTitle: string;
+  platformFocus: string;
+  urgency: InquiryUrgency;
+  description: string;
+  companyWebsite?: string;
+}): Promise<{ ok: boolean; id?: string; referenceCode: string; inquiry?: ServiceInquiry; message: string }> {
+  const resp = await fetch('/api/requests', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
 }
 
 export async function deleteAdminInquiry(id: string, token: string): Promise<void> {
@@ -616,6 +636,7 @@ export async function submitShopOrderInquiry(payload: {
   sectorName?: string;
   priceText?: string;
   variantNote?: string;
+  couponCode?: string;
   items?: ShopCartItem[];
   message?: string;
   companyWebsite?: string;
@@ -632,6 +653,72 @@ export async function submitShopOrderInquiry(payload: {
     body: JSON.stringify(payload),
   });
   return parseJsonResponse(resp);
+}
+
+export async function trackShopOrder(refCode: string): Promise<OrderTrackingStatus> {
+  const resp = await fetch(`/api/shop/orders/track/${encodeURIComponent(refCode.trim())}`);
+  const data = await parseJsonResponse<{ tracking: OrderTrackingStatus }>(resp);
+  return data.tracking;
+}
+
+export async function validateShopCoupon(
+  code: string,
+  subtotalAmount?: number,
+): Promise<{ coupon: ShopCoupon; discountAmount?: number; finalTotal?: number }> {
+  const resp = await fetch('/api/shop/coupons/validate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code, ...(subtotalAmount ? { subtotalAmount } : {}) }),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function fetchAdminShopCoupons(token: string): Promise<ShopCoupon[]> {
+  const resp = await fetch('/api/admin/shop/coupons', {
+    headers: authHeaders(token),
+  });
+  const data = await parseJsonResponse<{ coupons: ShopCoupon[] }>(resp);
+  return data.coupons;
+}
+
+export async function createAdminShopCoupon(
+  payload: Omit<ShopCoupon, 'usedCount' | 'createdAt' | 'updatedAt'>,
+  token: string,
+): Promise<{ coupon: ShopCoupon; coupons: ShopCoupon[] }> {
+  const resp = await fetch('/api/admin/shop/coupons', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function updateAdminShopCoupon(
+  code: string,
+  patch: Partial<Omit<ShopCoupon, 'code' | 'usedCount' | 'createdAt' | 'updatedAt'>>,
+  token: string,
+): Promise<{ coupon: ShopCoupon; coupons: ShopCoupon[] }> {
+  const resp = await fetch(`/api/admin/shop/coupons/${encodeURIComponent(code)}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(patch),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function deleteAdminShopCoupon(code: string, token: string): Promise<ShopCoupon[]> {
+  const resp = await fetch(`/api/admin/shop/coupons/${encodeURIComponent(code)}`, {
+    method: 'DELETE',
+    headers: authHeaders(token),
+  });
+  const data = await parseJsonResponse<{ ok: boolean; coupons: ShopCoupon[] }>(resp);
+  return data.coupons;
 }
 
 export async function fetchPublicShopReviews(): Promise<PublicAppReview[]> {

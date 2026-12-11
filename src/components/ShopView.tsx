@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ExternalLink,
   Eye,
+  Heart,
   Lock,
   Loader2,
   MessageSquare,
@@ -15,7 +16,9 @@ import {
   ShoppingBag,
   ShoppingCart,
   Star,
+  Tag,
   Trash2,
+  Truck,
   Unlock,
   X,
 } from 'lucide-react';
@@ -24,10 +27,12 @@ import {
   fetchPublicShopReviews,
   submitShopOrderInquiry,
   submitShopProductReview,
+  validateShopCoupon,
 } from '../lib/api';
 import {
   fetchApprovedShopReviewsFromFirestore,
   submitInquiryToFirestore,
+  validateCouponInFirestore,
 } from '../lib/firebase';
 import type {
   AccentColor,
@@ -35,17 +40,34 @@ import type {
   PublicAppReview,
   ShopCartItem,
   ShopConfig,
+  ShopCoupon,
   ShopProduct,
   SiteContactSettings,
+  SiteLanguage,
 } from '../types';
-import { summarizeReviewRatings, toShopReviewTargetId } from '../utils/reviewHelpers';
+import { getUiText } from '../utils/i18n';
+import {
+  extractShopProductId,
+  filterAndSortReviews,
+  filterReviewsForPublishedShopProducts,
+  getRatingBreakdown,
+  summarizeReviewRatings,
+  toShopReviewTargetId,
+  type RatingStarTier,
+} from '../utils/reviewHelpers';
 import {
   SHOP_CART_STORAGE_KEY,
   addItemToShopCart,
   buildWhatsAppShopCartUrl,
   buildWhatsAppShopOrderUrl,
+  calculateCouponDiscount,
   computeShopCartTotals,
   filterShopProducts,
+  formatCurrencyAmount,
+  getProductGalleryUrls,
+  getShopCartItemKey,
+  normalizeCouponCode,
+  parsePriceNumericValue,
   removeShopCartItem,
   updateShopCartItemNote,
   updateShopCartQuantity,
@@ -58,6 +80,10 @@ interface ShopViewProps {
   isAdmin: boolean;
   brandName: string;
   contactSettings: SiteContactSettings;
+  savedProductIds?: readonly string[];
+  language?: SiteLanguage;
+  onToggleSaveProduct?: (product: ShopProduct) => void;
+  onOpenOrderTracking?: () => void;
   onBackToStore: () => void;
   onOpenAdminShop: () => void;
   onNotify: (msg: string) => void;
@@ -67,6 +93,32 @@ const ACCENT_LINK_CLASS: Record<AccentColor, string> = {
   cyan: 'text-cyan-700 dark:text-cyan-300',
   violet: 'text-violet-700 dark:text-violet-300',
   orange: 'text-orange-700 dark:text-orange-300',
+};
+
+const ACCENT_CARD_CLASS: Record<AccentColor, string> = {
+  cyan: 'zx-shop-card zx-shop-card-cyan hover:border-cyan-500/50 dark:hover:border-cyan-400/45',
+  violet: 'zx-shop-card zx-shop-card-violet hover:border-violet-500/50 dark:hover:border-violet-400/45',
+  orange: 'zx-shop-card zx-shop-card-orange hover:border-orange-500/50 dark:hover:border-orange-400/45',
+};
+
+const ACCENT_GLOW_WASH: Record<AccentColor, string> = {
+  cyan: 'bg-[radial-gradient(560px_circle_at_50%_0%,rgba(6,182,212,0.10),transparent_62%)] dark:bg-[radial-gradient(560px_circle_at_50%_0%,rgba(34,211,238,0.14),transparent_62%)]',
+  violet: 'bg-[radial-gradient(560px_circle_at_50%_0%,rgba(139,92,246,0.10),transparent_62%)] dark:bg-[radial-gradient(560px_circle_at_50%_0%,rgba(139,92,246,0.15),transparent_62%)]',
+  orange: 'bg-[radial-gradient(560px_circle_at_50%_0%,rgba(249,115,22,0.09),transparent_62%)] dark:bg-[radial-gradient(560px_circle_at_50%_0%,rgba(249,115,22,0.14),transparent_62%)]',
+};
+
+const ACCENT_TOP_HAIRLINE: Record<AccentColor, string> = {
+  cyan: 'bg-gradient-to-r from-transparent via-cyan-500/75 to-transparent dark:via-cyan-400/85',
+  violet: 'bg-gradient-to-r from-transparent via-violet-500/75 to-transparent dark:via-violet-400/85',
+  orange: 'bg-gradient-to-r from-transparent via-orange-500/75 to-transparent dark:via-orange-400/85',
+};
+
+const STAR_RATING_LABELS: Record<number, string> = {
+  1: 'Poor',
+  2: 'Fair',
+  3: 'Good',
+  4: 'Very Good',
+  5: 'Excellent',
 };
 
 function getSafeWebUrl(raw: string): string | null {
@@ -96,6 +148,9 @@ function readStoredShopCart(): ShopCartItem[] {
         imageUrl: String(item.imageUrl || ''),
         quantity: Math.max(1, Math.min(20, Math.round(Number(item.quantity) || 1))),
         note: String(item.note || '').slice(0, 80),
+        ...(typeof item.selectedVariant === 'string' && item.selectedVariant.trim()
+          ? { selectedVariant: item.selectedVariant.trim().slice(0, 32) }
+          : {}),
       }))
       .filter((item) => item.productId.length > 0 && item.title.length > 0)
       .slice(0, 20);
@@ -157,6 +212,49 @@ function ProductImageFrame({
   );
 }
 
+function StarRatingStrip({
+  rating,
+  sizeClass = 'h-3.5 w-3.5',
+}: {
+  rating: number;
+  sizeClass?: string;
+}) {
+  const clamped = Math.max(0, Math.min(5, rating));
+  return (
+    <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+      {[1, 2, 3, 4, 5].map((star) => {
+        const diff = clamped - (star - 1);
+        if (diff >= 0.75) {
+          return (
+            <Star
+              key={star}
+              className={`${sizeClass} fill-amber-400 text-amber-400 dark:fill-amber-300 dark:text-amber-300`}
+            />
+          );
+        }
+        if (diff >= 0.25) {
+          return (
+            <span key={star} className={`relative inline-block ${sizeClass}`}>
+              <Star className={`${sizeClass} text-slate-300 dark:text-slate-700`} />
+              <span className="absolute inset-y-0 left-0 w-1/2 overflow-hidden">
+                <Star
+                  className={`${sizeClass} fill-amber-400 text-amber-400 dark:fill-amber-300 dark:text-amber-300`}
+                />
+              </span>
+            </span>
+          );
+        }
+        return (
+          <Star
+            key={star}
+            className={`${sizeClass} text-slate-300 dark:text-slate-700`}
+          />
+        );
+      })}
+    </span>
+  );
+}
+
 export function ShopView({
   config,
   products,
@@ -164,6 +262,10 @@ export function ShopView({
   isAdmin,
   brandName,
   contactSettings,
+  savedProductIds = [],
+  language = 'en',
+  onToggleSaveProduct,
+  onOpenOrderTracking,
   onBackToStore,
   onOpenAdminShop,
   onNotify,
@@ -172,8 +274,18 @@ export function ShopView({
   const [activeSectorId, setActiveSectorId] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedProduct, setSelectedProduct] = useState<ShopProduct | null>(null);
+  const [selectedGalleryIndex, setSelectedGalleryIndex] = useState(0);
+  const [selectedVariant, setSelectedVariant] = useState('');
   const [modalTab, setModalTab] = useState<'order' | 'reviews'>('order');
   const [heroImgFailed, setHeroImgFailed] = useState(false);
+
+  const tShop = getUiText(language).shop;
+
+  // Promo / Coupon code state
+  const [couponCodeInput, setCouponCodeInput] = useState('');
+  const [appliedCoupon, setAppliedCoupon] = useState<ShopCoupon | null>(null);
+  const [couponValidating, setCouponValidating] = useState(false);
+  const [couponError, setCouponError] = useState<string | null>(null);
 
   // Shopping Cart state (persisted in localStorage)
   const [cart, setCart] = useState<ShopCartItem[]>(() => readStoredShopCart());
@@ -214,6 +326,9 @@ export function ShopView({
   const [reviewName, setReviewName] = useState('');
   const [reviewEmail, setReviewEmail] = useState('');
   const [reviewRating, setReviewRating] = useState<number>(5);
+  const [hoverRating, setHoverRating] = useState<number | null>(null);
+  const [reviewStarFilter, setReviewStarFilter] = useState<RatingStarTier | 'all'>('all');
+  const [reviewSort, setReviewSort] = useState<'newest' | 'highest' | 'lowest'>('newest');
   const [reviewComment, setReviewComment] = useState('');
   const [reviewHoneypot, setReviewHoneypot] = useState('');
   const [submittingReview, setSubmittingReview] = useState(false);
@@ -231,7 +346,7 @@ export function ShopView({
 
   // Reset active sector filter if Admin removes that sector
   useEffect(() => {
-    if (activeSectorId === 'all') return;
+    if (activeSectorId === 'all' || activeSectorId === '__saved__') return;
     if (!config.sectors.some((s) => s.id === activeSectorId)) {
       setActiveSectorId('all');
     }
@@ -278,7 +393,10 @@ export function ShopView({
     return () => window.removeEventListener('keydown', onKey);
   }, [selectedProduct, cartOpen]);
 
-  const cartTotals = useMemo(() => computeShopCartTotals(cart), [cart]);
+  const cartTotals = useMemo(
+    () => computeShopCartTotals(cart, appliedCoupon),
+    [cart, appliedCoupon],
+  );
 
   const reviewsByProductId = useMemo(() => {
     const map = new Map<string, PublicAppReview[]>();
@@ -290,13 +408,30 @@ export function ShopView({
     return map;
   }, [shopReviews]);
 
-  const visibleProducts = useMemo(
-    () =>
-      filterShopProducts(products, activeSectorId, searchQuery, {
-        publishedOnly: !isAdmin,
-      }),
-    [products, activeSectorId, searchQuery, isAdmin],
+  const publishedProductById = useMemo(() => {
+    const map = new Map<string, ShopProduct>();
+    for (const product of products) {
+      if (product.published) map.set(product.id, product);
+    }
+    return map;
+  }, [products]);
+
+  const approvedStorefrontReviews = useMemo(
+    () => filterReviewsForPublishedShopProducts(shopReviews, products),
+    [shopReviews, products],
   );
+
+  const visibleProducts = useMemo(() => {
+    if (activeSectorId === '__saved__') {
+      const savedSet = new Set(savedProductIds);
+      return filterShopProducts(products, 'all', searchQuery, {
+        publishedOnly: !isAdmin,
+      }).filter((item) => savedSet.has(item.id));
+    }
+    return filterShopProducts(products, activeSectorId, searchQuery, {
+      publishedOnly: !isAdmin,
+    });
+  }, [products, activeSectorId, searchQuery, isAdmin, savedProductIds]);
 
   const sectorCounts = useMemo(() => {
     const scoped = products.filter((p) => (isAdmin ? true : p.published));
@@ -307,8 +442,69 @@ export function ShopView({
     return counts;
   }, [products, config.sectors, isAdmin]);
 
-  const handleAddToCart = (product: ShopProduct, note = '', openDrawer = false) => {
-    setCart((prev) => addItemToShopCart(prev, product, 1, note));
+  const handleApplyCoupon = async (subtotalAmount?: number) => {
+    const clean = normalizeCouponCode(couponCodeInput);
+    if (!clean) {
+      setCouponError('Enter a promo code first.');
+      return;
+    }
+    setCouponError(null);
+    setCouponValidating(true);
+    try {
+      let matchedCoupon: ShopCoupon | null = null;
+      let serverReason = '';
+      try {
+        const res = await validateShopCoupon(clean, subtotalAmount);
+        if (res.coupon) {
+          matchedCoupon = res.coupon;
+        }
+      } catch (apiErr) {
+        serverReason = apiErr instanceof Error ? apiErr.message : '';
+        const fsCoupon = await validateCouponInFirestore(clean).catch(() => null);
+        if (fsCoupon) {
+          matchedCoupon = fsCoupon;
+        }
+      }
+
+      if (!matchedCoupon) {
+        setCouponError(serverReason || 'Promo code not found or expired.');
+        setAppliedCoupon(null);
+        return;
+      }
+
+      if (typeof subtotalAmount === 'number') {
+        const check = calculateCouponDiscount(subtotalAmount, matchedCoupon);
+        if (!check.valid) {
+          setCouponError(check.reason || 'Coupon does not apply to this order.');
+          setAppliedCoupon(null);
+          return;
+        }
+      }
+
+      setAppliedCoupon(matchedCoupon);
+      setCouponCodeInput(matchedCoupon.code);
+      onNotify(`Promo code ${matchedCoupon.code} applied!`);
+    } catch (err) {
+      setCouponError(err instanceof Error ? err.message : 'Unable to validate promo code.');
+    } finally {
+      setCouponValidating(false);
+    }
+  };
+
+  const handleClearCoupon = () => {
+    setAppliedCoupon(null);
+    setCouponCodeInput('');
+    setCouponError(null);
+  };
+
+  const handleAddToCart = (
+    product: ShopProduct,
+    note = '',
+    openDrawer = false,
+    variant = '',
+  ) => {
+    const fallbackVariant = variant || product.variants?.[0] || '';
+    setCart((prev) => addItemToShopCart(prev, product, 1, note, fallbackVariant));
     setCartReceipt(null);
     onNotify(`Added "${product.title}" to cart.`);
     if (openDrawer) {
@@ -318,6 +514,8 @@ export function ShopView({
 
   const openOrderModal = (product: ShopProduct, initialTab: 'order' | 'reviews' = 'order') => {
     setSelectedProduct(product);
+    setSelectedGalleryIndex(0);
+    setSelectedVariant(product.variants?.[0] || '');
     setModalTab(initialTab);
     setOrderError(null);
     setOrderReceipt(null);
@@ -325,6 +523,24 @@ export function ShopView({
     setOrderMessage('');
     setReviewError(null);
     setReviewSubmittedRef(null);
+    setHoverRating(null);
+    setReviewStarFilter('all');
+    setReviewSort('newest');
+  };
+
+  const syncInquiryBestEffort = async (
+    payload: Parameters<typeof submitInquiryToFirestore>[0],
+  ): Promise<void> => {
+    try {
+      await Promise.race([
+        submitInquiryToFirestore(payload),
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 3500);
+        }),
+      ]);
+    } catch {
+      // Express persistence already succeeded; avoid blocking checkout on cloud sync errors
+    }
   };
 
   const handleSubmitOrderInquiry = async (e: React.FormEvent) => {
@@ -347,6 +563,7 @@ export function ShopView({
 
     setSubmittingOrder(true);
     try {
+      const combinedVariantNote = [selectedVariant, variantNote.trim()].filter(Boolean).join(' · ');
       const res = await submitShopOrderInquiry({
         name: orderName,
         contactMethod,
@@ -356,13 +573,14 @@ export function ShopView({
         productTitle: selectedProduct.title,
         sectorName: selectedProduct.sectorName,
         priceText: selectedProduct.priceText,
-        variantNote,
+        variantNote: combinedVariantNote,
+        couponCode: appliedCoupon?.code,
         message: orderMessage,
         companyWebsite: honeypot,
       });
 
       if (res.inquiry) {
-        await submitInquiryToFirestore({
+        await syncInquiryBestEffort({
           id: res.inquiry.id,
           referenceCode: res.inquiry.referenceCode,
           kind: 'shop_order',
@@ -372,9 +590,10 @@ export function ShopView({
           serviceId: res.inquiry.serviceId,
           serviceTitle: res.inquiry.serviceTitle,
           targetScope: res.inquiry.targetScope,
+          couponCode: res.inquiry.couponCode,
           urgency: 'standard',
           message: res.inquiry.message,
-        }).catch(() => undefined);
+        });
       }
 
       setOrderReceipt({
@@ -386,6 +605,8 @@ export function ShopView({
       setOrderLocation('');
       setVariantNote('');
       setOrderMessage('');
+      setAppliedCoupon(null);
+      setCouponCodeInput('');
       onNotify(`Order ${res.referenceCode} sent to Admin Inbox.`);
     } catch (err) {
       setOrderError(err instanceof Error ? err.message : 'Unable to submit order.');
@@ -423,12 +644,13 @@ export function ShopView({
         contactValue: cartPhone,
         location: cartLocation,
         items: cart,
+        couponCode: appliedCoupon?.code,
         message: cartNote,
         companyWebsite: cartHoneypot,
       });
 
       if (res.inquiry) {
-        await submitInquiryToFirestore({
+        await syncInquiryBestEffort({
           id: res.inquiry.id,
           referenceCode: res.inquiry.referenceCode,
           kind: 'shop_order',
@@ -438,9 +660,10 @@ export function ShopView({
           serviceId: res.inquiry.serviceId,
           serviceTitle: res.inquiry.serviceTitle,
           targetScope: res.inquiry.targetScope,
+          couponCode: res.inquiry.couponCode,
           urgency: 'standard',
           message: res.inquiry.message,
-        }).catch(() => undefined);
+        });
       }
 
       setCartReceipt({
@@ -455,6 +678,8 @@ export function ShopView({
       setCartPhone('');
       setCartLocation('');
       setCartNote('');
+      setAppliedCoupon(null);
+      setCouponCodeInput('');
       onNotify(`Website order ${res.referenceCode} submitted!`);
     } catch (err) {
       setCartError(err instanceof Error ? err.message : 'Unable to place order.');
@@ -486,7 +711,7 @@ export function ShopView({
       });
 
       if (res.inquiry) {
-        await submitInquiryToFirestore({
+        await syncInquiryBestEffort({
           id: res.inquiry.id,
           referenceCode: res.inquiry.referenceCode,
           kind: 'shop_review',
@@ -502,7 +727,7 @@ export function ShopView({
           rating: res.inquiry.rating,
           urgency: 'standard',
           message: res.inquiry.message,
-        }).catch(() => undefined);
+        });
       }
 
       setReviewSubmittedRef(res.referenceCode);
@@ -623,21 +848,45 @@ export function ShopView({
   }
 
   // Unlocked Storefront View (or Admin Preview Mode)
+  const combinedProductWhatsAppNote = [selectedVariant, variantNote.trim()].filter(Boolean).join(' · ');
   const whatsappProductHref = selectedProduct
-    ? buildWhatsAppShopOrderUrl(contactSettings.whatsappNumber, selectedProduct, variantNote)
+    ? buildWhatsAppShopOrderUrl(
+        contactSettings.whatsappNumber,
+        selectedProduct,
+        combinedProductWhatsAppNote,
+      )
     : null;
-  const whatsappCartHref = buildWhatsAppShopCartUrl(contactSettings.whatsappNumber, cart, {
-    name: cartName,
-    phone: cartPhone,
-    location: cartLocation,
-    note: cartNote,
-  });
+  const whatsappCartHref = buildWhatsAppShopCartUrl(
+    contactSettings.whatsappNumber,
+    cart,
+    {
+      name: cartName,
+      phone: cartPhone,
+      location: cartLocation,
+      note: cartNote,
+    },
+    appliedCoupon,
+  );
   const facebookHref = getSafeWebUrl(contactSettings.facebookUrl);
+
+  const selectedProductGallery = selectedProduct ? getProductGalleryUrls(selectedProduct) : [];
+  const activeModalImageUrl =
+    selectedProductGallery[selectedGalleryIndex] ?? selectedProduct?.imageUrl ?? '';
+  const selectedParsedPrice = selectedProduct ? parsePriceNumericValue(selectedProduct.priceText) : null;
+  const singleOrderCouponCalc =
+    selectedParsedPrice && appliedCoupon
+      ? calculateCouponDiscount(selectedParsedPrice.amount, appliedCoupon)
+      : null;
 
   const selectedProductReviews = selectedProduct
     ? reviewsByProductId.get(toShopReviewTargetId(selectedProduct.id)) || []
     : [];
   const selectedReviewSummary = summarizeReviewRatings(selectedProductReviews);
+  const selectedRatingBreakdown = getRatingBreakdown(selectedProductReviews);
+  const filteredModalReviews = filterAndSortReviews(selectedProductReviews, {
+    starFilter: reviewStarFilter,
+    sortBy: reviewSort,
+  });
 
   return (
     <main data-testid="shop-storefront" className="flex-1 bg-[#f8fafc] dark:bg-[#070913]">
@@ -702,10 +951,21 @@ export function ShopView({
               >
                 <ShoppingCart className="h-4 w-4 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
                 <span>
-                  Cart ({cartTotals.totalItems})
-                  {cartTotals.subtotalLabel ? ` · ${cartTotals.subtotalLabel}` : ''}
+                  {tShop.cartBtn} ({cartTotals.totalItems})
+                  {cartTotals.finalTotalLabel ? ` · ${cartTotals.finalTotalLabel}` : ''}
                 </span>
               </button>
+              {onOpenOrderTracking && (
+                <button
+                  type="button"
+                  data-testid="shop-hero-track-button"
+                  onClick={onOpenOrderTracking}
+                  className="inline-flex min-h-[42px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 transition-colors hover:border-cyan-500/45 hover:text-cyan-800 whitespace-nowrap cursor-pointer dark:border-slate-400/20 dark:bg-[#0d1225] dark:text-slate-200 dark:hover:border-cyan-400/45"
+                >
+                  <Truck className="h-4 w-4 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+                  <span>{tShop.trackOrderBtn}</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -833,6 +1093,25 @@ export function ShopView({
               {sector.name} ({sectorCounts[sector.id] ?? 0})
             </button>
           ))}
+          {onToggleSaveProduct && (
+            <button
+              type="button"
+              role="tab"
+              data-testid="shop-tab-saved"
+              aria-selected={activeSectorId === '__saved__'}
+              onClick={() => setActiveSectorId('__saved__')}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeSectorId === '__saved__'
+                  ? 'bg-white text-rose-700 shadow-xs dark:bg-[#1a2240] dark:text-rose-300 dark:shadow-none'
+                  : 'text-slate-600 hover:text-slate-950 dark:text-slate-300 dark:hover:text-white'
+              }`}
+            >
+              <Heart className="h-3.5 w-3.5 text-rose-500" aria-hidden="true" />
+              <span>
+                {tShop.savedBtn} ({savedProductIds.length})
+              </span>
+            </button>
+          )}
         </div>
 
         {/* Product Grid */}
@@ -875,24 +1154,61 @@ export function ShopView({
             {visibleProducts.map((product) => {
               const pReviews = reviewsByProductId.get(toShopReviewTargetId(product.id)) || [];
               const pSummary = summarizeReviewRatings(pReviews);
-              const inCartItem = cart.find((c) => c.productId === product.id);
+              const inCartCount = cart
+                .filter((c) => c.productId === product.id)
+                .reduce((acc, c) => acc + c.quantity, 0);
+              const isProductSaved = savedProductIds.includes(product.id);
+              const galleryCount = getProductGalleryUrls(product).length;
 
               return (
                 <article
                   key={product.id}
                   data-testid={`shop-card-${product.id}`}
-                  className="group flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white transition-transform duration-150 hover:-translate-y-0.5 hover:shadow-md dark:border-slate-400/14 dark:bg-[#0d1225] dark:hover:border-cyan-400/35 dark:hover:shadow-none"
+                  className={`group relative flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-400/14 dark:bg-[#0d1225] ${ACCENT_CARD_CLASS[product.accentColor]}`}
                 >
+                  {/* Accent-matched subtle ambient hover glow wash + top shimmer (pointer-events-none) */}
+                  <div
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute inset-0 rounded-xl opacity-0 transition-opacity duration-300 group-hover:opacity-100 motion-reduce:hidden ${ACCENT_GLOW_WASH[product.accentColor]}`}
+                  />
+                  <div
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute inset-x-0 top-0 z-10 h-px opacity-0 transition-opacity duration-300 group-hover:opacity-100 motion-reduce:hidden ${ACCENT_TOP_HAIRLINE[product.accentColor]}`}
+                  />
+
                   <div className="relative aspect-[4/3] w-full overflow-hidden border-b border-slate-200/80 bg-slate-100 dark:border-slate-400/12 dark:bg-[#11162a]">
-                    <ProductImageFrame
-                      src={product.imageUrl}
-                      alt={product.title}
-                      sectorName={product.sectorName}
-                      className="transition-transform duration-200 group-hover:scale-[1.02]"
-                    />
+                    <button
+                      type="button"
+                      onClick={() => openOrderModal(product, 'order')}
+                      aria-label={`View ${product.title} details`}
+                      className="block h-full w-full text-left cursor-pointer"
+                    >
+                      <ProductImageFrame
+                        src={product.imageUrl}
+                        alt={product.title}
+                        sectorName={product.sectorName}
+                        className="transition-transform duration-300 ease-out group-hover:scale-[1.045] motion-reduce:transition-none motion-reduce:group-hover:scale-100"
+                      />
+                    </button>
+                    {onToggleSaveProduct && (
+                      <button
+                        type="button"
+                        data-testid={`save-shop-${product.id}`}
+                        onClick={() => onToggleSaveProduct(product)}
+                        aria-pressed={isProductSaved}
+                        aria-label={isProductSaved ? `Remove ${product.title} from saved` : `Save ${product.title}`}
+                        className={`absolute right-3 top-3 z-20 inline-flex h-9 w-9 items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+                          isProductSaved
+                            ? 'border-rose-400/70 bg-rose-50/95 text-rose-600 dark:border-rose-400/50 dark:bg-[#1d1120]/95 dark:text-rose-300'
+                            : 'border-slate-200/90 bg-white/90 text-slate-600 hover:text-rose-600 dark:border-slate-400/25 dark:bg-[#0d1225]/90 dark:text-slate-300 dark:hover:text-rose-300'
+                        }`}
+                      >
+                        <Heart className={`h-4 w-4 ${isProductSaved ? 'fill-current' : ''}`} aria-hidden="true" />
+                      </button>
+                    )}
                   </div>
 
-                  <div className="flex flex-1 flex-col p-5">
+                  <div className="relative z-10 flex flex-1 flex-col p-5">
                     <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                       <span className={`font-medium ${ACCENT_LINK_CLASS[product.accentColor]}`}>
                         {product.sectorName}
@@ -905,23 +1221,22 @@ export function ShopView({
                             : 'text-orange-700 dark:text-orange-300'
                         }
                       >
-                        {product.inStock ? 'In Stock' : 'Out of Stock'}
+                        {product.inStock
+                          ? typeof product.stockCount === 'number' && product.stockCount > 0
+                            ? `${product.stockCount} ${tShop.stockRemaining}`
+                            : tShop.inStock
+                          : tShop.outOfStock}
                       </span>
-                      {pSummary.totalCount > 0 && (
+                      {(product.variants?.length ?? 0) > 0 && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <button
-                            type="button"
-                            onClick={() => openOrderModal(product, 'reviews')}
-                            className="inline-flex items-center gap-1 font-mono text-[11px] tabular-nums text-amber-600 hover:underline cursor-pointer dark:text-amber-300"
-                          >
-                            <Star className="h-3 w-3 fill-amber-400 text-amber-400" aria-hidden="true" />
-                            <span>
-                              {pSummary.averageRating !== null
-                                ? `${pSummary.averageRating.toFixed(1)} (${pSummary.totalCount})`
-                                : `${pSummary.totalCount} reviews`}
-                            </span>
-                          </button>
+                          <span>{product.variants!.length} options</span>
+                        </>
+                      )}
+                      {galleryCount > 1 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>{galleryCount} photos</span>
                         </>
                       )}
                       {!product.published && isAdmin && (
@@ -933,7 +1248,13 @@ export function ShopView({
                     </div>
 
                     <h3 className="mt-2 font-display text-base font-semibold leading-snug text-slate-900 dark:text-slate-50">
-                      {product.title}
+                      <button
+                        type="button"
+                        onClick={() => openOrderModal(product, 'order')}
+                        className="text-left transition-colors hover:text-cyan-700 cursor-pointer dark:hover:text-cyan-300"
+                      >
+                        {product.title}
+                      </button>
                     </h3>
 
                     {product.specs && (
@@ -942,21 +1263,64 @@ export function ShopView({
                       </p>
                     )}
 
+                    {/* 5-Star Customer Rating Summary Strip */}
+                    <div className="mt-2">
+                      <button
+                        type="button"
+                        data-testid={`shop-card-rating-${product.id}`}
+                        onClick={() => openOrderModal(product, 'reviews')}
+                        aria-label={
+                          pSummary.averageRating !== null
+                            ? `${product.title} rated ${pSummary.averageRating.toFixed(1)} out of 5 from ${pSummary.totalCount} approved reviews. View reviews.`
+                            : `No approved reviews yet for ${product.title}. Be the first to review.`
+                        }
+                        className="group/rating inline-flex items-center gap-1.5 text-xs cursor-pointer"
+                      >
+                        <StarRatingStrip
+                          rating={pSummary.averageRating ?? 0}
+                          sizeClass="h-3.5 w-3.5"
+                        />
+                        {pSummary.averageRating !== null ? (
+                          <>
+                            <span className="font-mono font-semibold tabular-nums text-slate-800 group-hover/rating:text-cyan-700 dark:text-slate-100 dark:group-hover/rating:text-cyan-300">
+                              {pSummary.averageRating.toFixed(1)}
+                            </span>
+                            <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                              ({pSummary.totalCount})
+                            </span>
+                          </>
+                        ) : (
+                          <span className="text-[11px] text-slate-500 transition-colors group-hover/rating:text-cyan-700 dark:text-slate-400 dark:group-hover/rating:text-cyan-300">
+                            No reviews yet · Rate
+                          </span>
+                        )}
+                      </button>
+                    </div>
+
                     <p className="mb-4 mt-2.5 line-clamp-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
                       {product.description}
                     </p>
 
                     <div className="mt-auto border-t border-slate-100 pt-4 dark:border-slate-400/10">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-base font-semibold tabular-nums text-slate-900 dark:text-slate-50">
-                          {product.priceText}
-                        </span>
+                        <div className="flex items-baseline gap-2">
+                          <span className="font-mono text-base font-semibold tabular-nums text-slate-900 dark:text-slate-50">
+                            {product.priceText}
+                          </span>
+                          {product.compareAtPriceText && (
+                            <span className="font-mono text-xs tabular-nums text-slate-400 line-through">
+                              {product.compareAtPriceText}
+                            </span>
+                          )}
+                        </div>
                         <button
                           type="button"
                           onClick={() => openOrderModal(product, 'reviews')}
                           className="text-xs font-medium text-slate-500 hover:text-cyan-700 cursor-pointer dark:text-slate-400 dark:hover:text-cyan-300"
                         >
-                          Reviews ({pSummary.totalCount})
+                          {pSummary.totalCount > 0
+                            ? `${pSummary.totalCount} ${pSummary.totalCount === 1 ? 'Review' : 'Reviews'}`
+                            : 'Write Review'}
                         </button>
                       </div>
 
@@ -970,7 +1334,7 @@ export function ShopView({
                         >
                           <ShoppingCart className="h-3.5 w-3.5" aria-hidden="true" />
                           <span>
-                            {inCartItem ? `Add More (${inCartItem.quantity})` : 'Add to Cart'}
+                            {inCartCount > 0 ? `Add More (${inCartCount})` : tShop.addToCart}
                           </span>
                         </button>
                         <button
@@ -978,7 +1342,7 @@ export function ShopView({
                           onClick={() => openOrderModal(product, 'order')}
                           className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-cyan-600 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-cyan-700 whitespace-nowrap cursor-pointer dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300"
                         >
-                          <span>Order Now</span>
+                          <span>{tShop.orderNow}</span>
                         </button>
                       </div>
                     </div>
@@ -989,6 +1353,87 @@ export function ShopView({
           </div>
         )}
       </section>
+
+      {/* Verified Customer Reviews Showcase for Approved Shop Products */}
+      {approvedStorefrontReviews.length > 0 && (
+        <section
+          data-testid="shop-approved-reviews-section"
+          aria-labelledby="shop-approved-reviews-heading"
+          className="border-t border-slate-200 bg-white/70 dark:border-slate-400/12 dark:bg-[#090d1b]/65"
+        >
+          <div className="mx-auto max-w-[1280px] px-5 py-12 sm:px-8">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+              <div>
+                <p className="text-xs font-semibold text-cyan-700 dark:text-cyan-300">
+                  Verified Customer Feedback
+                </p>
+                <h2
+                  id="shop-approved-reviews-heading"
+                  className="mt-1 font-display text-xl font-bold tracking-tight text-slate-900 sm:text-2xl dark:text-slate-50"
+                >
+                  Approved Reviews on Live Products
+                </h2>
+              </div>
+              <p className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                {approvedStorefrontReviews.length} approved{' '}
+                {approvedStorefrontReviews.length === 1 ? 'review' : 'reviews'}
+              </p>
+            </div>
+
+            <div className="mt-6 grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
+              {approvedStorefrontReviews.slice(0, 6).map((rev) => {
+                const productId = extractShopProductId(rev.appId);
+                const matchedProduct = publishedProductById.get(productId);
+                if (!matchedProduct) return null;
+
+                return (
+                  <article
+                    key={rev.id}
+                    className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 transition-colors hover:border-cyan-500/40 dark:border-slate-400/14 dark:bg-[#0d1225] dark:hover:border-cyan-400/35"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        {typeof rev.rating === 'number' ? (
+                          <div className="flex items-center gap-1.5">
+                            <StarRatingStrip rating={rev.rating} sizeClass="h-3.5 w-3.5" />
+                            <span className="font-mono text-xs font-semibold tabular-nums text-slate-800 dark:text-slate-100">
+                              {rev.rating.toFixed(1)}
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="text-xs text-slate-500 dark:text-slate-400">
+                            Customer Feedback
+                          </span>
+                        )}
+                        <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                          {formatReviewDate(rev.createdAt)}
+                        </span>
+                      </div>
+
+                      <p className="mt-3 line-clamp-3 text-xs leading-relaxed text-slate-700 dark:text-slate-200">
+                        &ldquo;{rev.comment}&rdquo;
+                      </p>
+                    </div>
+
+                    <div className="mt-4 flex items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs dark:border-slate-400/10">
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        {rev.authorName}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => openOrderModal(matchedProduct, 'reviews')}
+                        className="truncate font-medium text-cyan-700 hover:underline cursor-pointer dark:text-cyan-300"
+                      >
+                        {matchedProduct.title}
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Slide-Over Shopping Cart & Website Checkout Drawer */}
       {cartOpen && (
@@ -1100,7 +1545,7 @@ export function ShopView({
                   {/* Cart Item List */}
                   <div className="divide-y divide-slate-200 rounded-xl border border-slate-200 dark:divide-slate-400/12 dark:border-slate-400/16">
                     {cart.map((item) => (
-                      <div key={item.productId} className="p-3.5">
+                      <div key={getShopCartItemKey(item)} className="p-3.5">
                         <div className="flex gap-3">
                           <div className="h-14 w-16 shrink-0 overflow-hidden rounded-lg border border-slate-200 bg-slate-100 dark:border-slate-400/16 dark:bg-[#11162a]">
                             <ProductImageFrame
@@ -1118,11 +1563,18 @@ export function ShopView({
                                 <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                                   {item.title}
                                 </p>
+                                {item.selectedVariant && (
+                                  <p className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                    Option: {item.selectedVariant}
+                                  </p>
+                                )}
                               </div>
                               <button
                                 type="button"
                                 onClick={() =>
-                                  setCart((prev) => removeShopCartItem(prev, item.productId))
+                                  setCart((prev) =>
+                                    removeShopCartItem(prev, item.productId, item.selectedVariant),
+                                  )
                                 }
                                 aria-label={`Remove ${item.title} from cart`}
                                 className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 hover:bg-orange-50 hover:text-orange-700 cursor-pointer dark:hover:bg-orange-500/12 dark:hover:text-orange-300"
@@ -1141,7 +1593,12 @@ export function ShopView({
                                   aria-label={`Decrease quantity of ${item.title}`}
                                   onClick={() =>
                                     setCart((prev) =>
-                                      updateShopCartQuantity(prev, item.productId, item.quantity - 1),
+                                      updateShopCartQuantity(
+                                        prev,
+                                        item.productId,
+                                        item.quantity - 1,
+                                        item.selectedVariant,
+                                      ),
                                     )
                                   }
                                   className="inline-flex h-7 w-7 items-center justify-center text-slate-600 hover:text-slate-950 cursor-pointer dark:text-slate-300"
@@ -1156,7 +1613,12 @@ export function ShopView({
                                   aria-label={`Increase quantity of ${item.title}`}
                                   onClick={() =>
                                     setCart((prev) =>
-                                      updateShopCartQuantity(prev, item.productId, item.quantity + 1),
+                                      updateShopCartQuantity(
+                                        prev,
+                                        item.productId,
+                                        item.quantity + 1,
+                                        item.selectedVariant,
+                                      ),
                                     )
                                   }
                                   className="inline-flex h-7 w-7 items-center justify-center text-slate-600 hover:text-slate-950 cursor-pointer dark:text-slate-300"
@@ -1172,11 +1634,16 @@ export function ShopView({
                               maxLength={80}
                               onChange={(e) =>
                                 setCart((prev) =>
-                                  updateShopCartItemNote(prev, item.productId, e.target.value),
+                                  updateShopCartItemNote(
+                                    prev,
+                                    item.productId,
+                                    e.target.value,
+                                    item.selectedVariant,
+                                  ),
                                 )
                               }
-                              placeholder="Optional size/color note (e.g., Size L)"
-                              aria-label={`Variant note for ${item.title}`}
+                              placeholder="Optional note (e.g., color/gift wrap)"
+                              aria-label={`Note for ${item.title}`}
                               className="mt-2 w-full rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] text-slate-800 placeholder:text-slate-400 focus:border-cyan-500 dark:border-slate-400/16 dark:bg-[#090d1b] dark:text-slate-200"
                             />
                           </div>
@@ -1185,15 +1652,86 @@ export function ShopView({
                     ))}
                   </div>
 
-                  {/* Subtotal Summary */}
-                  <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs dark:border-slate-400/14 dark:bg-[#090d1b]">
-                    <span className="font-medium text-slate-600 dark:text-slate-300">
-                      Estimated Total ({cartTotals.totalItems}{' '}
-                      {cartTotals.totalItems === 1 ? 'item' : 'items'})
-                    </span>
-                    <span className="font-mono text-sm font-bold tabular-nums text-slate-900 dark:text-slate-50">
-                      {cartTotals.subtotalLabel ?? 'Custom price per item'}
-                    </span>
+                  {/* Promo / Coupon Code Box */}
+                  <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs dark:border-slate-400/14 dark:bg-[#090d1b]">
+                    <div className="flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-300">
+                      <Tag className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+                      <span>Promo Code</span>
+                    </div>
+                    {appliedCoupon ? (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-50/80 px-3 py-2 dark:border-emerald-400/30 dark:bg-emerald-500/10">
+                        <div>
+                          <span className="font-mono font-bold text-emerald-700 dark:text-emerald-300">
+                            {appliedCoupon.code}
+                          </span>
+                          <span className="ml-2 text-[11px] text-emerald-800 dark:text-emerald-200">
+                            {appliedCoupon.label}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleClearCoupon}
+                          className="text-[11px] font-semibold text-slate-600 hover:text-orange-700 cursor-pointer dark:text-slate-300 dark:hover:text-orange-300"
+                        >
+                          {tShop.removePromo}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          value={couponCodeInput}
+                          onChange={(e) => setCouponCodeInput(e.target.value.toUpperCase())}
+                          placeholder={tShop.promoCodePlaceholder}
+                          aria-label="Promo code"
+                          className="min-h-[36px] flex-1 rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs uppercase text-slate-900 placeholder:normal-case placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+                        />
+                        <button
+                          type="button"
+                          disabled={couponValidating}
+                          onClick={() =>
+                            void handleApplyCoupon(cartTotals.subtotalNumeric ?? undefined)
+                          }
+                          className="min-h-[36px] shrink-0 rounded-lg border border-cyan-600/35 bg-cyan-50 px-3 text-xs font-semibold text-cyan-800 hover:bg-cyan-100 disabled:opacity-50 cursor-pointer dark:border-cyan-400/35 dark:bg-cyan-400/12 dark:text-cyan-200"
+                        >
+                          {couponValidating ? '…' : tShop.applyPromo}
+                        </button>
+                      </div>
+                    )}
+                    {(couponError || cartTotals.couponError) && (
+                      <p className="text-[11px] text-orange-700 dark:text-orange-300">
+                        {couponError || cartTotals.couponError}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Subtotal + Discount Summary */}
+                  <div className="space-y-1.5 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs dark:border-slate-400/14 dark:bg-[#090d1b]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-600 dark:text-slate-300">
+                        Subtotal ({cartTotals.totalItems}{' '}
+                        {cartTotals.totalItems === 1 ? 'item' : 'items'})
+                      </span>
+                      <span className="font-mono font-semibold tabular-nums text-slate-800 dark:text-slate-200">
+                        {cartTotals.subtotalLabel ?? 'Custom price per item'}
+                      </span>
+                    </div>
+                    {cartTotals.discountLabel && (
+                      <div className="flex items-center justify-between text-emerald-700 dark:text-emerald-300">
+                        <span>Promo Discount ({appliedCoupon?.code})</span>
+                        <span className="font-mono font-semibold tabular-nums">
+                          {cartTotals.discountLabel}
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between border-t border-slate-200 pt-1.5 dark:border-slate-400/12">
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        Estimated Total
+                      </span>
+                      <span className="font-mono text-sm font-bold tabular-nums text-cyan-700 dark:text-cyan-300">
+                        {cartTotals.finalTotalLabel ?? cartTotals.subtotalLabel ?? 'Custom price per item'}
+                      </span>
+                    </div>
                   </div>
 
                   {/* Website Order Checkout Form -> Sends to Admin Inbox */}
@@ -1383,11 +1921,38 @@ export function ShopView({
               <div className="border-b border-slate-200 bg-slate-50 p-5 md:col-span-5 md:border-b-0 md:border-r dark:border-slate-400/14 dark:bg-[#090d1b]">
                 <div className="aspect-[4/3] w-full overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-400/14 dark:bg-[#11162a]">
                   <ProductImageFrame
-                    src={selectedProduct.imageUrl}
+                    src={activeModalImageUrl}
                     alt={selectedProduct.title}
                     sectorName={selectedProduct.sectorName}
                   />
                 </div>
+
+                {selectedProductGallery.length > 1 && (
+                  <div
+                    className="mt-2.5 flex gap-2 overflow-x-auto pb-1"
+                    aria-label={tShop.galleryPhotos}
+                  >
+                    {selectedProductGallery.map((url, idx) => (
+                      <button
+                        key={`${url}-${idx}`}
+                        type="button"
+                        onClick={() => setSelectedGalleryIndex(idx)}
+                        aria-label={`View photo ${idx + 1} of ${selectedProductGallery.length}`}
+                        className={`h-12 w-14 shrink-0 overflow-hidden rounded-lg border transition-colors cursor-pointer ${
+                          selectedGalleryIndex === idx
+                            ? 'border-cyan-500 ring-2 ring-cyan-500/30 dark:border-cyan-400'
+                            : 'border-slate-200 opacity-75 hover:opacity-100 dark:border-slate-400/20'
+                        }`}
+                      >
+                        <ProductImageFrame
+                          src={url}
+                          alt={`${selectedProduct.title} thumbnail ${idx + 1}`}
+                          sectorName={selectedProduct.sectorName}
+                        />
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 <div className="mt-4 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                   <span className={`font-medium ${ACCENT_LINK_CLASS[selectedProduct.accentColor]}`}>
@@ -1401,7 +1966,11 @@ export function ShopView({
                         : 'text-orange-700 dark:text-orange-300'
                     }
                   >
-                    {selectedProduct.inStock ? 'In Stock' : 'Out of Stock'}
+                    {selectedProduct.inStock
+                      ? typeof selectedProduct.stockCount === 'number' && selectedProduct.stockCount > 0
+                        ? `${selectedProduct.stockCount} ${tShop.stockRemaining}`
+                        : tShop.inStock
+                      : tShop.outOfStock}
                   </span>
                   {selectedReviewSummary.totalCount > 0 && (
                     <>
@@ -1423,14 +1992,49 @@ export function ShopView({
                   {selectedProduct.title}
                 </h2>
 
-                <p className="mt-2 font-mono text-lg font-semibold tabular-nums text-cyan-700 dark:text-cyan-300">
-                  {selectedProduct.priceText}
-                </p>
+                <div className="mt-2 flex flex-wrap items-baseline gap-2.5">
+                  <p className="font-mono text-lg font-semibold tabular-nums text-cyan-700 dark:text-cyan-300">
+                    {selectedProduct.priceText}
+                  </p>
+                  {selectedProduct.compareAtPriceText && (
+                    <span className="font-mono text-sm tabular-nums text-slate-400 line-through">
+                      {selectedProduct.compareAtPriceText}
+                    </span>
+                  )}
+                </div>
 
                 {selectedProduct.specs && (
                   <p className="mt-2 text-xs font-medium text-slate-600 dark:text-slate-300">
                     {selectedProduct.specs}
                   </p>
+                )}
+
+                {(selectedProduct.variants?.length ?? 0) > 0 && (
+                  <div className="mt-4">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      {tShop.variantsLabel}
+                    </p>
+                    <div className="mt-1.5 flex flex-wrap gap-1.5" role="group" aria-label={tShop.variantsLabel}>
+                      {selectedProduct.variants!.map((variant) => {
+                        const active = selectedVariant === variant;
+                        return (
+                          <button
+                            key={variant}
+                            type="button"
+                            onClick={() => setSelectedVariant(variant)}
+                            aria-pressed={active}
+                            className={`min-h-[32px] rounded-lg border px-2.5 text-xs font-medium transition-colors cursor-pointer ${
+                              active
+                                ? 'border-cyan-600 bg-cyan-600 text-white dark:border-cyan-400 dark:bg-cyan-400 dark:text-[#070913]'
+                                : 'border-slate-200 bg-white text-slate-700 hover:border-cyan-500/45 dark:border-slate-400/20 dark:bg-[#11162a] dark:text-slate-200'
+                            }`}
+                          >
+                            {variant}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 )}
 
                 <p className="mt-3 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
@@ -1442,7 +2046,7 @@ export function ShopView({
                   <button
                     type="button"
                     disabled={!selectedProduct.inStock}
-                    onClick={() => handleAddToCart(selectedProduct, variantNote, true)}
+                    onClick={() => handleAddToCart(selectedProduct, variantNote, true, selectedVariant)}
                     className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300"
                   >
                     <ShoppingCart className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1697,6 +2301,53 @@ export function ShopView({
                           </div>
                         </div>
 
+                        {/* Promo Code in Direct Order */}
+                        <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-400/16 dark:bg-[#090d1b]">
+                          {appliedCoupon ? (
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-300">
+                                {appliedCoupon.code} ({appliedCoupon.label})
+                                {singleOrderCouponCalc?.valid && selectedParsedPrice
+                                  ? ` → ${formatCurrencyAmount(selectedParsedPrice.currency, singleOrderCouponCalc.finalTotal)}`
+                                  : ''}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={handleClearCoupon}
+                                className="text-[11px] font-medium text-slate-500 hover:text-orange-700 cursor-pointer dark:text-slate-400"
+                              >
+                                {tShop.removePromo}
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex gap-2">
+                              <input
+                                type="text"
+                                value={couponCodeInput}
+                                onChange={(e) => setCouponCodeInput(e.target.value.toUpperCase())}
+                                placeholder={tShop.promoCodePlaceholder}
+                                aria-label="Direct order promo code"
+                                className="min-h-[34px] flex-1 rounded-md border border-slate-200 bg-white px-2.5 font-mono text-xs uppercase text-slate-900 placeholder:normal-case placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+                              />
+                              <button
+                                type="button"
+                                disabled={couponValidating}
+                                onClick={() =>
+                                  void handleApplyCoupon(selectedParsedPrice?.amount ?? undefined)
+                                }
+                                className="min-h-[34px] shrink-0 rounded-md border border-cyan-600/35 bg-cyan-50 px-3 text-xs font-semibold text-cyan-800 hover:bg-cyan-100 disabled:opacity-50 cursor-pointer dark:border-cyan-400/35 dark:bg-cyan-400/12 dark:text-cyan-200"
+                              >
+                                {couponValidating ? '…' : tShop.applyPromo}
+                              </button>
+                            </div>
+                          )}
+                          {couponError && (
+                            <p className="mt-1.5 text-[11px] text-orange-700 dark:text-orange-300">
+                              {couponError}
+                            </p>
+                          )}
+                        </div>
+
                         {orderError && (
                           <p
                             role="alert"
@@ -1723,19 +2374,124 @@ export function ShopView({
                   </div>
                 ) : (
                   <div className="mt-4 space-y-5">
-                    <div className="flex items-center justify-between border-b border-slate-200 pb-3 dark:border-slate-400/12">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3 dark:border-slate-400/12">
                       <div>
                         <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-50">
-                          Customer Reviews
+                          Customer Reviews &amp; Ratings
                         </h3>
                         <p className="text-xs text-slate-500 dark:text-slate-400">
                           {selectedReviewSummary.totalCount > 0 &&
                           selectedReviewSummary.averageRating !== null
-                            ? `Rated ${selectedReviewSummary.averageRating.toFixed(1)} out of 5 across ${selectedReviewSummary.totalCount} review(s)`
-                            : 'Share your feedback after ordering this item.'}
+                            ? `Rated ${selectedReviewSummary.averageRating.toFixed(1)} out of 5 across ${selectedReviewSummary.totalCount} approved ${selectedReviewSummary.totalCount === 1 ? 'review' : 'reviews'}`
+                            : 'Only admin-approved customer reviews appear publicly.'}
                         </p>
                       </div>
                     </div>
+
+                    {/* Rating Summary & 5★–1★ Distribution Breakdown */}
+                    {selectedReviewSummary.totalCount > 0 && (
+                      <div
+                        data-testid="shop-review-breakdown"
+                        className="grid grid-cols-1 gap-4 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:grid-cols-12 dark:border-slate-400/14 dark:bg-[#090d1b]"
+                      >
+                        <div className="flex flex-col justify-center sm:col-span-4 sm:border-r sm:border-slate-200 sm:pr-4 dark:sm:border-slate-400/12">
+                          <span className="font-mono text-3xl font-bold tabular-nums text-slate-900 dark:text-slate-50">
+                            {selectedRatingBreakdown.averageRating !== null
+                              ? selectedRatingBreakdown.averageRating.toFixed(1)
+                              : '—'}
+                          </span>
+                          <div className="mt-1.5">
+                            <StarRatingStrip
+                              rating={selectedRatingBreakdown.averageRating ?? 0}
+                              sizeClass="h-4 w-4"
+                            />
+                          </div>
+                          <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            {selectedRatingBreakdown.ratedCount} star{' '}
+                            {selectedRatingBreakdown.ratedCount === 1 ? 'rating' : 'ratings'}
+                          </p>
+                        </div>
+
+                        <div className="space-y-1.5 sm:col-span-8">
+                          {selectedRatingBreakdown.breakdown.map((row) => {
+                            const isFiltered = reviewStarFilter === row.stars;
+                            return (
+                              <button
+                                key={row.stars}
+                                type="button"
+                                disabled={row.count === 0 && !isFiltered}
+                                onClick={() =>
+                                  setReviewStarFilter((prev) =>
+                                    prev === row.stars ? 'all' : row.stars,
+                                  )
+                                }
+                                aria-pressed={isFiltered}
+                                className={`flex w-full items-center gap-2.5 rounded-md px-1.5 py-0.5 text-[11px] transition-colors disabled:cursor-default disabled:opacity-60 cursor-pointer ${
+                                  isFiltered
+                                    ? 'bg-amber-50 text-amber-800 dark:bg-amber-400/15 dark:text-amber-200'
+                                    : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800/70'
+                                }`}
+                              >
+                                <span className="w-7 shrink-0 text-left font-mono font-semibold tabular-nums">
+                                  {row.stars}★
+                                </span>
+                                <progress
+                                  className="zx-rating-bar flex-1"
+                                  value={row.percentage}
+                                  max={100}
+                                  aria-label={`${row.stars} star reviews: ${row.count}`}
+                                />
+                                <span className="w-7 shrink-0 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                                  {row.count}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Filter & Sort Controls */}
+                    {selectedProductReviews.length > 0 && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setReviewStarFilter('all')}
+                            className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                              reviewStarFilter === 'all'
+                                ? 'bg-slate-900 text-white dark:bg-cyan-400 dark:text-[#070913]'
+                                : 'border border-slate-200 bg-white text-slate-600 hover:text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-300'
+                            }`}
+                          >
+                            All ({selectedProductReviews.length})
+                          </button>
+                          {reviewStarFilter !== 'all' && (
+                            <span className="font-mono text-[11px] text-amber-700 dark:text-amber-300">
+                              Showing {reviewStarFilter}★ only
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <label htmlFor="shop-review-sort" className="text-[11px] text-slate-500">
+                            Sort:
+                          </label>
+                          <select
+                            id="shop-review-sort"
+                            value={reviewSort}
+                            onChange={(e) =>
+                              setReviewSort(e.target.value as 'newest' | 'highest' | 'lowest')
+                            }
+                            className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-800 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-200"
+                          >
+                            <option value="newest">Newest</option>
+                            <option value="highest">Highest Rated</option>
+                            <option value="lowest">Lowest Rated</option>
+                          </select>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Approved Reviews List */}
                     {reviewsLoading && selectedProductReviews.length === 0 ? (
@@ -1747,9 +2503,20 @@ export function ShopView({
                       <p className="rounded-lg border border-dashed border-slate-200 px-4 py-5 text-center text-xs text-slate-500 dark:border-slate-400/18 dark:text-slate-400">
                         No approved customer reviews yet. Be the first to leave a review below.
                       </p>
+                    ) : filteredModalReviews.length === 0 ? (
+                      <div className="rounded-lg border border-dashed border-slate-200 px-4 py-4 text-center text-xs text-slate-500 dark:border-slate-400/18 dark:text-slate-400">
+                        <p>No reviews match the {reviewStarFilter}★ filter.</p>
+                        <button
+                          type="button"
+                          onClick={() => setReviewStarFilter('all')}
+                          className="mt-2 font-medium text-cyan-700 hover:underline cursor-pointer dark:text-cyan-300"
+                        >
+                          Show all reviews
+                        </button>
+                      </div>
                     ) : (
                       <div className="max-h-52 space-y-2.5 overflow-y-auto pr-1">
-                        {selectedProductReviews.map((rev) => (
+                        {filteredModalReviews.map((rev) => (
                           <div
                             key={rev.id}
                             className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-400/14 dark:bg-[#090d1b]"
@@ -1758,25 +2525,19 @@ export function ShopView({
                               <span className="font-semibold text-slate-900 dark:text-slate-100">
                                 {rev.authorName}
                               </span>
-                              <span className="font-mono text-[11px] text-slate-400">
+                              <span className="font-mono text-[11px] tabular-nums text-slate-400">
                                 {formatReviewDate(rev.createdAt)}
                               </span>
                             </div>
                             {typeof rev.rating === 'number' && (
-                              <div className="mt-1 flex items-center gap-0.5 text-amber-500">
-                                {Array.from({ length: 5 }).map((_, i) => (
-                                  <Star
-                                    key={i}
-                                    className={`h-3 w-3 ${
-                                      i < rev.rating!
-                                        ? 'fill-amber-400 text-amber-400'
-                                        : 'text-slate-300 dark:text-slate-700'
-                                    }`}
-                                  />
-                                ))}
+                              <div className="mt-1 flex items-center gap-1.5">
+                                <StarRatingStrip rating={rev.rating} sizeClass="h-3 w-3" />
+                                <span className="font-mono text-[11px] tabular-nums text-amber-700 dark:text-amber-300">
+                                  {rev.rating}/5
+                                </span>
                               </div>
                             )}
-                            <p className="mt-1.5 leading-relaxed text-slate-600 dark:text-slate-300">
+                            <p className="mt-1.5 whitespace-pre-line leading-relaxed text-slate-600 dark:text-slate-300">
                               {rev.comment}
                             </p>
                           </div>
@@ -1823,29 +2584,43 @@ export function ShopView({
                           />
                         </div>
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
                             Rating:
                           </span>
-                          <div className="flex items-center gap-1" role="group" aria-label="Star rating">
-                            {[1, 2, 3, 4, 5].map((star) => (
-                              <button
-                                key={star}
-                                type="button"
-                                onClick={() => setReviewRating(star)}
-                                aria-label={`Rate ${star} stars`}
-                                className="inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-slate-100 cursor-pointer dark:hover:bg-slate-800"
-                              >
-                                <Star
-                                  className={`h-4 w-4 ${
-                                    star <= reviewRating
-                                      ? 'fill-amber-400 text-amber-400'
-                                      : 'text-slate-300 dark:text-slate-600'
-                                  }`}
-                                />
-                              </button>
-                            ))}
+                          <div
+                            className="flex items-center gap-1"
+                            role="group"
+                            aria-label="Star rating"
+                            onMouseLeave={() => setHoverRating(null)}
+                          >
+                            {[1, 2, 3, 4, 5].map((star) => {
+                              const activeValue = hoverRating ?? reviewRating;
+                              const isActive = star <= activeValue;
+                              return (
+                                <button
+                                  key={star}
+                                  type="button"
+                                  onClick={() => setReviewRating(star)}
+                                  onMouseEnter={() => setHoverRating(star)}
+                                  aria-label={`Rate ${star} ${star === 1 ? 'star' : 'stars'} — ${STAR_RATING_LABELS[star]}`}
+                                  aria-pressed={reviewRating === star}
+                                  className="inline-flex h-8 w-8 items-center justify-center rounded-md transition-transform duration-150 hover:scale-110 hover:bg-slate-100 cursor-pointer motion-reduce:hover:scale-100 dark:hover:bg-slate-800"
+                                >
+                                  <Star
+                                    className={`h-4 w-4 transition-colors ${
+                                      isActive
+                                        ? 'fill-amber-400 text-amber-400 dark:fill-amber-300 dark:text-amber-300'
+                                        : 'text-slate-300 dark:text-slate-600'
+                                    }`}
+                                  />
+                                </button>
+                              );
+                            })}
                           </div>
+                          <span className="font-mono text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                            {(hoverRating ?? reviewRating)}/5 · {STAR_RATING_LABELS[hoverRating ?? reviewRating]}
+                          </span>
                         </div>
 
                         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

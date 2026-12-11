@@ -1,7 +1,19 @@
-import type { AccentColor, ShopCartItem, ShopConfig, ShopProduct, ShopSector } from '../types';
+import type {
+  AccentColor,
+  CouponDiscountType,
+  InquiryStatus,
+  ShopCartItem,
+  ShopConfig,
+  ShopCoupon,
+  ShopProduct,
+  ShopSector,
+} from '../types';
 
 export const MAX_SHOP_SECTORS = 16;
 export const MAX_SHOP_PRODUCTS = 80;
+export const MAX_SHOP_COUPONS = 40;
+export const MAX_PRODUCT_GALLERY = 5;
+export const MAX_PRODUCT_VARIANTS = 10;
 
 export const SHOP_SECTOR_NAME_MAX = 36;
 export const SHOP_LOCK_TITLE_MAX = 100;
@@ -11,6 +23,7 @@ export const SHOP_PRODUCT_PRICE_MAX = 48;
 export const SHOP_PRODUCT_SPECS_MAX = 120;
 export const SHOP_PRODUCT_DESC_MAX = 600;
 export const SHOP_IMAGE_URL_MAX = 300;
+export const SHOP_VARIANT_MAX = 32;
 
 export const DEFAULT_SHOP_SECTORS: ShopSector[] = [
   { id: 'cloths', name: 'Cloths', slug: 'cloths', sortOrder: 0 },
@@ -77,6 +90,46 @@ export function isSafeShopImageUrl(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function sanitizeShopGalleryImages(raw: unknown): string[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[\n,]+/)
+      : [];
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const item of list) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || !isSafeShopImageUrl(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    cleaned.push(trimmed);
+    if (cleaned.length >= MAX_PRODUCT_GALLERY) break;
+  }
+  return cleaned;
+}
+
+export function sanitizeShopVariants(raw: unknown): string[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[\n,]+/)
+      : [];
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const item of list) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim().slice(0, SHOP_VARIANT_MAX);
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cleaned.push(trimmed);
+    if (cleaned.length >= MAX_PRODUCT_VARIANTS) break;
+  }
+  return cleaned;
 }
 
 export function sanitizeShopSectors(raw: unknown): ShopSector[] {
@@ -153,9 +206,13 @@ export interface ShopProductInput {
   sectorId: string;
   sectorName?: string;
   priceText: string;
+  compareAtPriceText?: string;
   specs: string;
   description: string;
   imageUrl: string;
+  galleryImages?: string[];
+  variants?: string[];
+  stockCount?: number;
   inStock: boolean;
   featured: boolean;
   published: boolean;
@@ -173,6 +230,10 @@ export function validateShopProductInput(
   const title = typeof obj.title === 'string' ? obj.title.trim() : '';
   const rawSectorId = typeof obj.sectorId === 'string' ? obj.sectorId.trim() : '';
   const priceText = typeof obj.priceText === 'string' ? obj.priceText.trim() : '';
+  const compareAtPriceText =
+    typeof obj.compareAtPriceText === 'string'
+      ? obj.compareAtPriceText.trim().slice(0, SHOP_PRODUCT_PRICE_MAX)
+      : '';
   const specs = typeof obj.specs === 'string' ? obj.specs.trim() : '';
   const description = typeof obj.description === 'string' ? obj.description.trim() : '';
   const imageUrl = typeof obj.imageUrl === 'string' ? obj.imageUrl.trim() : '';
@@ -210,6 +271,17 @@ export function validateShopProductInput(
     };
   }
 
+  const galleryImages = sanitizeShopGalleryImages(obj.galleryImages);
+  const variants = sanitizeShopVariants(obj.variants);
+  let stockCount: number | undefined;
+  if (obj.stockCount !== undefined && obj.stockCount !== '' && obj.stockCount !== null) {
+    const parsedStock = Number(obj.stockCount);
+    if (!Number.isFinite(parsedStock) || parsedStock < 0 || parsedStock > 10000) {
+      return { ok: false, error: 'Stock count must be between 0 and 10,000.' };
+    }
+    stockCount = Math.round(parsedStock);
+  }
+
   return {
     ok: true,
     value: {
@@ -217,10 +289,14 @@ export function validateShopProductInput(
       sectorId: matchedSector ? matchedSector.id : slugifyShopId(rawSectorId, 'general'),
       sectorName: matchedSector ? matchedSector.name : fallbackSectorName || rawSectorId,
       priceText,
+      ...(compareAtPriceText ? { compareAtPriceText } : {}),
       specs,
       description,
       imageUrl,
-      inStock: obj.inStock !== false,
+      ...(galleryImages.length > 0 ? { galleryImages } : {}),
+      ...(variants.length > 0 ? { variants } : {}),
+      ...(stockCount !== undefined ? { stockCount } : {}),
+      inStock: obj.inStock !== false && (stockCount === undefined || stockCount > 0),
       featured: Boolean(obj.featured),
       published: obj.published !== false,
       accentColor,
@@ -234,6 +310,16 @@ export function sanitizeShopProduct(raw: Partial<ShopProduct> & { id: string }):
   const sectorId = slugifyShopId(String(raw.sectorId || 'cloths'), 'cloths');
   const imageUrl =
     typeof raw.imageUrl === 'string' && isSafeShopImageUrl(raw.imageUrl) ? raw.imageUrl.trim() : '';
+  const compareAtPriceText =
+    typeof raw.compareAtPriceText === 'string'
+      ? raw.compareAtPriceText.trim().slice(0, SHOP_PRODUCT_PRICE_MAX)
+      : '';
+  const galleryImages = sanitizeShopGalleryImages(raw.galleryImages);
+  const variants = sanitizeShopVariants(raw.variants);
+  const stockCount =
+    typeof raw.stockCount === 'number' && Number.isFinite(raw.stockCount)
+      ? Math.max(0, Math.min(10000, Math.round(raw.stockCount)))
+      : undefined;
 
   return {
     id: slugifyShopId(raw.id, 'product'),
@@ -241,9 +327,13 @@ export function sanitizeShopProduct(raw: Partial<ShopProduct> & { id: string }):
     sectorId,
     sectorName: String(raw.sectorName || sectorId).trim().slice(0, SHOP_SECTOR_NAME_MAX),
     priceText: String(raw.priceText || 'Contact for price').trim().slice(0, SHOP_PRODUCT_PRICE_MAX),
+    ...(compareAtPriceText ? { compareAtPriceText } : {}),
     specs: String(raw.specs || '').trim().slice(0, SHOP_PRODUCT_SPECS_MAX),
     description: String(raw.description || '').trim().slice(0, SHOP_PRODUCT_DESC_MAX),
     imageUrl,
+    ...(galleryImages.length > 0 ? { galleryImages } : {}),
+    ...(variants.length > 0 ? { variants } : {}),
+    ...(stockCount !== undefined ? { stockCount } : {}),
     inStock: raw.inStock !== false,
     featured: Boolean(raw.featured),
     published: raw.published !== false,
@@ -255,6 +345,22 @@ export function sanitizeShopProduct(raw: Partial<ShopProduct> & { id: string }):
     ...(raw.createdAt ? { createdAt: raw.createdAt } : {}),
     ...(raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
   };
+}
+
+export function getProductGalleryUrls(product: Pick<ShopProduct, 'imageUrl' | 'galleryImages'>): string[] {
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  if (product.imageUrl && isSafeShopImageUrl(product.imageUrl)) {
+    seen.add(product.imageUrl);
+    urls.push(product.imageUrl);
+  }
+  for (const extra of product.galleryImages ?? []) {
+    if (extra && isSafeShopImageUrl(extra) && !seen.has(extra)) {
+      seen.add(extra);
+      urls.push(extra);
+    }
+  }
+  return urls;
 }
 
 export function filterShopProducts(
@@ -271,7 +377,7 @@ export function filterShopProducts(
     .filter((item) => (sectorId === 'all' ? true : item.sectorId === sectorId))
     .filter((item) => {
       if (!q) return true;
-      const haystack = `${item.title} ${item.sectorName} ${item.priceText} ${item.specs} ${item.description}`.toLowerCase();
+      const haystack = `${item.title} ${item.sectorName} ${item.priceText} ${item.specs} ${item.description} ${(item.variants ?? []).join(' ')}`.toLowerCase();
       return haystack.includes(q);
     })
     .sort((a, b) => {
@@ -303,15 +409,25 @@ export const SHOP_CART_STORAGE_KEY = 'zenthionix_shop_cart_v1';
 export const MAX_SHOP_CART_ITEMS = 20;
 export const MAX_SHOP_ITEM_QTY = 20;
 
+export function getShopCartItemKey(item: Pick<ShopCartItem, 'productId' | 'selectedVariant'>): string {
+  return `${item.productId}::${(item.selectedVariant || '').trim().toLowerCase()}`;
+}
+
 export function addItemToShopCart(
   cart: readonly ShopCartItem[],
   product: Pick<ShopProduct, 'id' | 'title' | 'sectorName' | 'priceText' | 'imageUrl'>,
   quantity = 1,
   note = '',
+  selectedVariant = '',
 ): ShopCartItem[] {
   const safeQty = Math.max(1, Math.min(MAX_SHOP_ITEM_QTY, Math.round(quantity || 1)));
   const cleanNote = note.trim().slice(0, 80);
-  const existingIdx = cart.findIndex((item) => item.productId === product.id);
+  const cleanVariant = selectedVariant.trim().slice(0, SHOP_VARIANT_MAX);
+  const existingIdx = cart.findIndex(
+    (item) =>
+      item.productId === product.id &&
+      (item.selectedVariant || '').trim().toLowerCase() === cleanVariant.toLowerCase(),
+  );
   if (existingIdx >= 0) {
     return cart.map((item, idx) =>
       idx === existingIdx
@@ -323,6 +439,7 @@ export function addItemToShopCart(
             imageUrl: product.imageUrl,
             quantity: Math.min(MAX_SHOP_ITEM_QTY, item.quantity + safeQty),
             note: cleanNote || item.note,
+            ...(cleanVariant ? { selectedVariant: cleanVariant } : {}),
           }
         : item,
     );
@@ -338,6 +455,7 @@ export function addItemToShopCart(
       imageUrl: product.imageUrl,
       quantity: safeQty,
       note: cleanNote,
+      ...(cleanVariant ? { selectedVariant: cleanVariant } : {}),
     },
   ];
 }
@@ -346,33 +464,52 @@ export function updateShopCartQuantity(
   cart: readonly ShopCartItem[],
   productId: string,
   nextQuantity: number,
+  selectedVariant?: string,
 ): ShopCartItem[] {
   const rounded = Math.round(nextQuantity);
+  const matchItem = (item: ShopCartItem) =>
+    selectedVariant !== undefined
+      ? item.productId === productId &&
+        (item.selectedVariant || '').trim().toLowerCase() === selectedVariant.trim().toLowerCase()
+      : item.productId === productId;
+
   if (!Number.isFinite(rounded) || rounded <= 0) {
-    return cart.filter((item) => item.productId !== productId);
+    return cart.filter((item) => !matchItem(item));
   }
   const safeQty = Math.min(MAX_SHOP_ITEM_QTY, rounded);
-  return cart.map((item) =>
-    item.productId === productId ? { ...item, quantity: safeQty } : item,
-  );
+  return cart.map((item) => (matchItem(item) ? { ...item, quantity: safeQty } : item));
 }
 
 export function updateShopCartItemNote(
   cart: readonly ShopCartItem[],
   productId: string,
   note: string,
+  selectedVariant?: string,
 ): ShopCartItem[] {
   const cleanNote = note.slice(0, 80);
-  return cart.map((item) =>
-    item.productId === productId ? { ...item, note: cleanNote } : item,
-  );
+  return cart.map((item) => {
+    const matches =
+      selectedVariant !== undefined
+        ? item.productId === productId &&
+          (item.selectedVariant || '').trim().toLowerCase() === selectedVariant.trim().toLowerCase()
+        : item.productId === productId;
+    return matches ? { ...item, note: cleanNote } : item;
+  });
 }
 
 export function removeShopCartItem(
   cart: readonly ShopCartItem[],
   productId: string,
+  selectedVariant?: string,
 ): ShopCartItem[] {
-  return cart.filter((item) => item.productId !== productId);
+  return cart.filter((item) =>
+    selectedVariant !== undefined
+      ? !(
+          item.productId === productId &&
+          (item.selectedVariant || '').trim().toLowerCase() === selectedVariant.trim().toLowerCase()
+        )
+      : item.productId !== productId,
+  );
 }
 
 export function parsePriceNumericValue(priceText: string): {
@@ -381,7 +518,6 @@ export function parsePriceNumericValue(priceText: string): {
 } | null {
   const trimmed = priceText.trim();
   if (!trimmed) return null;
-  // Take primary price segment before "/" if bilingual/dual pricing like "৳3,450 / $29"
   const primary = trimmed.split('/')[0]?.trim() || trimmed;
   const currencyMatch = primary.match(/(৳|\$|€|£|BDT|USD)/i);
   const numMatch = primary.match(/(\d[\d,]*(?:\.\d+)?)/);
@@ -394,9 +530,154 @@ export function parsePriceNumericValue(priceText: string): {
   };
 }
 
-export function computeShopCartTotals(cart: readonly ShopCartItem[]): {
+export function formatCurrencyAmount(currency: string, amount: number): string {
+  const safe = Math.max(0, Math.round(amount * 100) / 100);
+  const formattedNum = Number.isInteger(safe)
+    ? safe.toLocaleString('en-US')
+    : safe.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const prefix = currency && currency.length > 1 ? `${currency} ` : currency || '';
+  return `${prefix}${formattedNum}`;
+}
+
+export function normalizeCouponCode(raw: string): string {
+  return raw
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, '')
+    .slice(0, 24);
+}
+
+export function validateShopCouponInput(
+  raw: unknown,
+): { ok: true; value: Omit<ShopCoupon, 'usedCount' | 'createdAt' | 'updatedAt'> } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, error: 'Invalid coupon payload.' };
+  }
+  const obj = raw as Record<string, unknown>;
+  const code = typeof obj.code === 'string' ? normalizeCouponCode(obj.code) : '';
+  if (!/^[A-Z0-9_-]{2,24}$/.test(code)) {
+    return {
+      ok: false,
+      error: 'Coupon code must be 2–24 characters using A–Z, 0–9, hyphens, or underscores.',
+    };
+  }
+  const discountType: CouponDiscountType = obj.discountType === 'fixed' ? 'fixed' : 'percent';
+  const amount = Number(obj.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return { ok: false, error: 'Discount amount must be greater than 0.' };
+  }
+  if (discountType === 'percent' && amount > 90) {
+    return { ok: false, error: 'Percentage discount cannot exceed 90%.' };
+  }
+  if (discountType === 'fixed' && amount > 500000) {
+    return { ok: false, error: 'Fixed discount amount is too large.' };
+  }
+  const minOrderAmountRaw = obj.minOrderAmount === undefined || obj.minOrderAmount === '' ? 0 : Number(obj.minOrderAmount);
+  if (!Number.isFinite(minOrderAmountRaw) || minOrderAmountRaw < 0 || minOrderAmountRaw > 1000000) {
+    return { ok: false, error: 'Minimum order amount must be 0 or higher.' };
+  }
+  const label = typeof obj.label === 'string' ? obj.label.trim().slice(0, 60) : '';
+  return {
+    ok: true,
+    value: {
+      code,
+      discountType,
+      amount: Math.round(amount * 100) / 100,
+      minOrderAmount: Math.round(minOrderAmountRaw * 100) / 100,
+      active: obj.active !== false,
+      label: label || (discountType === 'percent' ? `${amount}% OFF` : `${amount} OFF`),
+    },
+  };
+}
+
+export function sanitizeShopCoupon(raw: Partial<ShopCoupon> & { code: string }): ShopCoupon {
+  const code = normalizeCouponCode(raw.code || 'PROMO');
+  const discountType: CouponDiscountType = raw.discountType === 'fixed' ? 'fixed' : 'percent';
+  const amount =
+    typeof raw.amount === 'number' && Number.isFinite(raw.amount) && raw.amount > 0
+      ? Math.min(discountType === 'percent' ? 90 : 500000, Math.round(raw.amount * 100) / 100)
+      : 10;
+  const minOrderAmount =
+    typeof raw.minOrderAmount === 'number' && Number.isFinite(raw.minOrderAmount) && raw.minOrderAmount >= 0
+      ? Math.round(raw.minOrderAmount * 100) / 100
+      : 0;
+  const usedCount =
+    typeof raw.usedCount === 'number' && Number.isFinite(raw.usedCount) && raw.usedCount >= 0
+      ? Math.round(raw.usedCount)
+      : 0;
+
+  return {
+    code: code || 'PROMO',
+    discountType,
+    amount,
+    minOrderAmount,
+    active: raw.active !== false,
+    label:
+      typeof raw.label === 'string' && raw.label.trim()
+        ? raw.label.trim().slice(0, 60)
+        : discountType === 'percent'
+          ? `${amount}% OFF`
+          : `${amount} OFF`,
+    usedCount,
+    ...(raw.createdAt ? { createdAt: raw.createdAt } : {}),
+    ...(raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
+  };
+}
+
+export function calculateCouponDiscount(
+  subtotal: number,
+  coupon: ShopCoupon | null | undefined,
+): {
+  valid: boolean;
+  reason?: string;
+  discountAmount: number;
+  finalTotal: number;
+} {
+  if (!coupon) {
+    return { valid: false, discountAmount: 0, finalTotal: Math.max(0, subtotal) };
+  }
+  if (!coupon.active) {
+    return {
+      valid: false,
+      reason: 'This promo code is currently inactive.',
+      discountAmount: 0,
+      finalTotal: Math.max(0, subtotal),
+    };
+  }
+  if (!Number.isFinite(subtotal) || subtotal <= 0) {
+    return {
+      valid: false,
+      reason: 'Promo code could not be applied to non-numeric pricing.',
+      discountAmount: 0,
+      finalTotal: 0,
+    };
+  }
+  if (coupon.minOrderAmount > 0 && subtotal < coupon.minOrderAmount) {
+    return {
+      valid: false,
+      reason: `Minimum order of ${coupon.minOrderAmount.toLocaleString('en-US')} required for ${coupon.code}.`,
+      discountAmount: 0,
+      finalTotal: subtotal,
+    };
+  }
+  const rawDiscount =
+    coupon.discountType === 'percent' ? (subtotal * coupon.amount) / 100 : coupon.amount;
+  const discountAmount = Math.min(subtotal, Math.max(0, Math.round(rawDiscount * 100) / 100));
+  const finalTotal = Math.max(0, Math.round((subtotal - discountAmount) * 100) / 100);
+  return { valid: true, discountAmount, finalTotal };
+}
+
+export function computeShopCartTotals(
+  cart: readonly ShopCartItem[],
+  coupon?: ShopCoupon | null,
+): {
   totalItems: number;
+  subtotalNumeric: number | null;
+  subtotalCurrency: string;
   subtotalLabel: string | null;
+  discountLabel: string | null;
+  finalTotalLabel: string | null;
+  couponError?: string;
 } {
   let totalItems = 0;
   let numericSum = 0;
@@ -420,27 +701,62 @@ export function computeShopCartTotals(cart: readonly ShopCartItem[]): {
   }
 
   if (!canComputeSubtotal || numericSum <= 0) {
-    return { totalItems, subtotalLabel: null };
+    return {
+      totalItems,
+      subtotalNumeric: null,
+      subtotalCurrency: sharedCurrency || '',
+      subtotalLabel: null,
+      discountLabel: null,
+      finalTotalLabel: null,
+    };
   }
 
-  const formattedNum = Number.isInteger(numericSum)
-    ? numericSum.toLocaleString('en-US')
-    : numericSum.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const prefix = sharedCurrency && sharedCurrency.length > 1 ? `${sharedCurrency} ` : sharedCurrency || '';
+  const currency = sharedCurrency || '';
+  const subtotalLabel = formatCurrencyAmount(currency, numericSum);
+
+  if (coupon) {
+    const calc = calculateCouponDiscount(numericSum, coupon);
+    if (!calc.valid) {
+      return {
+        totalItems,
+        subtotalNumeric: numericSum,
+        subtotalCurrency: currency,
+        subtotalLabel,
+        discountLabel: null,
+        finalTotalLabel: subtotalLabel,
+        couponError: calc.reason,
+      };
+    }
+    return {
+      totalItems,
+      subtotalNumeric: numericSum,
+      subtotalCurrency: currency,
+      subtotalLabel,
+      discountLabel: calc.discountAmount > 0 ? `-${formatCurrencyAmount(currency, calc.discountAmount)}` : null,
+      finalTotalLabel: formatCurrencyAmount(currency, calc.finalTotal),
+    };
+  }
+
   return {
     totalItems,
-    subtotalLabel: `${prefix}${formattedNum}`,
+    subtotalNumeric: numericSum,
+    subtotalCurrency: currency,
+    subtotalLabel,
+    discountLabel: null,
+    finalTotalLabel: subtotalLabel,
   };
 }
 
 export function formatCartOrderSummary(
   cart: readonly ShopCartItem[],
   customer: { name: string; phone: string; location: string; note?: string },
+  coupon?: ShopCoupon | null,
 ): string {
-  const totals = computeShopCartTotals(cart);
+  const totals = computeShopCartTotals(cart, coupon);
   const itemLines = cart.map((item, idx) => {
-    const notePart = item.note.trim() ? ` [${item.note.trim()}]` : '';
-    return `${idx + 1}. ${item.title} (${item.sectorName}) × ${item.quantity} — ${item.priceText}${notePart}`;
+    const variantPart = item.selectedVariant?.trim() ? ` [${item.selectedVariant.trim()}]` : '';
+    const notePart = item.note.trim() ? ` (${item.note.trim()})` : '';
+    return `${idx + 1}. ${item.title}${variantPart} (${item.sectorName}) × ${item.quantity} — ${item.priceText}${notePart}`;
   });
   const lines = [
     `Customer: ${customer.name.trim()}`,
@@ -451,7 +767,11 @@ export function formatCartOrderSummary(
     ...itemLines,
   ];
   if (totals.subtotalLabel) {
-    lines.push('', `Estimated Total (${totals.totalItems} items): ${totals.subtotalLabel}`);
+    lines.push('', `Subtotal (${totals.totalItems} items): ${totals.subtotalLabel}`);
+  }
+  if (coupon && totals.discountLabel && totals.finalTotalLabel) {
+    lines.push(`Promo Code (${coupon.code}): ${totals.discountLabel}`);
+    lines.push(`Final Total: ${totals.finalTotalLabel}`);
   }
   if (customer.note && customer.note.trim()) {
     lines.push(`Additional Note: ${customer.note.trim()}`);
@@ -463,18 +783,24 @@ export function buildWhatsAppShopCartUrl(
   whatsappNumber: string,
   cart: readonly ShopCartItem[],
   customer?: { name?: string; phone?: string; location?: string; note?: string },
+  coupon?: ShopCoupon | null,
 ): string | null {
   if (cart.length === 0) return null;
   const digits = whatsappNumber.replace(/\D/g, '');
   if (digits.length < 7 || digits.length > 15) return null;
-  const totals = computeShopCartTotals(cart);
+  const totals = computeShopCartTotals(cart, coupon);
   const lines = ['Hi ZenthioniX Shop, I want to order these cart items:'];
   cart.forEach((item, idx) => {
+    const variantPart = item.selectedVariant?.trim() ? ` [${item.selectedVariant.trim()}]` : '';
     const notePart = item.note.trim() ? ` (${item.note.trim()})` : '';
-    lines.push(`${idx + 1}. ${item.title} × ${item.quantity} — ${item.priceText}${notePart}`);
+    lines.push(`${idx + 1}. ${item.title}${variantPart} × ${item.quantity} — ${item.priceText}${notePart}`);
   });
   if (totals.subtotalLabel) {
-    lines.push(`Estimated Total: ${totals.subtotalLabel}`);
+    lines.push(`Subtotal: ${totals.subtotalLabel}`);
+  }
+  if (coupon && totals.discountLabel && totals.finalTotalLabel) {
+    lines.push(`Promo (${coupon.code}): ${totals.discountLabel}`);
+    lines.push(`Final Total: ${totals.finalTotalLabel}`);
   }
   if (customer?.name?.trim()) lines.push(`Name: ${customer.name.trim()}`);
   if (customer?.phone?.trim()) lines.push(`Phone: ${customer.phone.trim()}`);
@@ -483,3 +809,36 @@ export function buildWhatsAppShopCartUrl(
   return `https://wa.me/${digits}?text=${encodeURIComponent(lines.join('\n'))}`;
 }
 
+export function getOrderStageInfo(status: InquiryStatus): {
+  stepIndex: number;
+  label: string;
+  description: string;
+} {
+  switch (status) {
+    case 'in_progress':
+      return {
+        stepIndex: 1,
+        label: 'Confirmed & Preparing',
+        description: 'Your order is confirmed by ZenthioniX and being prepared for dispatch.',
+      };
+    case 'replied':
+      return {
+        stepIndex: 2,
+        label: 'Dispatched / Out for Delivery',
+        description: 'Your package or confirmation update has been sent out.',
+      };
+    case 'closed':
+      return {
+        stepIndex: 3,
+        label: 'Delivered / Completed',
+        description: 'This order is marked completed. Reach out on WhatsApp if you need anything else.',
+      };
+    case 'new':
+    default:
+      return {
+        stepIndex: 0,
+        label: 'Order Received',
+        description: 'We received your request and will verify details shortly.',
+      };
+  }
+}

@@ -1,7 +1,17 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import {
   ArrowDown,
   ArrowUp,
+  BarChart3,
   ExternalLink,
   Eye,
   EyeOff,
@@ -9,27 +19,50 @@ import {
   Lock,
   Package,
   Pencil,
+  Percent,
   Plus,
   Save,
   ShoppingBag,
+  Star,
+  Tag,
   Trash2,
   Unlock,
   X,
 } from 'lucide-react';
 import {
+  createAdminShopCoupon,
   createAdminShopProduct,
+  deleteAdminShopCoupon,
   deleteAdminShopProduct,
+  fetchAdminShopCoupons,
+  fetchPublicShopReviews,
   updateAdminShopConfig,
+  updateAdminShopCoupon,
   updateAdminShopProduct,
 } from '../lib/api';
 import {
+  deleteCouponFromFirestore,
   getFirebaseIdToken,
+  fetchAdminCouponsFromFirestore,
+  fetchApprovedShopReviewsFromFirestore,
   removeShopProductFromFirestore,
+  saveCouponToFirestore,
   saveShopConfigToFirestore,
   syncShopProductToFirestore,
 } from '../lib/firebase';
-import type { AccentColor, ShopConfig, ShopProduct, ShopSector } from '../types';
+import type {
+  AccentColor,
+  PublicAppReview,
+  ServiceInquiry,
+  ShopConfig,
+  ShopCoupon,
+  ShopProduct,
+  ShopSector,
+} from '../types';
 import {
+  MAX_PRODUCT_GALLERY,
+  MAX_PRODUCT_VARIANTS,
+  MAX_SHOP_COUPONS,
   MAX_SHOP_PRODUCTS,
   MAX_SHOP_SECTORS,
   SHOP_LOCK_SUBTITLE_MAX,
@@ -41,15 +74,23 @@ import {
   SHOP_SECTOR_NAME_MAX,
   buildUniqueShopProductId,
   buildUniqueShopSectorId,
+  formatCurrencyAmount,
+  normalizeCouponCode,
+  parsePriceNumericValue,
+  sanitizeShopGalleryImages,
   sanitizeShopProduct,
+  sanitizeShopVariants,
+  validateShopCouponInput,
   validateShopProductInput,
 } from '../utils/shopHelpers';
+import { summarizeReviewRatings } from '../utils/reviewHelpers';
 
 interface AdminShopTabProps {
   authToken: string;
   cloudConnected?: boolean;
   shopConfig: ShopConfig;
   shopProducts: ShopProduct[];
+  inquiries?: ServiceInquiry[];
   onShopConfigChanged: (next: ShopConfig) => void;
   onShopProductsChanged: (next: ShopProduct[]) => void;
   onOpenShopPage: () => void;
@@ -77,11 +118,55 @@ const ACCENT_OPTIONS: Array<{ id: AccentColor; label: string; dotClass: string }
   { id: 'orange', label: 'Orange', dotClass: 'bg-orange-500' },
 ];
 
+interface ShopOrderChartPoint {
+  stage: string;
+  orders: number;
+}
+
+function ShopOrderTooltipContent({
+  active,
+  payload,
+}: {
+  active?: boolean;
+  payload?: Array<{ payload: ShopOrderChartPoint }>;
+}) {
+  if (!active || !payload || payload.length === 0) return null;
+  const pt = payload[0].payload;
+  return (
+    <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs shadow-lg dark:border-slate-400/25 dark:bg-[#090d1c] dark:text-slate-100">
+      <p className="font-medium text-slate-600 dark:text-slate-400">{pt.stage}</p>
+      <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-cyan-700 dark:text-cyan-300">
+        {pt.orders} {pt.orders === 1 ? 'order' : 'orders'}
+      </p>
+    </div>
+  );
+}
+
+function extractOrderEstimatedAmount(order: ServiceInquiry): { currency: string; amount: number } | null {
+  const msg = order.message || '';
+  const linePatterns = [
+    /Final Total:\s*([^\n]+)/i,
+    /Subtotal[^:\n]*:\s*([^\n]+)/i,
+    /Price:\s*([^\n]+)/i,
+  ];
+  for (const re of linePatterns) {
+    const m = msg.match(re);
+    if (m && m[1]) {
+      const parsed = parsePriceNumericValue(m[1]);
+      if (parsed) return parsed;
+    }
+  }
+  const titleMatch = parsePriceNumericValue(order.serviceTitle || '');
+  if (titleMatch) return titleMatch;
+  return null;
+}
+
 export function AdminShopTab({
   authToken,
   cloudConnected = false,
   shopConfig,
   shopProducts,
+  inquiries = [],
   onShopConfigChanged,
   onShopProductsChanged,
   onOpenShopPage,
@@ -91,6 +176,79 @@ export function AdminShopTab({
   const [lockTitle, setLockTitle] = useState(shopConfig.lockTitle);
   const [lockSubtitle, setLockSubtitle] = useState(shopConfig.lockSubtitle);
   const [savingConfig, setSavingConfig] = useState(false);
+
+  useEffect(() => {
+    setLockTitle(shopConfig.lockTitle);
+    setLockSubtitle(shopConfig.lockSubtitle);
+  }, [shopConfig.lockTitle, shopConfig.lockSubtitle]);
+
+  // Theme listener for Recharts colors
+  const [isDark, setIsDark] = useState<boolean>(() =>
+    typeof document !== 'undefined' && document.documentElement.classList.contains('dark'),
+  );
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const sync = () => setIsDark(document.documentElement.classList.contains('dark'));
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    return () => observer.disconnect();
+  }, []);
+
+  // Coupons & Reviews analytics state
+  const [coupons, setCoupons] = useState<ShopCoupon[]>([]);
+  const [couponsLoading, setCouponsLoading] = useState(false);
+  const [couponCodeInput, setCouponCodeInput] = useState('');
+  const [couponType, setCouponType] = useState<'percent' | 'fixed'>('percent');
+  const [couponAmount, setCouponAmount] = useState('10');
+  const [couponMinOrder, setCouponMinOrder] = useState('0');
+  const [couponLabel, setCouponLabel] = useState('');
+  const [savingCoupon, setSavingCoupon] = useState(false);
+  const [couponError, setCouponError] = useState<string | null>(null);
+  const [approvedReviews, setApprovedReviews] = useState<PublicAppReview[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setCouponsLoading(true);
+    void (async () => {
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
+      const [srvCoupons, fsCoupons, srvReviews, fsReviews] = await Promise.allSettled([
+        fetchAdminShopCoupons(activeToken),
+        cloudConnected ? fetchAdminCouponsFromFirestore() : Promise.resolve([] as ShopCoupon[]),
+        fetchPublicShopReviews(),
+        fetchApprovedShopReviewsFromFirestore(),
+      ]);
+      if (cancelled) return;
+
+      const byCode = new Map<string, ShopCoupon>();
+      if (srvCoupons.status === 'fulfilled') {
+        for (const c of srvCoupons.value) byCode.set(c.code, c);
+      }
+      if (fsCoupons.status === 'fulfilled') {
+        for (const c of fsCoupons.value) {
+          const prev = byCode.get(c.code);
+          byCode.set(c.code, {
+            ...c,
+            usedCount: Math.max(c.usedCount || 0, prev?.usedCount || 0),
+          });
+        }
+      }
+      setCoupons(Array.from(byCode.values()));
+
+      const revById = new Map<string, PublicAppReview>();
+      if (srvReviews.status === 'fulfilled') {
+        for (const r of srvReviews.value) revById.set(r.id, r);
+      }
+      if (fsReviews.status === 'fulfilled') {
+        for (const r of fsReviews.value) revById.set(r.id, r);
+      }
+      setApprovedReviews(Array.from(revById.values()));
+      setCouponsLoading(false);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authToken, cloudConnected]);
 
   // Sector manager state
   const [newSectorName, setNewSectorName] = useState('');
@@ -104,9 +262,13 @@ export function AdminShopTab({
   const [title, setTitle] = useState('');
   const [sectorId, setSectorId] = useState<string>(shopConfig.sectors[0]?.id ?? 'cloths');
   const [priceText, setPriceText] = useState('');
+  const [compareAtPriceText, setCompareAtPriceText] = useState('');
+  const [stockCountText, setStockCountText] = useState('');
+  const [variantsText, setVariantsText] = useState('');
   const [specs, setSpecs] = useState('');
   const [description, setDescription] = useState('');
   const [imageUrl, setImageUrl] = useState('');
+  const [galleryImagesText, setGalleryImagesText] = useState('');
   const [inStock, setInStock] = useState(true);
   const [featured, setFeatured] = useState(false);
   const [published, setPublished] = useState(true);
@@ -116,6 +278,48 @@ export function AdminShopTab({
   const [togglingProductId, setTogglingProductId] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<ShopProduct | null>(null);
   const [deletingProduct, setDeletingProduct] = useState(false);
+
+  const shopOrderMetrics = useMemo(() => {
+    const orders = inquiries.filter((i) => i.kind === 'shop_order');
+    const countsByStatus = {
+      new: 0,
+      in_progress: 0,
+      replied: 0,
+      closed: 0,
+    };
+    const currencyTotals = new Map<string, number>();
+
+    for (const order of orders) {
+      countsByStatus[order.status] = (countsByStatus[order.status] || 0) + 1;
+      const parsed = extractOrderEstimatedAmount(order);
+      if (parsed && parsed.amount > 0) {
+        const cur = parsed.currency || '৳';
+        currencyTotals.set(cur, (currencyTotals.get(cur) || 0) + parsed.amount);
+      }
+    }
+
+    const revenueParts = Array.from(currencyTotals.entries()).map(([cur, amt]) =>
+      formatCurrencyAmount(cur, amt),
+    );
+    const revenueDisplay = revenueParts.length > 0 ? revenueParts.join(' + ') : '৳0';
+
+    const chartData: ShopOrderChartPoint[] = [
+      { stage: 'Received', orders: countsByStatus.new },
+      { stage: 'Preparing', orders: countsByStatus.in_progress },
+      { stage: 'Dispatched', orders: countsByStatus.replied },
+      { stage: 'Completed', orders: countsByStatus.closed },
+    ];
+
+    const reviewSummary = summarizeReviewRatings(approvedReviews);
+
+    return {
+      totalOrders: orders.length,
+      pendingOrders: countsByStatus.new + countsByStatus.in_progress,
+      revenueDisplay,
+      chartData,
+      reviewSummary,
+    };
+  }, [inquiries, approvedReviews]);
 
   const persistShopConfig = async (
     nextConfig: ShopConfig,
@@ -261,6 +465,91 @@ export function AdminShopTab({
     );
   };
 
+  const handleCreateCoupon = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCouponError(null);
+    if (coupons.length >= MAX_SHOP_COUPONS) {
+      setCouponError(`Maximum ${MAX_SHOP_COUPONS} promo codes allowed.`);
+      return;
+    }
+    const validated = validateShopCouponInput({
+      code: normalizeCouponCode(couponCodeInput),
+      discountType: couponType,
+      amount: Number(couponAmount),
+      minOrderAmount: Number(couponMinOrder || 0),
+      label: couponLabel,
+      active: true,
+    });
+    if (!validated.ok) {
+      setCouponError(validated.error);
+      return;
+    }
+    setSavingCoupon(true);
+    try {
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
+      let createdCoupon: ShopCoupon = { ...validated.value, usedCount: 0 };
+      let nextCoupons: ShopCoupon[] = [...coupons.filter((c) => c.code !== createdCoupon.code), createdCoupon];
+      try {
+        const res = await createAdminShopCoupon(validated.value, activeToken);
+        createdCoupon = res.coupon;
+        nextCoupons = res.coupons;
+      } catch (srvErr) {
+        if (!cloudConnected) throw srvErr;
+      }
+      if (cloudConnected) {
+        await saveCouponToFirestore(validated.value, false, 0);
+      }
+      setCoupons(nextCoupons);
+      setCouponCodeInput('');
+      setCouponLabel('');
+      onNotify(`Created promo code ${createdCoupon.code}.`);
+    } catch (err) {
+      setCouponError(err instanceof Error ? err.message : 'Unable to create promo code.');
+    } finally {
+      setSavingCoupon(false);
+    }
+  };
+
+  const handleToggleCouponActive = async (coupon: ShopCoupon) => {
+    try {
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
+      const nextActive = !coupon.active;
+      let nextList = coupons.map((c) => (c.code === coupon.code ? { ...c, active: nextActive } : c));
+      try {
+        const res = await updateAdminShopCoupon(coupon.code, { active: nextActive }, activeToken);
+        nextList = res.coupons;
+      } catch (srvErr) {
+        if (!cloudConnected) throw srvErr;
+      }
+      if (cloudConnected) {
+        await saveCouponToFirestore({ ...coupon, active: nextActive }, true, coupon.usedCount);
+      }
+      setCoupons(nextList);
+      onNotify(nextActive ? `Activated promo ${coupon.code}.` : `Paused promo ${coupon.code}.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to update promo code.');
+    }
+  };
+
+  const handleDeleteCoupon = async (coupon: ShopCoupon) => {
+    try {
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
+      let nextList = coupons.filter((c) => c.code !== coupon.code);
+      try {
+        nextList = await deleteAdminShopCoupon(coupon.code, activeToken);
+      } catch (srvErr) {
+        if (!cloudConnected) throw srvErr;
+      }
+      if (cloudConnected) {
+        await deleteCouponFromFirestore(coupon.code);
+      }
+      setCoupons(nextList);
+      onNotify(`Deleted promo code ${coupon.code}.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to delete promo code.');
+    }
+  };
+
   const openCreateProduct = () => {
     setEditingProductId(null);
     setTitle('');
@@ -270,9 +559,13 @@ export function AdminShopTab({
         : (shopConfig.sectors[0]?.id ?? 'cloths'),
     );
     setPriceText('');
+    setCompareAtPriceText('');
+    setStockCountText('');
+    setVariantsText('');
     setSpecs('');
     setDescription('');
     setImageUrl('');
+    setGalleryImagesText('');
     setInStock(true);
     setFeatured(false);
     setPublished(true);
@@ -286,9 +579,13 @@ export function AdminShopTab({
     setTitle(product.title);
     setSectorId(product.sectorId);
     setPriceText(product.priceText);
+    setCompareAtPriceText(product.compareAtPriceText || '');
+    setStockCountText(product.stockCount !== undefined ? String(product.stockCount) : '');
+    setVariantsText((product.variants ?? []).join(', '));
     setSpecs(product.specs);
     setDescription(product.description);
     setImageUrl(product.imageUrl);
+    setGalleryImagesText((product.galleryImages ?? []).join('\n'));
     setInStock(product.inStock);
     setFeatured(product.featured);
     setPublished(product.published);
@@ -308,11 +605,17 @@ export function AdminShopTab({
     e.preventDefault();
     setFormError(null);
 
+    const parsedStock =
+      stockCountText.trim() === '' ? undefined : Number(stockCountText.trim());
     const validated = validateShopProductInput(
       {
         title,
         sectorId,
         priceText,
+        compareAtPriceText,
+        stockCount: parsedStock,
+        variants: sanitizeShopVariants(variantsText),
+        galleryImages: sanitizeShopGalleryImages(galleryImagesText),
         specs,
         description,
         imageUrl,
@@ -411,6 +714,10 @@ export function AdminShopTab({
         sectorId: product.sectorId,
         sectorName: product.sectorName,
         priceText: product.priceText,
+        ...(product.compareAtPriceText ? { compareAtPriceText: product.compareAtPriceText } : {}),
+        ...(product.stockCount !== undefined ? { stockCount: product.stockCount } : {}),
+        ...(product.variants?.length ? { variants: product.variants } : {}),
+        ...(product.galleryImages?.length ? { galleryImages: product.galleryImages } : {}),
         specs: product.specs,
         description: product.description,
         imageUrl: product.imageUrl,
@@ -483,8 +790,92 @@ export function AdminShopTab({
       ? shopProducts
       : shopProducts.filter((p) => p.sectorId === sectorFilter);
 
+  const barColor = isDark ? '#22d3ee' : '#0891b2';
+  const gridColor = isDark ? 'rgba(148, 163, 184, 0.14)' : 'rgba(15, 23, 42, 0.08)';
+  const tickColor = isDark ? '#94a3b8' : '#64748b';
+
   return (
     <div className="space-y-8">
+      {/* 0. Shop Revenue & Order Analytics */}
+      <section
+        aria-label="Shop revenue and order analytics"
+        className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6 dark:border-slate-400/14 dark:bg-[#0d1225] dark:shadow-none"
+      >
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-semibold text-cyan-700 dark:text-cyan-300">
+              <BarChart3 className="h-4 w-4" aria-hidden="true" />
+              <span>Shop Order &amp; Revenue Overview</span>
+            </div>
+            <h2 className="mt-1 font-display text-lg font-bold text-slate-900 dark:text-slate-50">
+              Sales &amp; Fulfillment Pipeline
+            </h2>
+          </div>
+          <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+            {shopOrderMetrics.pendingOrders} pending fulfillment
+          </span>
+        </div>
+
+        <dl className="mt-4 grid grid-cols-2 gap-3 border-y border-slate-100 py-3.5 sm:grid-cols-4 dark:border-slate-400/10">
+          <div>
+            <dt className="text-[11px] text-slate-500 dark:text-slate-400">Total Shop Orders</dt>
+            <dd className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-slate-50">
+              {shopOrderMetrics.totalOrders}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-[11px] text-slate-500 dark:text-slate-400">Estimated Order Value</dt>
+            <dd className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-cyan-700 dark:text-cyan-300">
+              {shopOrderMetrics.revenueDisplay}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-[11px] text-slate-500 dark:text-slate-400">Approved Review Avg</dt>
+            <dd className="mt-0.5 inline-flex items-center gap-1 font-mono text-lg font-semibold tabular-nums text-amber-600 dark:text-amber-300">
+              <Star className="h-4 w-4 fill-amber-400 text-amber-400" aria-hidden="true" />
+              {shopOrderMetrics.reviewSummary.averageRating !== null
+                ? `${shopOrderMetrics.reviewSummary.averageRating.toFixed(1)} (${shopOrderMetrics.reviewSummary.totalCount})`
+                : `— (${shopOrderMetrics.reviewSummary.totalCount})`}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-[11px] text-slate-500 dark:text-slate-400">Active Promo Codes</dt>
+            <dd className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-emerald-700 dark:text-emerald-300">
+              {coupons.filter((c) => c.active).length} / {coupons.length}
+            </dd>
+          </div>
+        </dl>
+
+        <div className="mt-4 h-[190px] w-full min-w-0">
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart
+              data={shopOrderMetrics.chartData}
+              margin={{ top: 10, right: 12, left: -16, bottom: 0 }}
+            >
+              <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
+              <XAxis
+                dataKey="stage"
+                tick={{ fill: tickColor, fontSize: 11 }}
+                tickLine={false}
+                axisLine={{ stroke: gridColor }}
+              />
+              <YAxis
+                allowDecimals={false}
+                tick={{ fill: tickColor, fontSize: 11 }}
+                tickLine={false}
+                axisLine={false}
+                width={38}
+              />
+              <Tooltip
+                cursor={{ fill: isDark ? 'rgba(34, 211, 238, 0.08)' : 'rgba(8, 145, 178, 0.07)' }}
+                content={<ShopOrderTooltipContent />}
+              />
+              <Bar dataKey="orders" name="Orders" fill={barColor} radius={[4, 4, 0, 0]} maxBarSize={44} />
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      </section>
+
       {/* 1. Shop Full-Screen Lock / Unlock Control */}
       <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6 dark:border-slate-400/14 dark:bg-[#0d1225] dark:shadow-none">
         <div className="flex flex-col gap-4 border-b border-slate-200 pb-5 sm:flex-row sm:items-center sm:justify-between dark:border-slate-400/12">
@@ -842,6 +1233,48 @@ export function AdminShopTab({
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Compare-at Original Price (optional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={SHOP_PRODUCT_PRICE_MAX}
+                  value={compareAtPriceText}
+                  onChange={(e) => setCompareAtPriceText(e.target.value)}
+                  placeholder="e.g., ৳2,100 (shown struck-through)"
+                  className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Stock Count (optional)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={10000}
+                  value={stockCountText}
+                  onChange={(e) => setStockCountText(e.target.value)}
+                  placeholder="e.g., 15 (blank = unlimited)"
+                  className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Sizes / Variants (comma-separated, max {MAX_PRODUCT_VARIANTS})
+                </label>
+                <input
+                  type="text"
+                  value={variantsText}
+                  onChange={(e) => setVariantsText(e.target.value)}
+                  placeholder="e.g., M, L, XL or USB-C, USB-A"
+                  className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                   Specs / Size / Warranty Note (optional)
                 </label>
                 <input
@@ -856,7 +1289,7 @@ export function AdminShopTab({
 
               <div className="sm:col-span-2">
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Product Image URL (HTTPS or Studio Preset)
+                  Main Product Image URL (HTTPS or Studio Preset)
                 </label>
                 <input
                   type="text"
@@ -877,6 +1310,19 @@ export function AdminShopTab({
                     </button>
                   ))}
                 </div>
+              </div>
+
+              <div className="sm:col-span-2 lg:col-span-3">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Extra Gallery Photo URLs (optional, 1 per line, max {MAX_PRODUCT_GALLERY})
+                </label>
+                <textarea
+                  rows={2}
+                  value={galleryImagesText}
+                  onChange={(e) => setGalleryImagesText(e.target.value)}
+                  placeholder="https://example.com/photo-2.jpg"
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+                />
               </div>
             </div>
 
@@ -1011,15 +1457,38 @@ export function AdminShopTab({
                         {product.sectorName}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span>{product.inStock ? 'In Stock' : 'Out of Stock'}</span>
+                      <span>
+                        {product.inStock
+                          ? product.stockCount !== undefined
+                            ? `In Stock (${product.stockCount})`
+                            : 'In Stock'
+                          : 'Out of Stock'}
+                      </span>
                       <span aria-hidden="true">·</span>
                       <span>{product.published ? 'Published' : 'Draft'}</span>
+                      {(product.variants?.length ?? 0) > 0 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>{product.variants!.length} options</span>
+                        </>
+                      )}
+                      {(product.galleryImages?.length ?? 0) > 0 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>{product.galleryImages!.length + 1} photos</span>
+                        </>
+                      )}
                     </div>
                     <p className="mt-0.5 truncate font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
                       {product.title}
                     </p>
                     <p className="mt-0.5 font-mono text-xs font-semibold tabular-nums text-slate-700 dark:text-slate-300">
                       {product.priceText}
+                      {product.compareAtPriceText && (
+                        <span className="ml-2 text-slate-400 line-through">
+                          {product.compareAtPriceText}
+                        </span>
+                      )}
                     </p>
                   </div>
                 </div>
@@ -1064,6 +1533,197 @@ export function AdminShopTab({
             ))}
           </div>
         )}
+      </section>
+
+      {/* 4. Promo & Coupon Code Manager */}
+      <section
+        aria-label="Shop promo codes"
+        className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6 dark:border-slate-400/14 dark:bg-[#0d1225] dark:shadow-none"
+      >
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-semibold text-cyan-700 dark:text-cyan-300">
+              <Tag className="h-4 w-4" aria-hidden="true" />
+              <span>Promotions &amp; Discounts</span>
+            </div>
+            <h2 className="mt-1 font-display text-lg font-bold text-slate-900 dark:text-slate-50">
+              Promo / Coupon Codes ({coupons.length})
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+              Customers can apply active promo codes inside the Shop Cart Drawer and Product Checkout form.
+            </p>
+          </div>
+          {couponsLoading && (
+            <Loader2 className="h-4 w-4 animate-spin text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+          )}
+        </div>
+
+        <form onSubmit={handleCreateCoupon} className="mt-5 grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:grid-cols-2 lg:grid-cols-6 dark:border-slate-400/14 dark:bg-[#090d1c]">
+          <div>
+            <label htmlFor="coupon-code-input" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+              Code
+            </label>
+            <input
+              id="coupon-code-input"
+              type="text"
+              maxLength={24}
+              required
+              value={couponCodeInput}
+              onChange={(e) => setCouponCodeInput(e.target.value.toUpperCase())}
+              placeholder="LAUNCH10"
+              className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs uppercase text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="coupon-type-select" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+              Type
+            </label>
+            <select
+              id="coupon-type-select"
+              value={couponType}
+              onChange={(e) => setCouponType(e.target.value as 'percent' | 'fixed')}
+              className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+            >
+              <option value="percent">Percent (%)</option>
+              <option value="fixed">Fixed Amount</option>
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor="coupon-amount-input" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+              {couponType === 'percent' ? 'Discount %' : 'Amount Off'}
+            </label>
+            <input
+              id="coupon-amount-input"
+              type="number"
+              required
+              min={1}
+              max={couponType === 'percent' ? 90 : 500000}
+              value={couponAmount}
+              onChange={(e) => setCouponAmount(e.target.value)}
+              className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="coupon-min-input" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+              Min Order
+            </label>
+            <input
+              id="coupon-min-input"
+              type="number"
+              min={0}
+              max={1000000}
+              value={couponMinOrder}
+              onChange={(e) => setCouponMinOrder(e.target.value)}
+              className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="coupon-label-input" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+              Display Note (optional)
+            </label>
+            <input
+              id="coupon-label-input"
+              type="text"
+              maxLength={60}
+              value={couponLabel}
+              onChange={(e) => setCouponLabel(e.target.value)}
+              placeholder="e.g., Launch Special"
+              className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+            />
+          </div>
+
+          <div className="flex items-end">
+            <button
+              type="submit"
+              disabled={savingCoupon}
+              className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-lg bg-cyan-600 px-3 text-xs font-semibold text-white hover:bg-cyan-700 cursor-pointer disabled:opacity-60 dark:bg-cyan-400 dark:text-[#070913]"
+            >
+              {savingCoupon ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Percent className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>Add Coupon</span>
+            </button>
+          </div>
+        </form>
+
+        {couponError && (
+          <p
+            role="alert"
+            className="mt-3 rounded-lg border border-orange-300 bg-orange-50 px-3.5 py-2 text-xs text-orange-800 dark:border-orange-400/35 dark:bg-orange-500/12 dark:text-orange-200"
+          >
+            {couponError}
+          </p>
+        )}
+
+        {coupons.length > 0 ? (
+          <div className="mt-4 divide-y divide-slate-200 rounded-xl border border-slate-200 dark:divide-slate-400/12 dark:border-slate-400/14">
+            {coupons.map((coupon) => (
+              <div
+                key={coupon.code}
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="font-mono text-sm font-bold text-slate-900 dark:text-slate-100">
+                    {coupon.code}
+                  </span>
+                  <span aria-hidden="true" className="text-slate-400">·</span>
+                  <span className="font-medium text-cyan-700 dark:text-cyan-300">
+                    {coupon.discountType === 'percent'
+                      ? `${coupon.amount}% OFF`
+                      : `${coupon.amount} OFF`}
+                  </span>
+                  {coupon.minOrderAmount > 0 && (
+                    <>
+                      <span aria-hidden="true" className="text-slate-400">·</span>
+                      <span className="font-mono text-slate-500 dark:text-slate-400">
+                        Min {coupon.minOrderAmount}
+                      </span>
+                    </>
+                  )}
+                  <span aria-hidden="true" className="text-slate-400">·</span>
+                  <span className={coupon.active ? 'text-emerald-700 font-medium dark:text-emerald-300' : 'text-slate-500'}>
+                    {coupon.active ? 'Active' : 'Paused'}
+                  </span>
+                  {coupon.usedCount > 0 && (
+                    <>
+                      <span aria-hidden="true" className="text-slate-400">·</span>
+                      <span className="font-mono text-slate-500 dark:text-slate-400">
+                        {coupon.usedCount} used
+                      </span>
+                    </>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleCouponActive(coupon)}
+                    className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-200"
+                  >
+                    {coupon.active ? 'Pause' : 'Activate'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteCoupon(coupon)}
+                    aria-label={`Delete promo code ${coupon.code}`}
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 text-orange-600 hover:bg-orange-50 cursor-pointer dark:border-slate-400/18 dark:text-orange-300"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : !couponsLoading ? (
+          <p className="mt-4 text-xs text-slate-500 dark:text-slate-400">
+            No promo codes configured yet. Create a code like LAUNCH10 above to offer launch discounts.
+          </p>
+        ) : null}
       </section>
 
       {/* Confirm Delete Modal */}

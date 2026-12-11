@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Loader2, Mail, ShieldCheck, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, History, Loader2, Mail, ShieldCheck, Sparkles, X } from 'lucide-react';
 import {
   DEFAULT_CONTACT_SETTINGS,
   DEFAULT_STAGE_3D_SETTINGS,
@@ -11,7 +11,9 @@ import {
   type ShopProduct,
   type SiteContactSettings,
   type SiteContentSettings,
+  type SiteLanguage,
   type Stage3DSettings,
+  type WishlistStorage,
 } from './types';
 import { CYBER_SERVICES } from './data/cyberServices';
 import { STARTER_SAFETY_GUIDES } from './data/safetyGuides';
@@ -49,6 +51,7 @@ import {
   subscribeToFirebaseAuth,
 } from './lib/firebase';
 import { filterAppsLocal, formatDownloads, formatFileSize, isSafeHttpsUrl } from './utils/apkHelpers';
+import { getUiText, readStoredLanguage, saveStoredLanguage } from './utils/i18n';
 import { cloneDefaultShopConfig } from './utils/shopHelpers';
 import {
   applyThemeToDocument,
@@ -59,12 +62,20 @@ import {
   writeStoredThemePreference,
   type ThemePreference,
 } from './utils/theme';
+import { readWishlist, toggleWishlistApp, toggleWishlistProduct } from './utils/wishlistHelpers';
+import { usePWAInstall } from './hooks/usePWAInstall';
+import { AnnouncementBar } from './components/AnnouncementBar';
 import { BrandMark, Header } from './components/Header';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { HeroShowcase3D } from './components/HeroShowcase3D';
 import { SmartSearchBar, type SearchMode, type SortOption } from './components/SmartSearchBar';
 import { AppCard } from './components/AppCard';
 import { AppDetailModal } from './components/AppDetailModal';
+import { AppRequestModal } from './components/AppRequestModal';
 import { InstallGuideModal } from './components/InstallGuideModal';
+import { OrderTrackingModal } from './components/OrderTrackingModal';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { SecurityToolsSection } from './components/SecurityToolsSection';
 import { CyberServicesSection } from './components/CyberServicesSection';
 import { SafetyGuidesSection } from './components/SafetyGuidesSection';
 import { ShopView } from './components/ShopView';
@@ -133,6 +144,14 @@ export default function App() {
   const [versionHistoryApp, setVersionHistoryApp] = useState<AppRelease | null>(null);
   const [installGuideOpen, setInstallGuideOpen] = useState(false);
   const [inlineGuideOpen, setInlineGuideOpen] = useState(false);
+  const [appRequestOpen, setAppRequestOpen] = useState(false);
+  const [trackOrderOpen, setTrackOrderOpen] = useState(false);
+
+  // Language, Wishlist & PWA state
+  const [language, setLanguage] = useState<SiteLanguage>(() => readStoredLanguage());
+  const [wishlist, setWishlist] = useState<WishlistStorage>(() => readWishlist());
+  const pwa = usePWAInstall();
+  const ui = getUiText(language);
 
   // Search & filter state
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -220,6 +239,48 @@ export default function App() {
     window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 4200);
   }, []);
+
+  useEffect(() => {
+    document.documentElement.lang = language === 'bn' ? 'bn' : 'en';
+  }, [language]);
+
+  const handleToggleLanguage = useCallback(() => {
+    setLanguage((prev) => {
+      const next: SiteLanguage = prev === 'en' ? 'bn' : 'en';
+      saveStoredLanguage(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleSaveApp = useCallback(
+    (app: AppRelease) => {
+      setWishlist((prev) => {
+        const wasSaved = prev.appIds.includes(app.id);
+        const next = toggleWishlistApp(prev, app.id);
+        showToast(
+          wasSaved ? `Removed "${app.name}" from saved items.` : `Saved "${app.name}" to bookmarks.`,
+        );
+        return next;
+      });
+    },
+    [showToast],
+  );
+
+  const handleToggleSaveProduct = useCallback(
+    (product: ShopProduct) => {
+      setWishlist((prev) => {
+        const wasSaved = prev.productIds.includes(product.id);
+        const next = toggleWishlistProduct(prev, product.id);
+        showToast(
+          wasSaved
+            ? `Removed "${product.title}" from saved gear.`
+            : `Saved "${product.title}" to bookmarks.`,
+        );
+        return next;
+      });
+    },
+    [showToast],
+  );
 
   // Subscribe to Google Admin Firebase auth & token refresh
   useEffect(() => {
@@ -624,18 +685,39 @@ export default function App() {
     if (searchMode === 'semantic' && semanticMatches !== null) {
       const liveMap = new Map(apps.map((a) => [a.id, a]));
       return semanticMatches
-        .filter((m) => category === 'All' || m.app.category === category)
+        .filter((m) =>
+          category === 'All'
+            ? true
+            : category === 'Saved'
+              ? wishlist.appIds.includes(m.appId)
+              : m.app.category === category,
+        )
         .map((m) => ({
           app: liveMap.get(m.appId) || m.app,
           score: m.score,
         }));
     }
     const effectiveQuery = searchMode === 'semantic' ? '' : query;
-    return filterAppsLocal(apps, effectiveQuery, category, sortBy).map((app) => ({
+    const baseApps =
+      category === 'Saved' ? apps.filter((a) => wishlist.appIds.includes(a.id)) : apps;
+    const filterCat = category === 'Saved' ? 'All' : category;
+    return filterAppsLocal(baseApps, effectiveQuery, filterCat, sortBy).map((app) => ({
       app,
       score: undefined as number | undefined,
     }));
-  }, [apps, category, query, searchMode, semanticMatches, sortBy]);
+  }, [apps, category, query, searchMode, semanticMatches, sortBy, wishlist.appIds]);
+
+  const recentUpdatedApps = useMemo(() => {
+    return [...apps]
+      .filter((app) => {
+        if ((app.versionHistory?.length ?? 0) > 0) return true;
+        const parsed = Date.parse(app.releaseDate);
+        if (!Number.isFinite(parsed)) return false;
+        return Date.now() - parsed <= 21 * 86_400_000;
+      })
+      .sort((a, b) => b.releaseDate.localeCompare(a.releaseDate))
+      .slice(0, 3);
+  }, [apps]);
 
   const totalDownloads = useMemo(
     () => apps.reduce((sum, a) => sum + (a.downloads || 0), 0),
@@ -652,18 +734,36 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#f8fafc] text-slate-900 flex flex-col transition-colors duration-200 dark:bg-[#070913] dark:text-slate-100">
+      <AnnouncementBar
+        announcement={siteContent.announcement}
+        onJumpToSection={jumpToSection}
+        onNavigate={navigate}
+      />
+
       <Header
         currentRoute={route}
         resolvedTheme={resolvedTheme}
         isSystemTheme={themePreference === 'system'}
+        language={language}
         brandName={siteContent.brand.name}
         visibility={siteContent.visibility}
+        pwa={{
+          canInstallPrompt: pwa.canInstallPrompt,
+          isInstalled: pwa.isInstalled,
+          isIOS: pwa.isIOS,
+          onInstall: pwa.triggerInstall,
+        }}
         onToggleTheme={handleToggleTheme}
+        onToggleLanguage={handleToggleLanguage}
         onNavigate={navigate}
         onJumpToSection={jumpToSection}
         onOpenInstallGuide={() => setInstallGuideOpen(true)}
+        onOpenAppRequest={() => setAppRequestOpen(true)}
+        onOpenTrackOrder={() => setTrackOrderOpen(true)}
         onFocusSearch={focusSearch}
       />
+
+      <OfflineIndicator isOnline={pwa.isOnline} language={language} />
 
       {route === 'admin' ? (
         <div className="flex-1">
@@ -711,6 +811,10 @@ export default function App() {
           isAdmin={isAdmin}
           brandName={siteContent.brand.name}
           contactSettings={contactSettings}
+          savedProductIds={wishlist.productIds}
+          language={language}
+          onToggleSaveProduct={handleToggleSaveProduct}
+          onOpenOrderTracking={() => setTrackOrderOpen(true)}
           onBackToStore={() => navigate('store')}
           onOpenAdminShop={() => {
             setRequestedAdminTab('shop');
@@ -792,13 +896,24 @@ export default function App() {
                   {siteContent.catalog.subtitle}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setInstallGuideOpen(true)}
-                className="self-start text-xs font-medium text-cyan-700 underline-offset-4 hover:text-cyan-800 hover:underline sm:self-auto whitespace-nowrap cursor-pointer dark:text-cyan-300 dark:hover:text-cyan-200"
-              >
-                Full installation guide
-              </button>
+              <div className="flex flex-wrap items-center gap-4">
+                <button
+                  type="button"
+                  data-testid="catalog-request-app-btn"
+                  onClick={() => setAppRequestOpen(true)}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-violet-700 underline-offset-4 hover:text-violet-800 hover:underline whitespace-nowrap cursor-pointer dark:text-violet-300 dark:hover:text-violet-200"
+                >
+                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{ui.hero.requestCustomApp}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInstallGuideOpen(true)}
+                  className="self-start text-xs font-medium text-cyan-700 underline-offset-4 hover:text-cyan-800 hover:underline sm:self-auto whitespace-nowrap cursor-pointer dark:text-cyan-300 dark:hover:text-cyan-200"
+                >
+                  {ui.hero.howToInstall}
+                </button>
+              </div>
             </div>
 
             {/* Search, Multimodal Smart Match & Category Toolbar */}
@@ -829,8 +944,38 @@ export default function App() {
                 onClearAll={handleClearSearch}
                 resultCount={displayedItems.length}
                 totalCount={apps.length}
+                savedCount={wishlist.appIds.length}
+                language={language}
               />
             </div>
+
+            {/* Recent Release Updates / Changelog Strip */}
+            {recentUpdatedApps.length > 0 && category === 'All' && !query.trim() && searchMode === 'keyword' && (
+              <div
+                data-testid="recent-updates-strip"
+                className="mt-5 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs shadow-xs dark:border-slate-400/14 dark:bg-[#0b1022] dark:shadow-none"
+              >
+                <span className="inline-flex items-center gap-1.5 font-semibold text-cyan-700 dark:text-cyan-300">
+                  <History className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{ui.hero.recentUpdates}:</span>
+                </span>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                  {recentUpdatedApps.map((upd) => (
+                    <button
+                      key={upd.id}
+                      type="button"
+                      onClick={() => setVersionHistoryApp(upd)}
+                      className="inline-flex items-center gap-1.5 text-slate-700 transition-colors hover:text-cyan-700 cursor-pointer dark:text-slate-200 dark:hover:text-cyan-300"
+                    >
+                      <span className="font-semibold">{upd.name}</span>
+                      <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        {upd.version}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Collapsible "How to Install APK" Quick Banner */}
             <div className="mt-6 rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-400/14 dark:bg-[#0b1022] dark:shadow-none">
@@ -928,11 +1073,14 @@ export default function App() {
             ) : displayedItems.length === 0 ? (
               <div className="mt-8 rounded-xl border border-slate-200 bg-white px-6 py-14 text-center shadow-xs dark:border-slate-400/14 dark:bg-[#0d1225] dark:shadow-none">
                 <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
-                  No matching apps found
+                  {category === 'Saved' && wishlist.appIds.length === 0
+                    ? ui.catalog.savedFilter
+                    : 'No matching apps found'}
                 </h3>
                 <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
-                  Try another keyword, clear your category filter, or switch to Smart Match to
-                  search by meaning.
+                  {category === 'Saved' && wishlist.appIds.length === 0
+                    ? ui.catalog.emptySaved
+                    : 'Try another keyword, clear your category filter, or switch to Smart Match to search by meaning.'}
                 </p>
                 <button
                   type="button"
@@ -954,15 +1102,25 @@ export default function App() {
                     similarityScore={score}
                     isSelectedIn3D={isAdmin && selected3DApp?.id === app.id}
                     canControl3D={isAdmin}
+                    isSaved={wishlist.appIds.includes(app.id)}
+                    language={language}
                     onDownload={handleDirectDownload}
                     onOpenDetails={(a) => setDetailApp(a)}
                     onOpenVersionHistory={(a) => setVersionHistoryApp(a)}
                     onPreviewIn3D={handlePreviewIn3D}
+                    onToggleSave={handleToggleSaveApp}
                   />
                 ))}
               </div>
             )}
           </section>
+
+          {/* Interactive Client-Side Security Tools */}
+          <SecurityToolsSection
+            apps={apps}
+            language={language}
+            onOpenAppDetails={(a) => setDetailApp(a)}
+          />
 
           {/* Authorized Cybersecurity Services & Client Request Section */}
           {siteContent.visibility.showServices && (
@@ -979,6 +1137,7 @@ export default function App() {
           <SafetyGuidesSection
             guides={guides}
             initialGuideId={initialGuideId}
+            preferredLanguage={language}
             onRequestHelp={() => jumpToSection('services')}
             onNotify={showToast}
           />
@@ -1109,22 +1268,51 @@ export default function App() {
                 onClick={() => setInstallGuideOpen(true)}
                 className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
               >
-                How to Install APK
+                {ui.hero.howToInstall}
+              </button>
+              <button
+                type="button"
+                onClick={() => jumpToSection('security-tools')}
+                className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
+              >
+                {ui.nav.tools}
               </button>
               <button
                 type="button"
                 onClick={() => jumpToSection('guides')}
                 className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
               >
-                Safety Guides
+                {ui.nav.guides}
               </button>
+              <button
+                type="button"
+                onClick={() => setTrackOrderOpen(true)}
+                className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
+              >
+                {ui.footer.trackOrder}
+              </button>
+              <button
+                type="button"
+                onClick={() => setAppRequestOpen(true)}
+                className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
+              >
+                {ui.footer.requestApp}
+              </button>
+              <PWAInstallButton
+                canInstallPrompt={pwa.canInstallPrompt}
+                isInstalled={pwa.isInstalled}
+                isIOS={pwa.isIOS}
+                language={language}
+                onInstall={pwa.triggerInstall}
+                variant="footer"
+              />
               {siteContent.visibility.showFaq && (
                 <button
                   type="button"
                   onClick={() => jumpToSection('faq')}
                   className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
                 >
-                  FAQ
+                  {ui.nav.faq}
                 </button>
               )}
               <button
@@ -1132,14 +1320,14 @@ export default function App() {
                 onClick={() => setLegalTab('privacy')}
                 className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
               >
-                Privacy Policy
+                {ui.footer.privacy}
               </button>
               <button
                 type="button"
                 onClick={() => setLegalTab('security')}
                 className="transition-colors hover:text-slate-900 cursor-pointer dark:hover:text-slate-200"
               >
-                Security &amp; Terms
+                {ui.footer.security}
               </button>
               {siteContent.visibility.showAbout && (
                 <button
@@ -1158,7 +1346,7 @@ export default function App() {
                 }}
                 className="transition-colors hover:text-slate-900 dark:hover:text-slate-200"
               >
-                Shop
+                {ui.nav.shop}
               </a>
               <a
                 href="/admin"
@@ -1168,23 +1356,26 @@ export default function App() {
                 }}
                 className="transition-colors hover:text-slate-900 dark:hover:text-slate-200"
               >
-                Admin
+                {ui.nav.admin}
               </a>
             </div>
           </div>
         </div>
       </footer>
 
-      {/* Detail, Version History, Install Guide & Legal Policy Modals */}
+      {/* Detail, Version History, Install Guide, Order Tracking, App Request & Legal Policy Modals */}
       <AppDetailModal
         app={detailApp}
         canControl3D={isAdmin}
+        isSaved={detailApp ? wishlist.appIds.includes(detailApp.id) : false}
+        language={language}
         onClose={() => setDetailApp(null)}
         onDownload={handleDirectDownload}
         onPreviewIn3D={handlePreviewIn3D}
         onSelectApp={(a) => setDetailApp(a)}
         onOpenInstallGuide={() => setInstallGuideOpen(true)}
         onOpenVersionHistory={(a) => setVersionHistoryApp(a)}
+        onToggleSave={handleToggleSaveApp}
         onNotify={showToast}
       />
 
@@ -1203,6 +1394,21 @@ export default function App() {
         open={installGuideOpen}
         guideContent={siteContent.installGuide}
         onClose={() => setInstallGuideOpen(false)}
+      />
+
+      <AppRequestModal
+        open={appRequestOpen}
+        language={language}
+        cloudConnected={cloudConnected}
+        onClose={() => setAppRequestOpen(false)}
+        onNotify={showToast}
+      />
+
+      <OrderTrackingModal
+        open={trackOrderOpen}
+        language={language}
+        cloudConnected={cloudConnected}
+        onClose={() => setTrackOrderOpen(false)}
       />
 
       <LegalModal

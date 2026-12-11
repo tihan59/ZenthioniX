@@ -304,7 +304,7 @@
         },
         "kind": {
           "type": "string",
-          "enum": ["service", "app_review", "shop_order", "shop_review"]
+          "enum": ["service", "app_review", "shop_order", "shop_review", "app_request"]
         },
         "name": {
           "type": "string",
@@ -719,6 +719,11 @@
           "minLength": 1,
           "maxLength": 48
         },
+        "compareAtPriceText": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 48
+        },
         "specs": {
           "type": "string",
           "minLength": 0,
@@ -733,6 +738,17 @@
           "type": "string",
           "minLength": 0,
           "maxLength": 300
+        },
+        "galleryImages": {
+          "type": "array",
+          "maxItems": 5
+        },
+        "variants": {
+          "type": "array",
+          "maxItems": 10
+        },
+        "stockCount": {
+          "type": "number"
         },
         "inStock": {
           "type": "boolean"
@@ -781,6 +797,39 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ShopCoupon": {
+      "title": "ShopCoupon",
+      "description": "Admin-managed Shop promo/discount coupon keyed by uppercase code.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "discountType": { "type": "string", "enum": ["percent", "fixed"] },
+        "amount": { "type": "number" },
+        "minOrderAmount": { "type": "number" },
+        "active": { "type": "boolean" },
+        "label": { "type": "string", "maxLength": 60 },
+        "usedCount": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "discountType", "amount", "minOrderAmount", "active", "label", "usedCount", "ownerId", "createdAt", "updatedAt"]
+    },
+    "OrderTrackingStatus": {
+      "title": "OrderTrackingStatus",
+      "description": "PII-stripped public order stage document keyed by order reference code.",
+      "type": "object",
+      "properties": {
+        "referenceCode": { "type": "string", "minLength": 3, "maxLength": 24 },
+        "status": { "type": "string", "enum": ["new", "in_progress", "replied", "closed"] },
+        "stageLabel": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "itemSummary": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "trackingNote": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["referenceCode", "status", "stageLabel", "itemSummary", "trackingNote", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -843,6 +892,18 @@
         "$ref": "#/entities/DownloadAnalyticsDay"
       },
       "description": "Daily APK download statistics aggregated per UTC date. Admin-only read/write."
+    },
+    "/coupons/{code}": {
+      "schema": {
+        "$ref": "#/entities/ShopCoupon"
+      },
+      "description": "Promo coupon codes. Public single-code get allowed only when active == true; listing and writes restricted to verified admins."
+    },
+    "/orderStatus/{refCode}": {
+      "schema": {
+        "$ref": "#/entities/OrderTrackingStatus"
+      },
+      "description": "PII-stripped order delivery stage lookup by reference code. Single-doc get allowed; listing forbidden; updates admin-only."
     }
   }
 }

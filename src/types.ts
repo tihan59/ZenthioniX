@@ -124,10 +124,16 @@ export interface CyberService {
   iconKey: CyberServiceIconKey;
 }
 
-export type InquiryKind = 'service' | 'app_review' | 'shop_order' | 'shop_review';
+export type InquiryKind =
+  | 'service'
+  | 'app_review'
+  | 'shop_order'
+  | 'shop_review'
+  | 'app_request';
 export type InquiryContactMethod = 'whatsapp' | 'email' | 'facebook' | 'none';
 export type InquiryUrgency = 'standard' | 'urgent';
 export type InquiryStatus = 'new' | 'in_progress' | 'replied' | 'closed';
+export type SiteLanguage = 'en' | 'bn';
 
 export interface ServiceInquiry {
   id: string;
@@ -147,6 +153,8 @@ export interface ServiceInquiry {
   message: string;
   status: InquiryStatus;
   adminNote: string;
+  trackingNote?: string;
+  couponCode?: string;
   isPublic?: boolean;
   approvedAt?: string;
   createdAt: string;
@@ -243,6 +251,15 @@ export interface SiteContentSettings {
     privacySections: LegalPolicySection[];
     securitySections: LegalPolicySection[];
   };
+  announcement?: SiteAnnouncement;
+}
+
+export interface SiteAnnouncement {
+  enabled: boolean;
+  text: string;
+  ctaLabel: string;
+  ctaHref: string;
+  accentColor: AccentColor;
 }
 
 export interface DailyDownloadRecord {
@@ -301,9 +318,13 @@ export interface ShopProduct {
   sectorId: string;
   sectorName: string;
   priceText: string;
+  compareAtPriceText?: string;
   specs: string;
   description: string;
   imageUrl: string;
+  galleryImages?: string[];
+  variants?: string[];
+  stockCount?: number;
   inStock: boolean;
   featured: boolean;
   published: boolean;
@@ -321,6 +342,36 @@ export interface ShopCartItem {
   imageUrl: string;
   quantity: number;
   note: string;
+  selectedVariant?: string;
+}
+
+export type CouponDiscountType = 'percent' | 'fixed';
+
+export interface ShopCoupon {
+  code: string;
+  discountType: CouponDiscountType;
+  amount: number;
+  minOrderAmount: number;
+  active: boolean;
+  label: string;
+  usedCount: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface OrderTrackingStatus {
+  referenceCode: string;
+  status: InquiryStatus;
+  stageLabel: string;
+  itemSummary: string;
+  trackingNote: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WishlistStorage {
+  appIds: string[];
+  productIds: string[];
 }
 
 

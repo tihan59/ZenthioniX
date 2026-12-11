@@ -1068,6 +1068,7 @@ export function AdminPanel({
           cloudConnected={cloudConnected}
           shopConfig={shopConfig}
           shopProducts={shopProducts}
+          inquiries={inquiries}
           onShopConfigChanged={onShopConfigChanged}
           onShopProductsChanged={onShopProductsChanged}
           onOpenShopPage={onOpenShopPage}

@@ -7,6 +7,7 @@ import {
   HelpCircle,
   Layout,
   Loader2,
+  Megaphone,
   Plus,
   RotateCcw,
   Save,
@@ -16,7 +17,7 @@ import {
   Upload,
   User,
 } from 'lucide-react';
-import type { SiteContentSettings } from '../types';
+import type { AccentColor, SiteContentSettings } from '../types';
 import { DEFAULT_AVATAR_URL, DEFAULT_SITE_CONTENT } from '../data/defaultSiteContent';
 import { resetSiteContent, updateSiteContent, uploadAdminAvatar } from '../lib/api';
 import { getFirebaseIdToken, saveSiteContentToFirestore } from '../lib/firebase';
@@ -394,6 +395,144 @@ export function AdminSiteContentTab({
                 })}
               </div>
             </div>
+
+            {/* Top Announcement / Notice Bar Editor */}
+            {(() => {
+              const ann = draft.announcement ?? DEFAULT_SITE_CONTENT.announcement!;
+              const ACCENTS: Array<{ id: AccentColor; label: string; dot: string }> = [
+                { id: 'cyan', label: 'Cyan', dot: 'bg-cyan-500' },
+                { id: 'violet', label: 'Violet', dot: 'bg-violet-500' },
+                { id: 'orange', label: 'Orange', dot: 'bg-orange-500' },
+              ];
+              return (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-5 dark:border-slate-400/14 dark:bg-[#090d1c]">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <Megaphone className="h-4 w-4 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+                      <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        Top Announcement Notice Bar
+                      </h3>
+                    </div>
+                    <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer dark:text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={ann.enabled}
+                        onChange={(e) =>
+                          patchDraft((p) => ({
+                            ...p,
+                            announcement: {
+                              ...(p.announcement ?? DEFAULT_SITE_CONTENT.announcement!),
+                              enabled: e.target.checked,
+                            },
+                          }))
+                        }
+                        className="h-4 w-4 accent-cyan-600 cursor-pointer"
+                      />
+                      <span>Enable Notice Bar</span>
+                    </label>
+                  </div>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    Show a slim dismissible banner above the site header for new releases, coupons, or announcements.
+                  </p>
+
+                  <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <div className="sm:col-span-2">
+                      <label htmlFor="cms-ann-text" className={LABEL_CLS}>
+                        Announcement Message
+                      </label>
+                      <input
+                        id="cms-ann-text"
+                        type="text"
+                        maxLength={180}
+                        value={ann.text}
+                        onChange={(e) =>
+                          patchDraft((p) => ({
+                            ...p,
+                            announcement: {
+                              ...(p.announcement ?? DEFAULT_SITE_CONTENT.announcement!),
+                              text: e.target.value,
+                            },
+                          }))
+                        }
+                        placeholder="New builds and verified gear drop weekly..."
+                        className={INPUT_CLS}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="cms-ann-cta-label" className={LABEL_CLS}>
+                        Button Text (optional)
+                      </label>
+                      <input
+                        id="cms-ann-cta-label"
+                        type="text"
+                        maxLength={32}
+                        value={ann.ctaLabel}
+                        onChange={(e) =>
+                          patchDraft((p) => ({
+                            ...p,
+                            announcement: {
+                              ...(p.announcement ?? DEFAULT_SITE_CONTENT.announcement!),
+                              ctaLabel: e.target.value,
+                            },
+                          }))
+                        }
+                        placeholder="e.g., Open Tools or Visit Shop"
+                        className={INPUT_CLS}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="cms-ann-cta-href" className={LABEL_CLS}>
+                        Target Section or Link (#section, /shop, or https://...)
+                      </label>
+                      <input
+                        id="cms-ann-cta-href"
+                        type="text"
+                        maxLength={240}
+                        value={ann.ctaHref}
+                        onChange={(e) =>
+                          patchDraft((p) => ({
+                            ...p,
+                            announcement: {
+                              ...(p.announcement ?? DEFAULT_SITE_CONTENT.announcement!),
+                              ctaHref: e.target.value,
+                            },
+                          }))
+                        }
+                        placeholder="#security-tools or /shop"
+                        className={INPUT_CLS}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="mt-4 flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-medium text-slate-600 dark:text-slate-400">Bar Accent:</span>
+                    {ACCENTS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() =>
+                          patchDraft((p) => ({
+                            ...p,
+                            announcement: {
+                              ...(p.announcement ?? DEFAULT_SITE_CONTENT.announcement!),
+                              accentColor: opt.id,
+                            },
+                          }))
+                        }
+                        className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 cursor-pointer ${
+                          ann.accentColor === opt.id
+                            ? 'border-cyan-500 bg-white text-slate-900 dark:bg-[#1a2240] dark:text-white'
+                            : 'border-slate-200 text-slate-600 dark:border-slate-400/18 dark:text-slate-400'
+                        }`}
+                      >
+                        <span className={`h-2 w-2 rounded-full ${opt.dot}`} />
+                        <span>{opt.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
           </>
         )}
 

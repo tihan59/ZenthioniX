@@ -17,6 +17,7 @@ import {
 interface SafetyGuidesSectionProps {
   guides: SafetyGuide[];
   initialGuideId?: string | null;
+  preferredLanguage?: GuideLanguage;
   onRequestHelp: () => void;
   onNotify: (msg: string) => void;
 }
@@ -98,10 +99,12 @@ const UI_COPY = {
 export function SafetyGuidesSection({
   guides,
   initialGuideId = null,
+  preferredLanguage,
   onRequestHelp,
   onNotify,
 }: SafetyGuidesSectionProps) {
   const [language, setLanguage] = useState<GuideLanguage>(() => {
+    if (preferredLanguage) return preferredLanguage;
     if (initialGuideId) {
       const target = guides.find((g) => g.id === initialGuideId && g.published);
       if (target) {
@@ -116,6 +119,12 @@ export function SafetyGuidesSection({
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [activeGuide, setActiveGuide] = useState<SafetyGuide | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!preferredLanguage) return;
+    setLanguage(preferredLanguage);
+    setSelectedCategory('All');
+  }, [preferredLanguage]);
 
   const publishedGuides = useMemo(
     () => filterSafetyGuides(guides, 'All', false, 'all'),

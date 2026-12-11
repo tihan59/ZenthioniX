@@ -10,7 +10,9 @@
    - `/config/{configId}`: Only fixed public storefront config document IDs (`siteContent`, `contact`, `stage`, `servicesMeta`, `guidesMeta`) may be read via `get`; `list` is explicitly denied (`allow list: if false;`).
 3. **PII Split-Collection Isolation**:
    - `/inquiries/{inquiryId}` contains private customer contact info (`contactValue`, `adminNote`, `targetScope`). Only verified admins (`isAdmin()`) may `get`, `list`, `update`, or `delete`. Public visitors may `create` new inquiries only when enforcing `status == 'new'`, `adminNote == ''`, `isPublic == false`, server timestamps (`request.time`), and strict length bounds.
-   - Approved app reviews are projected (stripped of email/contact/adminNote) into `/reviews/{reviewId}` solely by a verified admin.
+   - Approved app/shop reviews are projected (stripped of email/contact/adminNote) into `/reviews/{reviewId}` solely by a verified admin.
+   - Public order tracking reads only from `/orderStatus/{refCode}` via exact `get` lookup (`list` is strictly denied), storing zero PII (`status`, `stageLabel`, `itemSummary`, `trackingNote`, timestamps only).
+   - Promo codes in `/coupons/{code}` allow single-doc `get` only when `active == true`, while `list` and writes are strictly admin-only.
 4. **Admin-Only Mutations & No Self-Assigned Roles**:
    - `isAdmin()` requires `request.auth != null && request.auth.token.email_verified == true` AND either bootstrap email `zenthionixhelp@gmail.com` or verified membership in `/admins/{uid}`.
    - Non-admin users cannot `get`, `list`, `create`, `update`, or `delete` `/admins/{adminUid}` or mutate `/config/*`, `/services/*`, `/apps/*`, or `/reviews/*`.

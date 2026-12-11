@@ -9,8 +9,10 @@ import {
   Mail,
   RefreshCw,
   Save,
+  Sparkles,
   Star,
   Trash2,
+  Truck,
 } from 'lucide-react';
 import { deleteAdminInquiry, updateAdminInquiry } from '../lib/api';
 import {
@@ -53,14 +55,19 @@ const METHOD_LABEL: Record<ServiceInquiry['contactMethod'], string> = {
   none: 'Not provided',
 };
 
-function getInquiryKind(item: ServiceInquiry): 'service' | 'app_review' | 'shop_order' | 'shop_review' {
+function getInquiryKind(
+  item: ServiceInquiry,
+): 'service' | 'app_review' | 'shop_order' | 'shop_review' | 'app_request' {
   if (item.kind === 'app_review') return 'app_review';
   if (item.kind === 'shop_order') return 'shop_order';
   if (item.kind === 'shop_review') return 'shop_review';
+  if (item.kind === 'app_request') return 'app_request';
   return 'service';
 }
 
-function isReviewKind(kind: 'service' | 'app_review' | 'shop_order' | 'shop_review'): boolean {
+function isReviewKind(
+  kind: 'service' | 'app_review' | 'shop_order' | 'shop_review' | 'app_request',
+): boolean {
   return kind === 'app_review' || kind === 'shop_review';
 }
 
@@ -122,10 +129,11 @@ export function AdminInboxTab({
 }: AdminInboxTabProps) {
   const [filter, setFilter] = useState<'all' | InquiryStatus>('all');
   const [kindFilter, setKindFilter] = useState<
-    'all' | 'service' | 'shop_order' | 'shop_review' | 'app_review'
+    'all' | 'service' | 'shop_order' | 'shop_review' | 'app_review' | 'app_request'
   >('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
+  const [trackingNoteDrafts, setTrackingNoteDrafts] = useState<Record<string, string>>({});
   const [savingId, setSavingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -144,10 +152,13 @@ export function AdminInboxTab({
   const currentNote = selected
     ? (noteDrafts[selected.id] ?? selected.adminNote ?? '')
     : '';
+  const currentTrackingNote = selected
+    ? (trackingNoteDrafts[selected.id] ?? selected.trackingNote ?? '')
+    : '';
 
   const applyPatch = async (
     item: ServiceInquiry,
-    patch: { status?: InquiryStatus; adminNote?: string; isPublic?: boolean },
+    patch: { status?: InquiryStatus; adminNote?: string; trackingNote?: string; isPublic?: boolean },
   ): Promise<ServiceInquiry> => {
     const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
     let updated: ServiceInquiry;
@@ -189,6 +200,20 @@ export function AdminInboxTab({
       onNotify(`Saved note for ${item.referenceCode}.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to save note.');
+    } finally {
+      setSavingId(null);
+    }
+  };
+
+  const handleSaveTrackingNote = async (item: ServiceInquiry) => {
+    const trackingNote = trackingNoteDrafts[item.id] ?? item.trackingNote ?? '';
+    setSavingId(item.id);
+    try {
+      const updated = await applyPatch(item, { trackingNote });
+      onUpdated(updated);
+      onNotify(`Updated public order tracking status for ${item.referenceCode}.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to save tracking note.');
     } finally {
       setSavingId(null);
     }
@@ -250,6 +275,7 @@ export function AdminInboxTab({
     shop_order: inquiries.filter((i) => getInquiryKind(i) === 'shop_order').length,
     shop_review: inquiries.filter((i) => getInquiryKind(i) === 'shop_review').length,
     app_review: inquiries.filter((i) => getInquiryKind(i) === 'app_review').length,
+    app_request: inquiries.filter((i) => getInquiryKind(i) === 'app_request').length,
   };
 
   const counts = {
@@ -274,6 +300,7 @@ export function AdminInboxTab({
               [
                 ['all', 'All'],
                 ['service', 'Services'],
+                ['app_request', 'App Requests'],
                 ['shop_order', 'Shop Orders'],
                 ['shop_review', 'Shop Reviews'],
                 ['app_review', 'App Reviews'],
@@ -428,6 +455,17 @@ export function AdminInboxTab({
                         <span className="text-cyan-700 font-medium dark:text-cyan-300">Shop Order</span>
                       </>
                     )}
+                    {getInquiryKind(item) === 'app_request' && (
+                      <>
+                        <span aria-hidden="true" className="text-slate-400 dark:text-slate-600">
+                          ·
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-emerald-700 font-medium dark:text-emerald-300">
+                          <Sparkles className="h-3 w-3" aria-hidden="true" />
+                          App Request
+                        </span>
+                      </>
+                    )}
                     {(getInquiryKind(item) === 'app_review' ||
                       getInquiryKind(item) === 'shop_review') && (
                       <>
@@ -479,6 +517,11 @@ export function AdminInboxTab({
                     {getInquiryKind(selected) === 'shop_order' && (
                       <span className="ml-2 text-cyan-700 dark:text-cyan-300">
                         · Shop Order
+                      </span>
+                    )}
+                    {getInquiryKind(selected) === 'app_request' && (
+                      <span className="ml-2 text-emerald-700 dark:text-emerald-300">
+                        · App Request
                       </span>
                     )}
                     {getInquiryKind(selected) === 'shop_review' && (
@@ -557,7 +600,9 @@ export function AdminInboxTab({
                         ? 'Shop Product'
                         : getInquiryKind(selected) === 'shop_order'
                           ? 'Delivery Location & Order Summary'
-                          : 'Target Website / App'}
+                          : getInquiryKind(selected) === 'app_request'
+                            ? 'Requested Category / Focus'
+                            : 'Target Website / App'}
                   </p>
                   <p className="mt-1 break-all text-xs text-slate-700 dark:text-slate-200">
                     {selected.targetScope || 'Not specified'}
@@ -652,6 +697,46 @@ export function AdminInboxTab({
                       </>
                     )}
                   </button>
+                </div>
+              )}
+
+              {/* Public Order Tracking Note (only shown to customer when they check order status by ref code — zero PII exposed) */}
+              {getInquiryKind(selected) === 'shop_order' && (
+                <div className="mt-5 rounded-xl border border-cyan-500/25 bg-cyan-50/60 p-4 dark:border-cyan-400/20 dark:bg-cyan-400/6">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    <Truck className="h-4 w-4 text-cyan-700 dark:text-cyan-300" aria-hidden="true" />
+                    <label htmlFor="inbox-tracking-note">
+                      Public Order Tracking Note (shown on Track Order for {selected.referenceCode})
+                    </label>
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
+                    Customer name, phone, and address remain strictly private. Only delivery stage and this note appear when tracked.
+                  </p>
+                  <div className="mt-2.5 flex flex-col gap-2 sm:flex-row sm:items-center">
+                    <input
+                      id="inbox-tracking-note"
+                      type="text"
+                      maxLength={240}
+                      value={currentTrackingNote}
+                      onChange={(e) =>
+                        setTrackingNoteDrafts((prev) => ({
+                          ...prev,
+                          [selected.id]: e.target.value,
+                        }))
+                      }
+                      placeholder="e.g., Dispatched via Steadfast Courier · Parcel #STF-88412"
+                      className="min-h-[38px] flex-1 rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-400/20 dark:bg-[#090d1c] dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      disabled={savingId === selected.id}
+                      onClick={() => void handleSaveTrackingNote(selected)}
+                      className="inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-cyan-600 px-3.5 text-xs font-semibold text-white hover:bg-cyan-700 disabled:opacity-60 cursor-pointer dark:bg-cyan-400 dark:text-[#070913]"
+                    >
+                      <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Update Tracking</span>
+                    </button>
+                  </div>
                 </div>
               )}
 

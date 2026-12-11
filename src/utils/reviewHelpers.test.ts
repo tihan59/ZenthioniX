@@ -2,9 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ServiceInquiry } from '../types';
 import {
+  extractShopProductId,
   filterAllPublicShopReviews,
+  filterAndSortReviews,
   filterPublicReviewsForApp,
   filterPublicReviewsForShopProduct,
+  filterReviewsForPublishedShopProducts,
+  getRatingBreakdown,
   isSafeScreenshotUrl,
   reconcileKeptScreenshots,
   summarizeReviewRatings,
@@ -167,4 +171,43 @@ test('shop_review inquiries filter cleanly per product and strip PII', () => {
   const allShopReviews = filterAllPublicShopReviews(items);
   assert.equal(allShopReviews.length, 1);
 });
+
+test('getRatingBreakdown computes per-star counts, percentages, and published product filtering', () => {
+  const reviews = [
+    toPublicReview(makeInquiry({ id: 'r1', kind: 'shop_review', appId: 'shop:hoodie', rating: 5, createdAt: '2026-12-03T10:00:00.000Z' }))!,
+    toPublicReview(makeInquiry({ id: 'r2', kind: 'shop_review', appId: 'shop:hoodie', rating: 5, createdAt: '2026-12-02T10:00:00.000Z' }))!,
+    toPublicReview(makeInquiry({ id: 'r3', kind: 'shop_review', appId: 'shop:hoodie', rating: 4, createdAt: '2026-12-04T10:00:00.000Z' }))!,
+    toPublicReview(makeInquiry({ id: 'r4', kind: 'shop_review', appId: 'shop:draft-item', rating: 2, createdAt: '2026-12-05T10:00:00.000Z' }))!,
+  ];
+
+  const hoodieOnly = reviews.filter((r) => r.appId === 'shop:hoodie');
+  const summary = getRatingBreakdown(hoodieOnly);
+  assert.equal(summary.totalCount, 3);
+  assert.equal(summary.ratedCount, 3);
+  assert.equal(summary.averageRating, 4.7);
+  assert.deepEqual(
+    summary.breakdown.map((b) => ({ stars: b.stars, count: b.count, percentage: b.percentage })),
+    [
+      { stars: 5, count: 2, percentage: 67 },
+      { stars: 4, count: 1, percentage: 33 },
+      { stars: 3, count: 0, percentage: 0 },
+      { stars: 2, count: 0, percentage: 0 },
+      { stars: 1, count: 0, percentage: 0 },
+    ],
+  );
+
+  const publishedOnly = filterReviewsForPublishedShopProducts(reviews, [
+    { id: 'hoodie', published: true },
+    { id: 'draft-item', published: false },
+  ]);
+  assert.equal(publishedOnly.length, 3);
+  assert.equal(extractShopProductId('shop:hoodie'), 'hoodie');
+
+  const fourStarsOnly = filterAndSortReviews(hoodieOnly, { starFilter: 4 });
+  assert.deepEqual(fourStarsOnly.map((r) => r.id), ['r3']);
+
+  const lowestFirst = filterAndSortReviews(hoodieOnly, { sortBy: 'lowest' });
+  assert.deepEqual(lowestFirst.map((r) => r.id), ['r3', 'r1', 'r2']);
+});
+
 

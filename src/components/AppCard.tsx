@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Box, ChevronRight, Download, History } from 'lucide-react';
-import type { AppRelease } from '../types';
+import { Box, ChevronRight, Download, Heart, History } from 'lucide-react';
+import type { AppRelease, SiteLanguage } from '../types';
 import { formatDownloads, formatReleaseDate } from '../utils/apkHelpers';
 import {
   NEUTRAL_TILT_TRANSFORM,
@@ -8,6 +8,7 @@ import {
   buildCardTiltTransform,
   computeTiltState,
 } from '../utils/cardTilt';
+import { getUiText } from '../utils/i18n';
 import { AppIcon } from './AppIcon';
 
 interface AppCardProps {
@@ -15,10 +16,13 @@ interface AppCardProps {
   similarityScore?: number;
   isSelectedIn3D: boolean;
   canControl3D: boolean;
+  isSaved?: boolean;
+  language?: SiteLanguage;
   onDownload: (app: AppRelease) => void;
   onOpenDetails: (app: AppRelease) => void;
   onOpenVersionHistory: (app: AppRelease) => void;
   onPreviewIn3D: (app: AppRelease) => void;
+  onToggleSave?: (app: AppRelease) => void;
 }
 
 const ACCENT_CATEGORY_TEXT: Record<AppRelease['accentColor'], string> = {
@@ -27,21 +31,34 @@ const ACCENT_CATEGORY_TEXT: Record<AppRelease['accentColor'], string> = {
   orange: 'text-orange-700 dark:text-orange-300',
 };
 
+function isAppRecentlyUpdated(app: AppRelease): boolean {
+  if ((app.versionHistory?.length ?? 0) > 0) return true;
+  const parsed = Date.parse(app.releaseDate);
+  if (!Number.isFinite(parsed)) return false;
+  const diffDays = (Date.now() - parsed) / 86_400_000;
+  return diffDays >= 0 && diffDays <= 21;
+}
+
 export function AppCard({
   app,
   similarityScore,
   isSelectedIn3D,
   canControl3D,
+  isSaved = false,
+  language = 'en',
   onDownload,
   onOpenDetails,
   onOpenVersionHistory,
   onPreviewIn3D,
+  onToggleSave,
 }: AppCardProps) {
   const cardRef = useRef<HTMLElement | null>(null);
   const sheenRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
   const [isTilting, setIsTilting] = useState(false);
 
+  const t = getUiText(language).catalog;
+  const recentlyUpdated = isAppRecentlyUpdated(app);
   const matchPct =
     typeof similarityScore === 'number' ? Math.max(0, Math.round(similarityScore * 100)) : null;
 
@@ -186,6 +203,14 @@ export function AppCard({
 
             <p className="mt-1 flex flex-wrap items-center gap-x-1.5 text-xs text-slate-500">
               <span>{formatReleaseDate(app.releaseDate)}</span>
+              {recentlyUpdated && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-medium text-emerald-700 dark:text-emerald-300">
+                    Updated
+                  </span>
+                </>
+              )}
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">{formatDownloads(app.downloads)} installs</span>
               {matchPct !== null && (
@@ -208,7 +233,7 @@ export function AppCard({
 
       {/* Footer Actions */}
       <div className="relative z-10 mt-6 border-t border-slate-100 pt-4 dark:border-slate-400/10">
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => onDownload(app)}
@@ -216,8 +241,26 @@ export function AppCard({
             className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-2 rounded-lg bg-cyan-600 px-4 py-2 text-sm font-semibold text-white transition-all duration-150 hover:bg-cyan-700 active:scale-[0.98] whitespace-nowrap cursor-pointer dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300"
           >
             <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>Download APK</span>
+            <span>{t.downloadApk}</span>
           </button>
+
+          {onToggleSave && (
+            <button
+              type="button"
+              data-testid={`save-app-${app.id}`}
+              onClick={() => onToggleSave(app)}
+              aria-pressed={isSaved}
+              aria-label={isSaved ? `Remove ${app.name} from saved` : `Save ${app.name}`}
+              title={isSaved ? 'Saved' : 'Save app'}
+              className={`inline-flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+                isSaved
+                  ? 'border-rose-400/60 bg-rose-50 text-rose-600 dark:border-rose-400/45 dark:bg-rose-500/14 dark:text-rose-300'
+                  : 'border-slate-200 bg-slate-50 text-slate-500 hover:border-rose-300 hover:text-rose-600 dark:border-slate-400/18 dark:bg-[#131932] dark:text-slate-300 dark:hover:border-rose-400/40 dark:hover:text-rose-300'
+              }`}
+            >
+              <Heart className={`h-4 w-4 ${isSaved ? 'fill-current' : ''}`} aria-hidden="true" />
+            </button>
+          )}
 
           {canControl3D && (
             <button
