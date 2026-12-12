@@ -19,6 +19,7 @@ import {
   isValidApkFilename,
   isValidCategory,
   normalizeVersion,
+  sanitizeAppPermissions,
   slugifyAppName,
   validateAppForm,
 } from './src/utils/apkHelpers.ts';
@@ -60,9 +61,13 @@ import {
   MAX_SHOP_PRODUCTS,
   buildUniqueShopProductId,
   calculateCouponDiscount,
+  calculateDeliveryFee,
+  canCustomerCancelOrder,
+  canCustomerRequestReturn,
   cloneDefaultShopConfig,
   computeShopCartTotals,
   formatCartOrderSummary,
+  formatOrderPaymentLabel,
   getOrderStageInfo,
   normalizeCouponCode,
   parsePriceNumericValue,
@@ -70,6 +75,7 @@ import {
   sanitizeShopCoupon,
   sanitizeShopProduct,
   validateShopCouponInput,
+  validateShopPaymentInput,
   validateShopProductInput,
 } from './src/utils/shopHelpers.ts';
 import { sanitizeSiteContent } from './src/utils/siteContentHelpers.ts';
@@ -90,20 +96,24 @@ import {
   DEFAULT_CONTACT_SETTINGS,
   DEFAULT_STAGE_3D_SETTINGS,
   type AccentColor,
+  type AdminActivityLog,
   type AppRelease,
   type AppVersionEntry,
   type CameraPreset,
   type ChassisFinish,
   type CyberService,
   type DailyDownloadRecord,
+  type DeliveryZone,
   type InquiryContactMethod,
   type InquiryStatus,
   type InquiryUrgency,
   type OrderTrackingStatus,
+  type PublicAppReview,
   type SafetyGuide,
   type ServiceInquiry,
   type ShopConfig,
   type ShopCoupon,
+  type ShopPaymentMethod,
   type ShopProduct,
   type SiteContactSettings,
   type SiteContentSettings,
@@ -136,6 +146,7 @@ const SHOP_PRODUCTS_FILE = path.resolve(DATA_DIR, 'shop-products.json');
 const SHOP_COUPONS_FILE = path.resolve(DATA_DIR, 'shop-coupons.json');
 const SITE_CONTENT_FILE = path.resolve(DATA_DIR, 'site-content.json');
 const DOWNLOAD_STATS_FILE = path.resolve(DATA_DIR, 'download-stats.json');
+const ADMIN_LOGS_FILE = path.resolve(DATA_DIR, 'admin-logs.json');
 const FIREBASE_CONFIG_FILE = path.resolve(__dirname, 'firebase-applet-config.json');
 
 const BOOTSTRAP_ADMIN_USERNAME = (
@@ -1320,6 +1331,15 @@ async function createServer() {
         const rawIconUrlInput = String(req.body?.iconUrlInput ?? '').trim();
         const rawFileSizeLabel = String(req.body?.fileSizeLabelInput ?? '').trim().slice(0, 24);
         const rawScreenshotUrls = String(req.body?.screenshotUrlsInput ?? '').trim();
+        let rawPermissions: unknown = req.body?.permissions;
+        if (typeof rawPermissions === 'string' && rawPermissions.trim().startsWith('[')) {
+          try {
+            rawPermissions = JSON.parse(rawPermissions);
+          } catch {
+            // fallback to comma/line parsing
+          }
+        }
+        const permissions = sanitizeAppPermissions(rawPermissions);
 
         const validation = validateAppForm({
           name,
@@ -1494,6 +1514,7 @@ async function createServer() {
           published,
           isSampleBuild: false,
           hasCustomApk,
+          ...(permissions.length > 0 ? { permissions } : {}),
           createdAt: now,
           updatedAt: now,
         };
@@ -1564,6 +1585,19 @@ async function createServer() {
         const rawIconUrlInput = String(req.body?.iconUrlInput ?? '').trim();
         const rawFileSizeLabel = String(req.body?.fileSizeLabelInput ?? '').trim().slice(0, 24);
         const rawScreenshotUrls = String(req.body?.screenshotUrlsInput ?? '').trim();
+        let nextPermissions = existing.permissions;
+        if (req.body?.permissions !== undefined) {
+          let rawPermInput: unknown = req.body.permissions;
+          if (typeof rawPermInput === 'string' && rawPermInput.trim().startsWith('[')) {
+            try {
+              rawPermInput = JSON.parse(rawPermInput);
+            } catch {
+              // fallback to comma/line parsing
+            }
+          }
+          const cleanedPerm = sanitizeAppPermissions(rawPermInput);
+          nextPermissions = cleanedPerm.length > 0 ? cleanedPerm : undefined;
+        }
 
         const validation = validateAppForm({
           name,
@@ -1804,9 +1838,13 @@ async function createServer() {
           sha256,
           isSampleBuild,
           hasCustomApk,
+          ...(nextPermissions && nextPermissions.length > 0 ? { permissions: nextPermissions } : {}),
           ...(nextVersionHistory.length > 0 ? { versionHistory: nextVersionHistory } : {}),
           updatedAt: new Date().toISOString(),
         };
+        if (!nextPermissions || nextPermissions.length === 0) {
+          delete updated.permissions;
+        }
         if (!safeExternalApk) {
           delete updated.externalApkUrl;
         }
@@ -2653,17 +2691,172 @@ async function createServer() {
       res.status(404).json({ error: `No shop order found with reference ${cleanRef}.` });
       return;
     }
-    const stage = getOrderStageInfo(found.status);
+    const stage = getOrderStageInfo(found.status, found.trackingNote);
     const tracking: OrderTrackingStatus = {
       referenceCode: found.referenceCode,
       status: found.status,
       stageLabel: stage.label,
       itemSummary: found.serviceTitle.replace(/^Shop Order\s*—\s*/i, '').slice(0, 200),
       trackingNote: (found.trackingNote || '').slice(0, 240),
+      paymentLabel: formatOrderPaymentLabel(found.paymentMethod, found.paymentVerified),
       createdAt: found.createdAt,
       updatedAt: found.updatedAt,
     };
     res.json({ tracking });
+  });
+
+  // Self-service order cancellation while order is still pending ('new')
+  app.post('/api/shop/orders/:ref/cancel', (req: Request, res: Response) => {
+    const rawRef = typeof req.params.ref === 'string' ? req.params.ref : '';
+    const cleanRef = rawRef.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+    if (cleanRef.length < 3) {
+      res.status(400).json({ error: 'Invalid order reference code.' });
+      return;
+    }
+
+    const inquiries = loadInquiries();
+    const idx = inquiries.findIndex(
+      (i) => i.kind === 'shop_order' && i.referenceCode.toUpperCase() === cleanRef,
+    );
+    if (idx === -1) {
+      res.status(404).json({ error: `No shop order found with reference ${cleanRef}.` });
+      return;
+    }
+
+    const current = inquiries[idx];
+    if (!canCustomerCancelOrder(current.status, current.trackingNote)) {
+      res.status(409).json({
+        error: 'Only pending orders awaiting confirmation can be cancelled online.',
+      });
+      return;
+    }
+
+    const rawReason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 160) : '';
+    const nowIso = new Date().toISOString();
+    const trackingNote = rawReason
+      ? `Cancelled by customer: ${rawReason}`
+      : 'Cancelled by customer';
+
+    const updated: ServiceInquiry = {
+      ...current,
+      status: 'closed',
+      trackingNote,
+      updatedAt: nowIso,
+    };
+    inquiries[idx] = updated;
+    saveInquiries(inquiries);
+
+    const stage = getOrderStageInfo(updated.status, updated.trackingNote);
+    const tracking: OrderTrackingStatus = {
+      referenceCode: updated.referenceCode,
+      status: updated.status,
+      stageLabel: stage.label,
+      itemSummary: updated.serviceTitle.replace(/^Shop Order\s*—\s*/i, '').slice(0, 200),
+      trackingNote: updated.trackingNote || '',
+      paymentLabel: formatOrderPaymentLabel(updated.paymentMethod, updated.paymentVerified),
+      createdAt: updated.createdAt,
+      updatedAt: updated.updatedAt,
+    };
+
+    res.json({ ok: true, tracking, inquiry: updated });
+  });
+
+  // Customer Return / Warranty Request linked to an existing Shop Order reference code
+  app.post('/api/shop/orders/:ref/return', (req: Request, res: Response) => {
+    const ip = req.ip || 'unknown';
+    if (!checkInquiryRateLimit(ip)) {
+      res.status(429).json({
+        error: 'Too many requests sent recently. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
+    const rawRef = typeof req.params.ref === 'string' ? req.params.ref : '';
+    const cleanRef = rawRef.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+    if (cleanRef.length < 3) {
+      res.status(400).json({ error: 'Invalid order reference code.' });
+      return;
+    }
+
+    const inquiries = loadInquiries();
+    const order = inquiries.find(
+      (i) => i.kind === 'shop_order' && i.referenceCode.toUpperCase() === cleanRef,
+    );
+    if (!order) {
+      res.status(404).json({ error: `No shop order found with reference ${cleanRef}.` });
+      return;
+    }
+
+    if (!canCustomerRequestReturn(order.status, order.trackingNote)) {
+      res.status(409).json({
+        error: 'Return or warranty requests are available after order confirmation or delivery.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawType = typeof body.requestType === 'string' ? body.requestType.trim().toLowerCase() : 'return';
+    const requestType =
+      rawType === 'warranty' || rawType === 'exchange' ? rawType : 'return';
+    const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 1500) : '';
+    if (reason.length < 10) {
+      res.status(400).json({
+        error: 'Please describe the issue or reason for return/warranty (at least 10 characters).',
+      });
+      return;
+    }
+
+    const rawName = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : '';
+    const name = rawName.length >= 2 ? rawName : order.name;
+    const rawMethod = typeof body.contactMethod === 'string' ? body.contactMethod.trim() : '';
+    const contactMethod: InquiryContactMethod = ALLOWED_METHODS.has(rawMethod as InquiryContactMethod)
+      ? (rawMethod as InquiryContactMethod)
+      : order.contactMethod;
+    const rawContact = typeof body.contactValue === 'string' ? body.contactValue.trim().slice(0, 160) : '';
+    const contactValue = rawContact.length >= 4 ? rawContact : order.contactValue;
+    const customerUid =
+      typeof body.customerUid === 'string'
+        ? body.customerUid.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128)
+        : order.customerUid || '';
+
+    const nowIso = new Date().toISOString();
+    const referenceCode = `RET-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const typeLabel =
+      requestType === 'warranty'
+        ? 'Warranty Claim'
+        : requestType === 'exchange'
+          ? 'Exchange Request'
+          : 'Return Request';
+
+    const entry: ServiceInquiry = {
+      id: `ret_${crypto.randomBytes(8).toString('hex')}`,
+      referenceCode,
+      kind: 'return_request',
+      name,
+      contactMethod,
+      contactValue,
+      serviceId: `shop:return:${order.referenceCode}`,
+      serviceTitle: `${typeLabel} — ${order.referenceCode}`.slice(0, 120),
+      targetScope: `${order.referenceCode} · ${order.serviceTitle.replace(/^Shop Order\s*—\s*/i, '')}`.slice(0, 200),
+      urgency: 'urgent',
+      message: `Original Order: ${order.referenceCode}\nRequest Type: ${typeLabel}\nReason / Issue:\n${reason}`.slice(0, 2000),
+      status: 'new',
+      adminNote: '',
+      ...(customerUid ? { customerUid } : {}),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    inquiries.unshift(entry);
+    saveInquiries(inquiries.slice(0, 500));
+
+    res.status(201).json({
+      ok: true,
+      id: entry.id,
+      referenceCode,
+      inquiry: entry,
+      message: `Your ${typeLabel.toLowerCase()} (${referenceCode}) has been submitted to Admin Inbox.`,
+    });
   });
 
   app.post('/api/shop/inquiries', (req: Request, res: Response) => {
@@ -2703,6 +2896,25 @@ async function createServer() {
       typeof body.variantNote === 'string' ? body.variantNote.trim().slice(0, 80) : '';
     const rawCouponCode = typeof body.couponCode === 'string' ? normalizeCouponCode(body.couponCode) : '';
     const rawMessage = typeof body.message === 'string' ? body.message.trim() : '';
+    const deliveryZone: DeliveryZone =
+      body.deliveryZone === 'outside_dhaka' ? 'outside_dhaka' : 'inside_dhaka';
+    const rawPayMethod = typeof body.paymentMethod === 'string' ? body.paymentMethod.trim() : 'cod';
+    const paymentMethod: ShopPaymentMethod =
+      rawPayMethod === 'bkash' || rawPayMethod === 'nagad' || rawPayMethod === 'rocket'
+        ? rawPayMethod
+        : 'cod';
+    const paymentSenderNumber =
+      typeof body.paymentSenderNumber === 'string'
+        ? body.paymentSenderNumber.trim().slice(0, 32)
+        : '';
+    const paymentTrxId =
+      typeof body.paymentTrxId === 'string'
+        ? body.paymentTrxId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
+        : '';
+    const customerUid =
+      typeof body.customerUid === 'string'
+        ? body.customerUid.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128)
+        : '';
 
     // Parse optional multi-item cart payload
     const rawItems = Array.isArray(body.items) ? body.items : [];
@@ -2743,6 +2955,18 @@ async function createServer() {
       }
     }
 
+    const shopConfig = loadShopConfig();
+    const payCheck = validateShopPaymentInput(
+      paymentMethod,
+      paymentSenderNumber,
+      paymentTrxId,
+      shopConfig.paymentSettings?.codEnabled !== false,
+    );
+    if (!payCheck.ok) {
+      res.status(400).json({ error: payCheck.error });
+      return;
+    }
+
     const isCartOrder = cartItems.length > 0;
     if (isCartOrder && location.length < 4) {
       res.status(400).json({ error: 'Please enter your delivery location / address (at least 4 characters).' });
@@ -2775,14 +2999,46 @@ async function createServer() {
       }
     }
 
+    let computedDeliveryFee = 0;
+    if (isCartOrder) {
+      const cartTotals = computeShopCartTotals(
+        cartItems,
+        appliedCoupon,
+        deliveryZone,
+        shopConfig.deliverySettings,
+      );
+      computedDeliveryFee = cartTotals.deliveryFee;
+    } else {
+      const parsedSingle = parsePriceNumericValue(priceText);
+      const afterDiscountSingle =
+        parsedSingle && appliedCoupon
+          ? calculateCouponDiscount(parsedSingle.amount, appliedCoupon).finalTotal
+          : parsedSingle
+            ? parsedSingle.amount
+            : null;
+      computedDeliveryFee = calculateDeliveryFee(
+        afterDiscountSingle,
+        deliveryZone,
+        shopConfig.deliverySettings,
+      ).fee;
+    }
+
     const nowIso = new Date().toISOString();
     const referenceCode = `SHP-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
     const safeProductId = productId.replace(/[^a-zA-Z0-9:_.-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
     let serviceId = `shop:${safeProductId || 'custom'}`;
     let serviceTitle = `Shop Order — ${productTitle}`.slice(0, 120);
+    const zoneShort = deliveryZone === 'outside_dhaka' ? 'Outside Dhaka' : 'Inside Dhaka';
+    const paymentShort =
+      paymentMethod === 'cod'
+        ? 'COD'
+        : `${paymentMethod.toUpperCase()} (${paymentTrxId})`;
+
     let targetScope = [
       location ? `Location: ${location}` : '',
+      zoneShort,
+      paymentShort,
       sectorName,
       priceText,
       variantNote,
@@ -2794,11 +3050,18 @@ async function createServer() {
     let formattedMessage = rawMessage;
 
     if (isCartOrder) {
-      const totals = computeShopCartTotals(cartItems, appliedCoupon);
+      const totals = computeShopCartTotals(
+        cartItems,
+        appliedCoupon,
+        deliveryZone,
+        shopConfig.deliverySettings,
+      );
       serviceId = 'shop:cart';
       serviceTitle = `Shop Cart Order (${totals.totalItems} ${totals.totalItems === 1 ? 'item' : 'items'})`;
       targetScope = [
         `Location: ${location}`,
+        zoneShort,
+        paymentShort,
         totals.finalTotalLabel
           ? `Total: ${totals.finalTotalLabel}`
           : totals.subtotalLabel
@@ -2816,14 +3079,21 @@ async function createServer() {
           phone: contactValue,
           location,
           note: rawMessage,
+          deliveryZone,
+          paymentMethod,
+          paymentSenderNumber,
+          paymentTrxId,
         },
         appliedCoupon,
+        shopConfig.deliverySettings,
       );
     } else if (location) {
       formattedMessage = [
         `Customer: ${name}`,
         `Contact (${contactMethod}): ${contactValue}`,
-        `Delivery Location: ${location}`,
+        `Delivery Location: ${location} [${zoneShort}]`,
+        `Delivery Fee: ${computedDeliveryFee === 0 ? 'Free' : `৳${computedDeliveryFee}`}`,
+        `Payment: ${paymentMethod === 'cod' ? 'Cash on Delivery' : `${paymentMethod.toUpperCase()} (Sender: ${paymentSenderNumber}, TrxID: ${paymentTrxId})`}`,
         `Product: ${productTitle} (${sectorName}) — ${priceText}`,
         variantNote ? `Variant / Qty: ${variantNote}` : '',
         appliedCoupon ? `Promo Code Applied: ${appliedCoupon.code} (${appliedCoupon.label})` : '',
@@ -2859,6 +3129,13 @@ async function createServer() {
       adminNote: '',
       trackingNote: '',
       ...(appliedCoupon ? { couponCode: appliedCoupon.code } : {}),
+      ...(customerUid ? { customerUid } : {}),
+      paymentMethod,
+      ...(paymentSenderNumber ? { paymentSenderNumber } : {}),
+      ...(paymentTrxId ? { paymentTrxId } : {}),
+      paymentVerified: false,
+      deliveryZone,
+      deliveryFee: computedDeliveryFee,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -3168,7 +3445,7 @@ async function createServer() {
     });
   });
 
-  // Public Custom App / Feature Proposal Request -> Admin Inbox (kind: 'app_request')
+  // Public Custom App / Feature Proposal Request OR App Bug / Beta Report -> Admin Inbox
   app.post('/api/requests', (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
     if (!checkInquiryRateLimit(ip)) {
@@ -3179,11 +3456,14 @@ async function createServer() {
     }
 
     const body = (req.body || {}) as Record<string, unknown>;
+    const isBugReport = body.kind === 'bug_report';
     if (typeof body.companyWebsite === 'string' && body.companyWebsite.trim().length > 0) {
       res.status(201).json({
         ok: true,
-        referenceCode: `AR-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
-        message: 'Thank you! Your app request has been sent to our studio.',
+        referenceCode: `${isBugReport ? 'BG' : 'AR'}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+        message: isBugReport
+          ? 'Thank you! Your bug/beta report has been received.'
+          : 'Thank you! Your app request has been sent to our studio.',
       });
       return;
     }
@@ -3197,6 +3477,10 @@ async function createServer() {
     const appTitle = typeof body.appTitle === 'string' ? body.appTitle.trim() : '';
     const platformFocus = typeof body.platformFocus === 'string' ? body.platformFocus.trim().slice(0, 60) : 'Custom Android App';
     const description = typeof body.description === 'string' ? body.description.trim() : '';
+    const appId = typeof body.appId === 'string' ? body.appId.trim().slice(0, 128) : '';
+    const appVersion = typeof body.appVersion === 'string' ? body.appVersion.trim().slice(0, 32) : '';
+    const deviceModel = typeof body.deviceModel === 'string' ? body.deviceModel.trim().slice(0, 64) : '';
+    const androidVersion = typeof body.androidVersion === 'string' ? body.androidVersion.trim().slice(0, 32) : '';
     const rawUrgency = typeof body.urgency === 'string' ? body.urgency.trim() : 'standard';
     const urgency: InquiryUrgency = ALLOWED_URGENCY.has(rawUrgency as InquiryUrgency)
       ? (rawUrgency as InquiryUrgency)
@@ -3226,23 +3510,30 @@ async function createServer() {
       return;
     }
     if (description.length < 10 || description.length > 2000) {
-      res.status(400).json({ error: 'Please describe the app or feature idea (10–2000 characters).' });
+      res.status(400).json({ error: 'Please describe the issue, beta device, or idea (10–2000 characters).' });
       return;
     }
 
     const nowIso = new Date().toISOString();
-    const referenceCode = `AR-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const referenceCode = `${isBugReport ? 'BG' : 'AR'}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const targetScope = isBugReport
+      ? [platformFocus, deviceModel, androidVersion, appVersion].filter(Boolean).join(' · ').slice(0, 200)
+      : platformFocus;
     const entry: ServiceInquiry = {
-      id: `req_${crypto.randomBytes(8).toString('hex')}`,
+      id: `${isBugReport ? 'bg' : 'req'}_${crypto.randomBytes(8).toString('hex')}`,
       referenceCode,
-      kind: 'app_request',
+      kind: isBugReport ? 'bug_report' : 'app_request',
       name,
       contactMethod,
       contactValue,
-      serviceId: 'app_request:custom',
-      serviceTitle: `App Request — ${appTitle}`.slice(0, 120),
-      targetScope: platformFocus,
+      serviceId: isBugReport ? `bug:${appId || 'general'}` : 'app_request:custom',
+      serviceTitle: isBugReport
+        ? `Bug / Beta — ${appTitle}`.slice(0, 120)
+        : `App Request — ${appTitle}`.slice(0, 120),
+      targetScope,
+      ...(appId ? { appId } : {}),
       appName: appTitle,
+      ...(appVersion ? { appVersion } : {}),
       urgency,
       message: description,
       status: 'new',
@@ -3260,7 +3551,9 @@ async function createServer() {
       id: entry.id,
       referenceCode,
       inquiry: entry,
-      message: 'Thank you! Your custom app / feature request has been received.',
+      message: isBugReport
+        ? 'Thank you! Your bug report / beta signup has been sent to our studio.'
+        : 'Thank you! Your custom app / feature request has been received.',
     });
   });
 
@@ -3342,6 +3635,27 @@ async function createServer() {
     });
   });
 
+  // Public read-only endpoint returning all approved app & shop testimonials (zero PII)
+  app.get('/api/reviews', (_req: Request, res: Response) => {
+    const reviews: PublicAppReview[] = loadInquiries()
+      .filter((item) => item.isPublic === true && (item.kind === 'app_review' || item.kind === 'shop_review'))
+      .map((item) => ({
+        id: item.id,
+        appId: item.appId || item.serviceId,
+        appName: item.appName || item.serviceTitle,
+        appVersion: item.appVersion || '',
+        authorName: (item.name || 'Verified User').trim() || 'Verified User',
+        ...(typeof item.rating === 'number' && item.rating >= 1 && item.rating <= 5
+          ? { rating: item.rating }
+          : {}),
+        comment: item.message,
+        createdAt: item.createdAt,
+      }))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, 40);
+    res.json({ reviews });
+  });
+
   // Public read-only endpoint returning strictly admin-approved app reviews (zero PII)
   app.get('/api/apps/:id/reviews', (req: Request, res: Response) => {
     const appId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
@@ -3393,6 +3707,17 @@ async function createServer() {
       }
       next.trackingNote = body.trackingNote.trim();
     }
+    if (body.paymentVerified !== undefined) {
+      if (typeof body.paymentVerified !== 'boolean') {
+        res.status(400).json({ error: 'paymentVerified must be a boolean.' });
+        return;
+      }
+      if (next.kind !== 'shop_order') {
+        res.status(400).json({ error: 'Only shop orders support payment verification.' });
+        return;
+      }
+      next.paymentVerified = body.paymentVerified;
+    }
     if (body.isPublic !== undefined) {
       if (typeof body.isPublic !== 'boolean') {
         res.status(400).json({ error: 'isPublic must be a boolean.' });
@@ -3425,6 +3750,59 @@ async function createServer() {
     items.splice(idx, 1);
     saveInquiries(items);
     res.json({ ok: true, id });
+  });
+
+  // ---------------- ADMIN ACTIVITY LOGS ----------------
+
+  const loadAdminLogs = (): AdminActivityLog[] => {
+    try {
+      if (!fs.existsSync(ADMIN_LOGS_FILE)) return [];
+      const parsed = JSON.parse(fs.readFileSync(ADMIN_LOGS_FILE, 'utf8'));
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const saveAdminLogs = (logs: AdminActivityLog[]): void => {
+    const tmpPath = `${ADMIN_LOGS_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(logs.slice(0, 200), null, 2), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    fs.renameSync(tmpPath, ADMIN_LOGS_FILE);
+  };
+
+  app.get('/api/admin/activity-logs', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+    res.json({ logs: loadAdminLogs() });
+  });
+
+  app.post('/api/admin/activity-logs', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const action = typeof body.action === 'string' ? body.action.trim().slice(0, 48) : '';
+    const targetType = typeof body.targetType === 'string' ? body.targetType.trim().slice(0, 32) : '';
+    const targetId = typeof body.targetId === 'string' ? body.targetId.trim().slice(0, 128) : '';
+    const summary = typeof body.summary === 'string' ? body.summary.trim().slice(0, 240) : '';
+    const actorEmail =
+      typeof body.actorEmail === 'string' && body.actorEmail.trim()
+        ? body.actorEmail.trim().slice(0, 160)
+        : req.adminUsername || 'admin';
+    if (!action || !targetType || !summary) {
+      res.status(400).json({ error: 'action, targetType, and summary are required.' });
+      return;
+    }
+    const created: AdminActivityLog = {
+      id: `log_${crypto.randomBytes(6).toString('hex')}`,
+      action,
+      targetType,
+      targetId,
+      summary,
+      actorEmail,
+      createdAt: new Date().toISOString(),
+    };
+    const next = [created, ...loadAdminLogs()].slice(0, 200);
+    saveAdminLogs(next);
+    res.status(201).json({ log: created, logs: next });
   });
 
   // Multer error handler so oversized uploads return clear JSON errors

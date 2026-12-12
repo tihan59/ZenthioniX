@@ -27,11 +27,17 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { sanitizeSiteContent } from '../utils/siteContentHelpers';
-import { isSafeIconUrl, isSafeHttpsUrl, isValidCategory } from '../utils/apkHelpers';
+import {
+  isSafeIconUrl,
+  isSafeHttpsUrl,
+  isValidCategory,
+  sanitizeAppPermissions,
+} from '../utils/apkHelpers';
 import { isSafeScreenshotUrl } from '../utils/reviewHelpers';
 import { sanitizeSafetyGuide } from '../utils/guideHelpers';
 import {
   cloneDefaultShopConfig,
+  formatOrderPaymentLabel,
   getOrderStageInfo,
   normalizeCouponCode,
   sanitizeShopConfig,
@@ -40,10 +46,12 @@ import {
   slugifyShopId,
 } from '../utils/shopHelpers';
 import type {
+  AdminActivityLog,
   AppRelease,
   AppVersionEntry,
   CyberService,
   DailyDownloadRecord,
+  DeliveryZone,
   InquiryKind,
   InquiryStatus,
   OrderTrackingStatus,
@@ -52,10 +60,12 @@ import type {
   ServiceInquiry,
   ShopConfig,
   ShopCoupon,
+  ShopPaymentMethod,
   ShopProduct,
   SiteContactSettings,
   SiteContentSettings,
   Stage3DSettings,
+  WishlistStorage,
 } from '../types';
 import { DATE_KEY_RE, sanitizeDailyDownloadRecords } from '../utils/downloadStatsHelpers';
 
@@ -131,6 +141,10 @@ async function testConnection() {
 }
 void testConnection();
 
+export function isVerifiedFirebaseUser(user: User | null): boolean {
+  return Boolean(user && user.emailVerified === true);
+}
+
 export function isFirebaseAdminUser(user: User | null): boolean {
   if (!user) return false;
   return (
@@ -138,6 +152,11 @@ export function isFirebaseAdminUser(user: User | null): boolean {
     typeof user.email === 'string' &&
     user.email.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL
   );
+}
+
+export async function signInCustomerWithGoogle(): Promise<User> {
+  const result = await signInWithPopup(auth, googleProvider);
+  return result.user;
 }
 
 export async function signInAdminWithGoogle(): Promise<User> {
@@ -221,6 +240,7 @@ function mapDocToAppRelease(id: string, data: Record<string, unknown>): AppRelea
     typeof data.externalApkUrl === 'string' && isSafeHttpsUrl(data.externalApkUrl, 500)
       ? data.externalApkUrl.trim()
       : '';
+  const permissions = sanitizeAppPermissions(data.permissions);
   return {
     id,
     name: String(data.name ?? ''),
@@ -248,6 +268,7 @@ function mapDocToAppRelease(id: string, data: Record<string, unknown>): AppRelea
     featured: Boolean(data.featured),
     published: Boolean(data.published),
     hasCustomApk: Boolean(data.hasCustomApk ?? Boolean(externalApkUrl)),
+    ...(permissions.length > 0 ? { permissions } : {}),
     createdAt: toIsoString(data.createdAt, now),
     updatedAt: toIsoString(data.updatedAt, now),
   };
@@ -331,6 +352,7 @@ export async function syncAppToFirestore(appData: AppRelease, isUpdate: boolean)
     featured: Boolean(appData.featured),
     published: Boolean(appData.published),
     hasCustomApk: Boolean(appData.hasCustomApk || safeExternalApk),
+    permissions: sanitizeAppPermissions(appData.permissions),
     updatedAt: serverTimestamp(),
   };
 
@@ -975,11 +997,30 @@ export async function submitInquiryToFirestore(entry: {
   urgency?: 'standard' | 'urgent';
   message: string;
   couponCode?: string;
+  customerUid?: string;
+  paymentMethod?: ShopPaymentMethod;
+  paymentSenderNumber?: string;
+  paymentTrxId?: string;
+  deliveryZone?: DeliveryZone;
+  deliveryFee?: number;
 }): Promise<void> {
   const docId = safeDocId(entry.id, 'inq');
   const docPath = `inquiries/${docId}`;
   const safeRef = entry.referenceCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24) || 'ZX-INQ';
   const cleanCoupon = entry.couponCode ? normalizeCouponCode(entry.couponCode) : '';
+  const verifiedUserUid =
+    auth.currentUser && auth.currentUser.emailVerified === true ? auth.currentUser.uid : '';
+  const safeCustomerUid =
+    verifiedUserUid && entry.customerUid === verifiedUserUid ? verifiedUserUid : verifiedUserUid;
+  const payMethod: ShopPaymentMethod | undefined = entry.paymentMethod;
+  const safeSender = (entry.paymentSenderNumber || '').trim().slice(0, 32);
+  const safeTrx = (entry.paymentTrxId || '').trim().slice(0, 48);
+  const safeZone: DeliveryZone | undefined = entry.deliveryZone;
+  const safeFee =
+    typeof entry.deliveryFee === 'number' && Number.isFinite(entry.deliveryFee) && entry.deliveryFee >= 0
+      ? Math.min(100000, Math.round(entry.deliveryFee))
+      : undefined;
+
   try {
     await setDoc(doc(db, 'inquiries', docId), {
       referenceCode: safeRef,
@@ -1002,6 +1043,12 @@ export async function submitInquiryToFirestore(entry: {
       status: 'new',
       adminNote: '',
       ...(cleanCoupon ? { couponCode: cleanCoupon } : {}),
+      ...(safeCustomerUid ? { customerUid: safeCustomerUid } : {}),
+      ...(payMethod ? { paymentMethod: payMethod, paymentVerified: false } : {}),
+      ...(safeSender ? { paymentSenderNumber: safeSender } : {}),
+      ...(safeTrx ? { paymentTrxId: safeTrx } : {}),
+      ...(safeZone ? { deliveryZone: safeZone } : {}),
+      ...(safeFee !== undefined ? { deliveryFee: safeFee } : {}),
       isPublic: false,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -1015,6 +1062,8 @@ export async function submitInquiryToFirestore(entry: {
         stageLabel: stage.label.slice(0, 60),
         itemSummary: (entry.serviceTitle.trim() || 'ZenthioniX Shop Order').slice(0, 200),
         trackingNote: '',
+        paymentLabel: formatOrderPaymentLabel(payMethod, false).slice(0, 60),
+        ...(safeCustomerUid ? { ownerUid: safeCustomerUid } : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       }).catch(() => undefined);
@@ -1024,6 +1073,66 @@ export async function submitInquiryToFirestore(entry: {
   }
 }
 
+function docToServiceInquiry(id: string, data: Record<string, unknown>): ServiceInquiry {
+  const now = new Date().toISOString();
+  const ratingNum = Number(data.rating ?? 0);
+  const kind: InquiryKind =
+    data.kind === 'app_review' ||
+    data.kind === 'shop_order' ||
+    data.kind === 'shop_review' ||
+    data.kind === 'app_request' ||
+    data.kind === 'bug_report' ||
+    data.kind === 'return_request'
+      ? data.kind
+      : 'service';
+  const payMethod =
+    data.paymentMethod === 'cod' ||
+    data.paymentMethod === 'bkash' ||
+    data.paymentMethod === 'nagad' ||
+    data.paymentMethod === 'rocket'
+      ? (data.paymentMethod as ShopPaymentMethod)
+      : undefined;
+  const delZone =
+    data.deliveryZone === 'inside_dhaka' || data.deliveryZone === 'outside_dhaka'
+      ? (data.deliveryZone as DeliveryZone)
+      : undefined;
+  return {
+    id,
+    referenceCode: String(data.referenceCode ?? ''),
+    kind,
+    name: String(data.name ?? ''),
+    contactMethod: (data.contactMethod || 'none') as ServiceInquiry['contactMethod'],
+    contactValue: String(data.contactValue ?? ''),
+    serviceId: String(data.serviceId ?? ''),
+    serviceTitle: String(data.serviceTitle ?? ''),
+    targetScope: String(data.targetScope ?? ''),
+    ...(data.appId ? { appId: String(data.appId) } : {}),
+    ...(data.appName ? { appName: String(data.appName) } : {}),
+    ...(data.appVersion ? { appVersion: String(data.appVersion) } : {}),
+    ...(ratingNum >= 1 && ratingNum <= 5 ? { rating: ratingNum } : {}),
+    urgency: data.urgency === 'urgent' ? 'urgent' : 'standard',
+    message: String(data.message ?? ''),
+    status: (data.status || 'new') as ServiceInquiry['status'],
+    adminNote: String(data.adminNote ?? ''),
+    ...(typeof data.trackingNote === 'string' && data.trackingNote ? { trackingNote: data.trackingNote } : {}),
+    ...(typeof data.couponCode === 'string' && data.couponCode ? { couponCode: data.couponCode } : {}),
+    ...(typeof data.customerUid === 'string' && data.customerUid ? { customerUid: data.customerUid } : {}),
+    ...(payMethod ? { paymentMethod: payMethod } : {}),
+    ...(typeof data.paymentSenderNumber === 'string' && data.paymentSenderNumber
+      ? { paymentSenderNumber: data.paymentSenderNumber }
+      : {}),
+    ...(typeof data.paymentTrxId === 'string' && data.paymentTrxId
+      ? { paymentTrxId: data.paymentTrxId }
+      : {}),
+    ...(typeof data.paymentVerified === 'boolean' ? { paymentVerified: data.paymentVerified } : {}),
+    ...(delZone ? { deliveryZone: delZone } : {}),
+    ...(typeof data.deliveryFee === 'number' ? { deliveryFee: data.deliveryFee } : {}),
+    isPublic: Boolean(data.isPublic),
+    createdAt: toIsoString(data.createdAt, now),
+    updatedAt: toIsoString(data.updatedAt, now),
+  };
+}
+
 export async function fetchInquiriesFromFirestore(): Promise<ServiceInquiry[]> {
   const user = auth.currentUser;
   if (!user || !isFirebaseAdminUser(user)) return [];
@@ -1031,42 +1140,7 @@ export async function fetchInquiriesFromFirestore(): Promise<ServiceInquiry[]> {
   try {
     const q = query(collection(db, path), limit(150));
     const snap = await getDocs(q);
-    const items = snap.docs.map((d) => {
-      const data = d.data();
-      const now = new Date().toISOString();
-      const ratingNum = Number(data.rating ?? 0);
-      const kind: InquiryKind =
-        data.kind === 'app_review' ||
-        data.kind === 'shop_order' ||
-        data.kind === 'shop_review' ||
-        data.kind === 'app_request'
-          ? data.kind
-          : 'service';
-      return {
-        id: d.id,
-        referenceCode: String(data.referenceCode ?? ''),
-        kind,
-        name: String(data.name ?? ''),
-        contactMethod: (data.contactMethod || 'none') as ServiceInquiry['contactMethod'],
-        contactValue: String(data.contactValue ?? ''),
-        serviceId: String(data.serviceId ?? ''),
-        serviceTitle: String(data.serviceTitle ?? ''),
-        targetScope: String(data.targetScope ?? ''),
-        ...(data.appId ? { appId: String(data.appId) } : {}),
-        ...(data.appName ? { appName: String(data.appName) } : {}),
-        ...(data.appVersion ? { appVersion: String(data.appVersion) } : {}),
-        ...(ratingNum >= 1 && ratingNum <= 5 ? { rating: ratingNum } : {}),
-        urgency: data.urgency === 'urgent' ? 'urgent' : 'standard',
-        message: String(data.message ?? ''),
-        status: (data.status || 'new') as ServiceInquiry['status'],
-        adminNote: String(data.adminNote ?? ''),
-        ...(typeof data.trackingNote === 'string' && data.trackingNote ? { trackingNote: data.trackingNote } : {}),
-        ...(typeof data.couponCode === 'string' && data.couponCode ? { couponCode: data.couponCode } : {}),
-        isPublic: Boolean(data.isPublic),
-        createdAt: toIsoString(data.createdAt, now),
-        updatedAt: toIsoString(data.updatedAt, now),
-      } satisfies ServiceInquiry;
-    });
+    const items = snap.docs.map((d) => docToServiceInquiry(d.id, d.data() as Record<string, unknown>));
     return items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
@@ -1075,7 +1149,13 @@ export async function fetchInquiriesFromFirestore(): Promise<ServiceInquiry[]> {
 
 export async function updateInquiryInFirestore(
   item: ServiceInquiry,
-  patch: { status?: InquiryStatus; adminNote?: string; trackingNote?: string; isPublic?: boolean },
+  patch: {
+    status?: InquiryStatus;
+    adminNote?: string;
+    trackingNote?: string;
+    paymentVerified?: boolean;
+    isPublic?: boolean;
+  },
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user || !isFirebaseAdminUser(user)) return;
@@ -1085,6 +1165,8 @@ export async function updateInquiryInFirestore(
   const nextStatus = patch.status ?? item.status;
   const nextAdminNote = (patch.adminNote ?? item.adminNote).slice(0, 1000);
   const nextTrackingNote = (patch.trackingNote ?? item.trackingNote ?? '').slice(0, 240);
+  const nextPaymentVerified =
+    patch.paymentVerified !== undefined ? patch.paymentVerified : item.paymentVerified;
   const nextIsPublic = patch.isPublic ?? Boolean(item.isPublic);
 
   try {
@@ -1094,6 +1176,9 @@ export async function updateInquiryInFirestore(
       ...(patch.trackingNote !== undefined || item.trackingNote !== undefined
         ? { trackingNote: nextTrackingNote }
         : {}),
+      ...(patch.paymentVerified !== undefined && item.kind === 'shop_order'
+        ? { paymentVerified: nextPaymentVerified }
+        : {}),
       isPublic: nextIsPublic,
       updatedAt: serverTimestamp(),
     });
@@ -1102,13 +1187,15 @@ export async function updateInquiryInFirestore(
       const refKey = item.referenceCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
       if (refKey.length >= 3) {
         const statusRef = doc(db, 'orderStatus', refKey);
-        const stage = getOrderStageInfo(nextStatus);
+        const stage = getOrderStageInfo(nextStatus, nextTrackingNote);
+        const paymentLabel = formatOrderPaymentLabel(item.paymentMethod, nextPaymentVerified).slice(0, 60);
         const existingStatus = await getDoc(statusRef).catch(() => null);
         if (existingStatus && existingStatus.exists()) {
           await updateDoc(statusRef, {
             status: nextStatus,
             stageLabel: stage.label.slice(0, 60),
             trackingNote: nextTrackingNote,
+            paymentLabel,
             updatedAt: serverTimestamp(),
           }).catch(() => undefined);
         } else {
@@ -1118,6 +1205,7 @@ export async function updateInquiryInFirestore(
             stageLabel: stage.label.slice(0, 60),
             itemSummary: (item.serviceTitle || 'ZenthioniX Shop Order').slice(0, 200),
             trackingNote: nextTrackingNote,
+            paymentLabel,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           }).catch(() => undefined);
@@ -1207,6 +1295,33 @@ export async function fetchApprovedReviewsFromFirestore(
       });
     }
     return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fetchAllApprovedReviewsFromFirestore(): Promise<PublicAppReview[]> {
+  const path = 'reviews';
+  try {
+    const q = query(collection(db, path), where('approved', '==', true), limit(80));
+    const snap = await getDocs(q);
+    const now = new Date().toISOString();
+    return snap.docs
+      .map((d) => {
+        const data = d.data();
+        const ratingNum = Number(data.rating ?? 0);
+        return {
+          id: d.id,
+          appId: String(data.appId ?? ''),
+          appName: String(data.appName ?? ''),
+          appVersion: String(data.appVersion ?? ''),
+          authorName: String(data.authorName ?? 'Anonymous User'),
+          ...(ratingNum >= 1 && ratingNum <= 5 ? { rating: ratingNum } : {}),
+          comment: String(data.comment ?? ''),
+          createdAt: toIsoString(data.createdAt, now),
+        } satisfies PublicAppReview;
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -1428,6 +1543,9 @@ async function ensureShopSeededInFirestore(
     lockTitle: cleanConfig.lockTitle,
     lockSubtitle: cleanConfig.lockSubtitle,
     sectors: cleanConfig.sectors,
+    paymentSettings: cleanConfig.paymentSettings,
+    deliverySettings: cleanConfig.deliverySettings,
+    flashSale: cleanConfig.flashSale,
     initialized: true,
     ownerId: user.uid,
     updatedAt: serverTimestamp(),
@@ -1474,6 +1592,9 @@ export async function saveShopConfigToFirestore(
       lockTitle: clean.lockTitle,
       lockSubtitle: clean.lockSubtitle,
       sectors: clean.sectors,
+      paymentSettings: clean.paymentSettings,
+      deliverySettings: clean.deliverySettings,
+      flashSale: clean.flashSale,
       initialized: true,
       ownerId: user.uid,
       updatedAt: serverTimestamp(),
@@ -1579,17 +1700,53 @@ export async function lookupOrderTrackingInFirestore(
       data.status === 'in_progress' || data.status === 'replied' || data.status === 'closed'
         ? data.status
         : 'new';
+    const trackingNote = String(data.trackingNote ?? '');
     return {
       referenceCode: String(data.referenceCode ?? cleanRef),
       status,
-      stageLabel: String(data.stageLabel ?? getOrderStageInfo(status).label),
+      stageLabel: String(data.stageLabel ?? getOrderStageInfo(status, trackingNote).label),
       itemSummary: String(data.itemSummary ?? 'Shop Order'),
-      trackingNote: String(data.trackingNote ?? ''),
+      trackingNote,
+      ...(typeof data.paymentLabel === 'string' && data.paymentLabel
+        ? { paymentLabel: data.paymentLabel }
+        : {}),
       createdAt: toIsoString(data.createdAt, now),
       updatedAt: toIsoString(data.updatedAt, now),
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, docPath);
+  }
+}
+
+export async function cancelMyOrderInFirestore(
+  inquiryId: string | null,
+  referenceCode: string,
+  reason?: string,
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) return;
+
+  const cleanRef = referenceCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+  const cleanReason = (reason || '').trim().slice(0, 160);
+  const trackingNote = cleanReason ? `Cancelled by customer: ${cleanReason}` : 'Cancelled by customer';
+  const stage = getOrderStageInfo('closed', trackingNote);
+
+  if (inquiryId) {
+    const docId = safeDocId(inquiryId, 'inq');
+    await updateDoc(doc(db, 'inquiries', docId), {
+      status: 'closed',
+      trackingNote,
+      updatedAt: serverTimestamp(),
+    }).catch(() => undefined);
+  }
+
+  if (cleanRef.length >= 3) {
+    await updateDoc(doc(db, 'orderStatus', cleanRef), {
+      status: 'closed',
+      stageLabel: stage.label.slice(0, 60),
+      trackingNote,
+      updatedAt: serverTimestamp(),
+    }).catch(() => undefined);
   }
 }
 
@@ -1694,3 +1851,130 @@ export async function deleteCouponFromFirestore(code: string): Promise<void> {
     handleFirestoreError(error, OperationType.DELETE, docPath);
   }
 }
+
+// ---------------- CUSTOMER ACCOUNT PORTAL & SYNCED WISHLIST ----------------
+
+export async function fetchUserWishlistFromFirestore(
+  uid: string,
+): Promise<WishlistStorage | null> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified || user.uid !== uid) return null;
+  const docPath = `users/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid));
+    if (!snap.exists()) return null;
+    const data = snap.data() as Record<string, unknown>;
+    const rawW = (data.wishlist || {}) as Record<string, unknown>;
+    const appIds = Array.isArray(rawW.appIds)
+      ? rawW.appIds.filter((x): x is string => typeof x === 'string').slice(0, 100)
+      : [];
+    const productIds = Array.isArray(rawW.productIds)
+      ? rawW.productIds.filter((x): x is string => typeof x === 'string').slice(0, 100)
+      : [];
+    return { appIds, productIds };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, docPath);
+  }
+}
+
+export async function saveUserWishlistToFirestore(
+  wishlist: WishlistStorage,
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) return;
+  const docId = safeDocId(user.uid, 'user');
+  const docPath = `users/${docId}`;
+  const cleanWishlist: WishlistStorage = {
+    appIds: Array.from(new Set(wishlist.appIds.map((id) => id.trim()).filter(Boolean))).slice(0, 100),
+    productIds: Array.from(new Set(wishlist.productIds.map((id) => id.trim()).filter(Boolean))).slice(0, 100),
+  };
+  try {
+    const userRef = doc(db, 'users', docId);
+    const snap = await getDoc(userRef);
+    if (snap.exists()) {
+      await updateDoc(userRef, {
+        displayName: (user.displayName || '').slice(0, 80),
+        email: (user.email || '').slice(0, 160),
+        wishlist: cleanWishlist,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(userRef, {
+        uid: user.uid,
+        displayName: (user.displayName || '').slice(0, 80),
+        email: (user.email || '').slice(0, 160),
+        wishlist: cleanWishlist,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+export async function fetchMyOrdersFromFirestore(uid: string): Promise<ServiceInquiry[]> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified || user.uid !== uid) return [];
+  const path = 'inquiries';
+  try {
+    const q = query(collection(db, path), where('customerUid', '==', uid), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => docToServiceInquiry(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+// ---------------- ADMIN ACTIVITY LOGS ----------------
+
+export async function fetchAdminLogsFromFirestore(): Promise<AdminActivityLog[]> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return [];
+  const path = 'adminLogs';
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(100)));
+    const now = new Date().toISOString();
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          id: d.id,
+          action: String(data.action ?? ''),
+          targetType: String(data.targetType ?? ''),
+          targetId: String(data.targetId ?? ''),
+          summary: String(data.summary ?? ''),
+          actorEmail: String(data.actorEmail ?? ''),
+          createdAt: toIsoString(data.createdAt, now),
+        } satisfies AdminActivityLog;
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function logAdminActivityToFirestore(
+  entry: Omit<AdminActivityLog, 'id' | 'createdAt'>,
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isFirebaseAdminUser(user)) return;
+  const logId = `log_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const docPath = `adminLogs/${logId}`;
+  try {
+    await setDoc(doc(db, 'adminLogs', logId), {
+      action: entry.action.trim().slice(0, 48) || 'update',
+      targetType: entry.targetType.trim().slice(0, 32) || 'system',
+      targetId: entry.targetId.trim().slice(0, 128),
+      summary: entry.summary.trim().slice(0, 240) || 'Admin update',
+      actorEmail: (entry.actorEmail || user.email || '').trim().slice(0, 160),
+      ownerId: user.uid,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, docPath);
+  }
+}
+

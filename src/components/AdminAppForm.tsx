@@ -7,11 +7,13 @@ import {
   type AppRelease,
 } from '../types';
 import {
+  ANDROID_PERMISSION_CATALOG,
   buildApkDownloadFilename,
   formatFileSize,
   isSafeHttpsUrl,
   isValidApkFilename,
   normalizeVersion,
+  sanitizeAppPermissions,
   slugifyAppName,
   validateAppForm,
 } from '../utils/apkHelpers';
@@ -67,6 +69,10 @@ export function AdminAppForm({
   const [releaseNotes, setReleaseNotes] = useState(initialApp?.releaseNotes ?? '');
   const [featured, setFeatured] = useState(initialApp?.featured ?? false);
   const [published, setPublished] = useState(initialApp?.published ?? true);
+  const [permissions, setPermissions] = useState<string[]>(() =>
+    sanitizeAppPermissions(initialApp?.permissions ?? []),
+  );
+  const [customPermInput, setCustomPermInput] = useState('');
 
   const [iconFile, setIconFile] = useState<File | null>(null);
   const [iconUrlInput, setIconUrlInput] = useState(() =>
@@ -297,6 +303,7 @@ export function AdminAppForm({
       formData.append('releaseNotes', releaseNotes.trim());
       formData.append('featured', String(featured));
       formData.append('published', String(published));
+      formData.append('permissions', JSON.stringify(permissions));
       if (trimmedExternalApk) formData.append('externalApkUrl', trimmedExternalApk);
       if (fileSizeLabelInput.trim()) formData.append('fileSizeLabelInput', fileSizeLabelInput.trim());
       if (clearIcon) formData.append('clearIcon', 'true');
@@ -372,6 +379,7 @@ export function AdminAppForm({
           downloads: initialApp?.downloads ?? 0,
           featured,
           published,
+          ...(permissions.length > 0 ? { permissions } : {}),
           hasCustomApk: Boolean(trimmedExternalApk || initialApp?.hasCustomApk),
           createdAt: initialApp?.createdAt || now,
           updatedAt: now,
@@ -945,6 +953,77 @@ export function AdminAppForm({
             Host your .apk on GitHub Releases, Cloudflare R2, or any direct https:// link so
             downloads never disappear after Render restarts.
           </p>
+        </div>
+      </div>
+
+      {/* Declared Android Permissions */}
+      <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3 dark:border-slate-400/16 dark:bg-[#090d1c]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Declared Android Permissions ({permissions.length}/16)
+            </span>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Displayed in plain language inside the app detail modal for user transparency.
+            </p>
+          </div>
+          {permissions.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setPermissions([])}
+              className="text-[11px] font-medium text-slate-500 hover:text-orange-600 dark:hover:text-orange-300 cursor-pointer"
+            >
+              Clear all
+            </button>
+          )}
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {ANDROID_PERMISSION_CATALOG.map((item) => {
+            const active = permissions.includes(item.key);
+            return (
+              <button
+                key={item.key}
+                type="button"
+                aria-pressed={active}
+                onClick={() =>
+                  setPermissions((prev) =>
+                    prev.includes(item.key)
+                      ? prev.filter((p) => p !== item.key)
+                      : sanitizeAppPermissions([...prev, item.key]),
+                  )
+                }
+                className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-mono transition-colors cursor-pointer ${
+                  active
+                    ? 'border-cyan-600 bg-cyan-600 text-white dark:border-cyan-400 dark:bg-cyan-400 dark:text-[#070913] font-semibold'
+                    : 'border-slate-200 bg-white text-slate-600 hover:border-cyan-500/45 dark:border-slate-400/20 dark:bg-[#131932] dark:text-slate-300'
+                }`}
+              >
+                <span>{item.key}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <input
+            type="text"
+            value={customPermInput}
+            onChange={(e) => setCustomPermInput(e.target.value)}
+            placeholder="Custom manifest permission (e.g. ACCESS_NETWORK_STATE)"
+            className="min-h-[36px] flex-1 rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-400/20 dark:bg-[#0d1225] dark:text-slate-100"
+          />
+          <button
+            type="button"
+            onClick={() => {
+              if (!customPermInput.trim()) return;
+              setPermissions((prev) => sanitizeAppPermissions([...prev, customPermInput]));
+              setCustomPermInput('');
+            }}
+            className="min-h-[36px] shrink-0 rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:border-cyan-500/50 hover:text-cyan-700 cursor-pointer dark:border-slate-400/20 dark:bg-[#131932] dark:text-slate-200"
+          >
+            Add
+          </button>
         </div>
       </div>
 

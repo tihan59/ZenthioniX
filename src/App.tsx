@@ -1,10 +1,12 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, History, Loader2, Mail, ShieldCheck, Sparkles, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, History, Loader2, Mail, Scale, ShieldCheck, Sparkles, X } from 'lucide-react';
 import {
   DEFAULT_CONTACT_SETTINGS,
   DEFAULT_STAGE_3D_SETTINGS,
   type AppRelease,
+  type CustomerUser,
   type CyberService,
+  type PublicAppReview,
   type SafetyGuide,
   type SemanticMatch,
   type ShopConfig,
@@ -21,6 +23,7 @@ import { STARTER_SHOP_PRODUCTS } from './data/shopCatalog';
 import { DEFAULT_SITE_CONTENT } from './data/defaultSiteContent';
 import {
   fetchAdminShop,
+  fetchAllPublicTestimonials,
   fetchPublicApps,
   fetchPublicGuides,
   fetchPublicServices,
@@ -36,6 +39,7 @@ import {
 } from './lib/api';
 import {
   ADMIN_BOOTSTRAP_EMAIL,
+  fetchAllApprovedReviewsFromFirestore,
   fetchAllShopProductsFromFirestore,
   fetchContactSettingsFromFirestore,
   fetchGuidesFromFirestore,
@@ -45,9 +49,12 @@ import {
   fetchShopProductsFromFirestore,
   fetchSiteContentFromFirestore,
   fetchStage3DSettingsFromFirestore,
+  fetchUserWishlistFromFirestore,
   getFirebaseIdToken,
   isFirebaseAdminUser,
+  isVerifiedFirebaseUser,
   saveStage3DSettingsToFirestore,
+  saveUserWishlistToFirestore,
   subscribeToFirebaseAuth,
 } from './lib/firebase';
 import { filterAppsLocal, formatDownloads, formatFileSize, isSafeHttpsUrl } from './utils/apkHelpers';
@@ -62,21 +69,29 @@ import {
   writeStoredThemePreference,
   type ThemePreference,
 } from './utils/theme';
-import { readWishlist, toggleWishlistApp, toggleWishlistProduct } from './utils/wishlistHelpers';
+import {
+  readWishlist,
+  toggleWishlistApp,
+  toggleWishlistProduct,
+  writeWishlist,
+} from './utils/wishlistHelpers';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { AnnouncementBar } from './components/AnnouncementBar';
-import { BrandMark, Header } from './components/Header';
+import { BrandMark, Header, type HeaderNotificationItem } from './components/Header';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { HeroShowcase3D } from './components/HeroShowcase3D';
 import { SmartSearchBar, type SearchMode, type SortOption } from './components/SmartSearchBar';
 import { AppCard } from './components/AppCard';
+import { AppCompareModal } from './components/AppCompareModal';
 import { AppDetailModal } from './components/AppDetailModal';
 import { AppRequestModal } from './components/AppRequestModal';
+import { CustomerAccountModal } from './components/CustomerAccountModal';
 import { InstallGuideModal } from './components/InstallGuideModal';
 import { OrderTrackingModal } from './components/OrderTrackingModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SecurityToolsSection } from './components/SecurityToolsSection';
 import { CyberServicesSection } from './components/CyberServicesSection';
+import { TestimonialsSection } from './components/TestimonialsSection';
 import { SafetyGuidesSection } from './components/SafetyGuidesSection';
 import { ShopView } from './components/ShopView';
 import { FaqSection } from './components/FaqSection';
@@ -128,9 +143,30 @@ function WhatsAppIcon({ className = 'h-4 w-4' }: { className?: string }) {
 }
 
 export default function App() {
-  const [route, setRoute] = useState<'store' | 'shop' | 'admin'>(() =>
-    getRouteFromPath(window.location.pathname),
-  );
+  const [initialAppId] = useState<string | null>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('app');
+    } catch {
+      return null;
+    }
+  });
+  const [initialProductId, setInitialProductId] = useState<string | null>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('product');
+    } catch {
+      return null;
+    }
+  });
+  const [route, setRoute] = useState<'store' | 'shop' | 'admin'>(() => {
+    const base = getRouteFromPath(window.location.pathname);
+    if (base !== 'store') return base;
+    try {
+      if (new URLSearchParams(window.location.search).get('product')) return 'shop';
+    } catch {
+      /* ignore */
+    }
+    return base;
+  });
   const [requestedAdminTab, setRequestedAdminTab] = useState<'shop' | null>(null);
   const [apps, setApps] = useState<AppRelease[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(true);
@@ -142,14 +178,21 @@ export default function App() {
   // Modals & collapsible inline guide
   const [detailApp, setDetailApp] = useState<AppRelease | null>(null);
   const [versionHistoryApp, setVersionHistoryApp] = useState<AppRelease | null>(null);
+  const [compareAppIds, setCompareAppIds] = useState<string[]>([]);
+  const [compareModalOpen, setCompareModalOpen] = useState(false);
+  const consumedInitialAppRef = useRef(false);
   const [installGuideOpen, setInstallGuideOpen] = useState(false);
   const [inlineGuideOpen, setInlineGuideOpen] = useState(false);
   const [appRequestOpen, setAppRequestOpen] = useState(false);
   const [trackOrderOpen, setTrackOrderOpen] = useState(false);
+  const [trackOrderInitialRef, setTrackOrderInitialRef] = useState('');
+  const [accountOpen, setAccountOpen] = useState(false);
 
-  // Language, Wishlist & PWA state
+  // Language, Wishlist, Customer Account & PWA state
   const [language, setLanguage] = useState<SiteLanguage>(() => readStoredLanguage());
   const [wishlist, setWishlist] = useState<WishlistStorage>(() => readWishlist());
+  const [customerUser, setCustomerUser] = useState<CustomerUser | null>(null);
+  const [publicTestimonials, setPublicTestimonials] = useState<PublicAppReview[]>([]);
   const pwa = usePWAInstall();
   const ui = getUiText(language);
 
@@ -254,37 +297,129 @@ export default function App() {
 
   const handleToggleSaveApp = useCallback(
     (app: AppRelease) => {
-      setWishlist((prev) => {
-        const wasSaved = prev.appIds.includes(app.id);
-        const next = toggleWishlistApp(prev, app.id);
-        showToast(
-          wasSaved ? `Removed "${app.name}" from saved items.` : `Saved "${app.name}" to bookmarks.`,
-        );
-        return next;
+      const wasSaved = wishlist.appIds.includes(app.id);
+      const next = toggleWishlistApp(wishlist, app.id);
+      setWishlist(next);
+      showToast(
+        wasSaved ? `Removed "${app.name}" from saved items.` : `Saved "${app.name}" to bookmarks.`,
+      );
+      if (customerUser?.uid) {
+        void saveUserWishlistToFirestore(next).catch(() => undefined);
+      }
+    },
+    [customerUser?.uid, showToast, wishlist],
+  );
+
+  const handleToggleCompareApp = useCallback(
+    (app: AppRelease) => {
+      setCompareAppIds((prev) => {
+        if (prev.includes(app.id)) {
+          return prev.filter((id) => id !== app.id);
+        }
+        if (prev.length >= 3) {
+          showToast(ui.catalog.compareLimitNotice);
+          return prev;
+        }
+        return [...prev, app.id];
       });
     },
-    [showToast],
+    [showToast, ui.catalog.compareLimitNotice],
+  );
+
+  useEffect(() => {
+    if (!initialAppId || consumedInitialAppRef.current || apps.length === 0) return;
+    const target = apps.find(
+      (a) => a.id === initialAppId || a.slug === initialAppId,
+    );
+    if (target) {
+      consumedInitialAppRef.current = true;
+      setDetailApp(target);
+    }
+  }, [apps, initialAppId]);
+
+  const compareApps = useMemo(
+    () =>
+      compareAppIds
+        .map((id) => apps.find((a) => a.id === id))
+        .filter((a): a is AppRelease => Boolean(a)),
+    [apps, compareAppIds],
   );
 
   const handleToggleSaveProduct = useCallback(
     (product: ShopProduct) => {
-      setWishlist((prev) => {
-        const wasSaved = prev.productIds.includes(product.id);
-        const next = toggleWishlistProduct(prev, product.id);
-        showToast(
-          wasSaved
-            ? `Removed "${product.title}" from saved gear.`
-            : `Saved "${product.title}" to bookmarks.`,
-        );
-        return next;
-      });
+      const wasSaved = wishlist.productIds.includes(product.id);
+      const next = toggleWishlistProduct(wishlist, product.id);
+      setWishlist(next);
+      showToast(
+        wasSaved
+          ? `Removed "${product.title}" from saved gear.`
+          : `Saved "${product.title}" to bookmarks.`,
+      );
+      if (customerUser?.uid) {
+        void saveUserWishlistToFirestore(next).catch(() => undefined);
+      }
     },
-    [showToast],
+    [customerUser?.uid, showToast, wishlist],
   );
 
-  // Subscribe to Google Admin Firebase auth & token refresh
+  const handleRemoveSavedAppById = useCallback(
+    (appId: string) => {
+      const next = toggleWishlistApp(wishlist, appId);
+      setWishlist(next);
+      if (customerUser?.uid) {
+        void saveUserWishlistToFirestore(next).catch(() => undefined);
+      }
+    },
+    [customerUser?.uid, wishlist],
+  );
+
+  const handleRemoveSavedProductById = useCallback(
+    (productId: string) => {
+      const next = toggleWishlistProduct(wishlist, productId);
+      setWishlist(next);
+      if (customerUser?.uid) {
+        void saveUserWishlistToFirestore(next).catch(() => undefined);
+      }
+    },
+    [customerUser?.uid, wishlist],
+  );
+
+  // Subscribe to Firebase Auth (both verified Customer Google Sign-In & Admin Console)
   useEffect(() => {
     return subscribeToFirebaseAuth((user) => {
+      if (isVerifiedFirebaseUser(user) && user) {
+        setCustomerUser({
+          uid: user.uid,
+          email: user.email || '',
+          displayName: user.displayName || 'ZenthioniX Member',
+          photoURL: user.photoURL || undefined,
+        });
+        void fetchUserWishlistFromFirestore(user.uid)
+          .then((remote) => {
+            const local = readWishlist();
+            const merged: WishlistStorage = {
+              appIds: Array.from(
+                new Set([...local.appIds, ...(remote?.appIds ?? [])]),
+              ).slice(0, 100),
+              productIds: Array.from(
+                new Set([...local.productIds, ...(remote?.productIds ?? [])]),
+              ).slice(0, 100),
+            };
+            writeWishlist(merged);
+            setWishlist(merged);
+            const remoteDiffers =
+              !remote ||
+              merged.appIds.length !== remote.appIds.length ||
+              merged.productIds.length !== remote.productIds.length;
+            if (remoteDiffers) {
+              void saveUserWishlistToFirestore(merged).catch(() => undefined);
+            }
+          })
+          .catch(() => undefined);
+      } else {
+        setCustomerUser(null);
+      }
+
       if (isFirebaseAdminUser(user)) {
         setCloudConnected(true);
         void getFirebaseIdToken().then((idToken) => {
@@ -440,6 +575,22 @@ export default function App() {
         }
       },
     );
+
+    void Promise.allSettled([
+      fetchAllPublicTestimonials(),
+      fetchAllApprovedReviewsFromFirestore(),
+    ]).then(([srv, fs]) => {
+      const byId = new Map<string, PublicAppReview>();
+      if (srv.status === 'fulfilled') {
+        for (const r of srv.value) byId.set(r.id, r);
+      }
+      if (fs.status === 'fulfilled') {
+        for (const r of fs.value) byId.set(r.id, r);
+      }
+      setPublicTestimonials(
+        Array.from(byId.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      );
+    });
   }, [loadPublicCatalog]);
 
   // Refresh full Shop inventory (including drafts/locked catalog) whenever admin signs in
@@ -732,6 +883,48 @@ export default function App() {
     return [...apps].sort((a, b) => b.releaseDate.localeCompare(a.releaseDate))[0].releaseDate;
   }, [apps]);
 
+  const headerNotifications = useMemo<HeaderNotificationItem[]>(() => {
+    const list: HeaderNotificationItem[] = [];
+    if (siteContent.announcement?.enabled && siteContent.announcement.text.trim()) {
+      list.push({
+        id: `ann:${siteContent.announcement.text.trim().slice(0, 40)}`,
+        title: siteContent.brand.name || 'ZenthioniX',
+        subtitle: siteContent.announcement.text.trim(),
+        dateLabel: 'Pinned',
+        kind: 'announcement',
+      });
+    }
+    const recent = [...apps]
+      .sort((a, b) => b.releaseDate.localeCompare(a.releaseDate))
+      .slice(0, 4);
+    for (const app of recent) {
+      list.push({
+        id: `rel:${app.id}:${app.version}`,
+        title: `${app.name} ${app.version}`,
+        subtitle: app.releaseNotes.trim() || app.description,
+        dateLabel: app.releaseDate,
+        kind: 'release',
+        appId: app.id,
+      });
+    }
+    return list;
+  }, [apps, siteContent.announcement, siteContent.brand.name]);
+
+  const handleSelectNotification = useCallback(
+    (item: HeaderNotificationItem) => {
+      if (item.kind === 'release' && item.appId) {
+        const matched = apps.find((a) => a.id === item.appId);
+        if (matched) {
+          if (route !== 'store') navigate('store');
+          setDetailApp(matched);
+          return;
+        }
+      }
+      jumpToSection('catalog');
+    },
+    [apps, jumpToSection, navigate, route],
+  );
+
   return (
     <div className="min-h-screen bg-[#f8fafc] text-slate-900 flex flex-col transition-colors duration-200 dark:bg-[#070913] dark:text-slate-100">
       <AnnouncementBar
@@ -747,6 +940,8 @@ export default function App() {
         language={language}
         brandName={siteContent.brand.name}
         visibility={siteContent.visibility}
+        customerUser={customerUser}
+        notifications={headerNotifications}
         pwa={{
           canInstallPrompt: pwa.canInstallPrompt,
           isInstalled: pwa.isInstalled,
@@ -759,7 +954,12 @@ export default function App() {
         onJumpToSection={jumpToSection}
         onOpenInstallGuide={() => setInstallGuideOpen(true)}
         onOpenAppRequest={() => setAppRequestOpen(true)}
-        onOpenTrackOrder={() => setTrackOrderOpen(true)}
+        onOpenTrackOrder={() => {
+          setTrackOrderInitialRef('');
+          setTrackOrderOpen(true);
+        }}
+        onOpenAccount={() => setAccountOpen(true)}
+        onSelectNotification={handleSelectNotification}
         onFocusSearch={focusSearch}
       />
 
@@ -813,8 +1013,14 @@ export default function App() {
           contactSettings={contactSettings}
           savedProductIds={wishlist.productIds}
           language={language}
+          customerUser={customerUser}
+          initialProductId={initialProductId}
+          onInitialProductConsumed={() => setInitialProductId(null)}
           onToggleSaveProduct={handleToggleSaveProduct}
-          onOpenOrderTracking={() => setTrackOrderOpen(true)}
+          onOpenOrderTracking={() => {
+            setTrackOrderInitialRef('');
+            setTrackOrderOpen(true);
+          }}
           onBackToStore={() => navigate('store')}
           onOpenAdminShop={() => {
             setRequestedAdminTab('shop');
@@ -1103,12 +1309,14 @@ export default function App() {
                     isSelectedIn3D={isAdmin && selected3DApp?.id === app.id}
                     canControl3D={isAdmin}
                     isSaved={wishlist.appIds.includes(app.id)}
+                    isComparing={compareAppIds.includes(app.id)}
                     language={language}
                     onDownload={handleDirectDownload}
                     onOpenDetails={(a) => setDetailApp(a)}
                     onOpenVersionHistory={(a) => setVersionHistoryApp(a)}
                     onPreviewIn3D={handlePreviewIn3D}
                     onToggleSave={handleToggleSaveApp}
+                    onToggleCompare={handleToggleCompareApp}
                   />
                 ))}
               </div>
@@ -1133,6 +1341,9 @@ export default function App() {
             />
           )}
 
+          {/* Verified Client & App User Testimonials */}
+          <TestimonialsSection reviews={publicTestimonials} language={language} />
+
           {/* Evergreen Cyber Safety & Tech Guides */}
           <SafetyGuidesSection
             guides={guides}
@@ -1146,6 +1357,7 @@ export default function App() {
           {siteContent.visibility.showFaq && (
             <FaqSection
               faqContent={siteContent.faq}
+              language={language}
               onOpenLegal={(tab) => setLegalTab(tab)}
               onOpenInstallGuide={() => setInstallGuideOpen(true)}
             />
@@ -1363,12 +1575,14 @@ export default function App() {
         </div>
       </footer>
 
-      {/* Detail, Version History, Install Guide, Order Tracking, App Request & Legal Policy Modals */}
+      {/* Detail, Version History, Install Guide, Order Tracking, Account, App Request & Legal Policy Modals */}
       <AppDetailModal
         app={detailApp}
         canControl3D={isAdmin}
         isSaved={detailApp ? wishlist.appIds.includes(detailApp.id) : false}
+        isComparing={detailApp ? compareAppIds.includes(detailApp.id) : false}
         language={language}
+        customerUser={customerUser}
         onClose={() => setDetailApp(null)}
         onDownload={handleDirectDownload}
         onPreviewIn3D={handlePreviewIn3D}
@@ -1376,7 +1590,25 @@ export default function App() {
         onOpenInstallGuide={() => setInstallGuideOpen(true)}
         onOpenVersionHistory={(a) => setVersionHistoryApp(a)}
         onToggleSave={handleToggleSaveApp}
+        onToggleCompare={handleToggleCompareApp}
         onNotify={showToast}
+      />
+
+      <AppCompareModal
+        apps={compareApps}
+        open={compareModalOpen}
+        language={language}
+        onClose={() => setCompareModalOpen(false)}
+        onRemoveApp={(appId) => setCompareAppIds((prev) => prev.filter((id) => id !== appId))}
+        onClearAll={() => {
+          setCompareAppIds([]);
+          setCompareModalOpen(false);
+        }}
+        onDownload={handleDirectDownload}
+        onOpenDetails={(a) => {
+          setCompareModalOpen(false);
+          setDetailApp(a);
+        }}
       />
 
       <VersionHistoryModal
@@ -1406,9 +1638,32 @@ export default function App() {
 
       <OrderTrackingModal
         open={trackOrderOpen}
+        initialRefCode={trackOrderInitialRef}
         language={language}
         cloudConnected={cloudConnected}
+        customerUser={customerUser}
         onClose={() => setTrackOrderOpen(false)}
+      />
+
+      <CustomerAccountModal
+        isOpen={accountOpen}
+        customerUser={customerUser}
+        language={language}
+        wishlist={wishlist}
+        apps={apps}
+        shopProducts={shopProducts}
+        onClose={() => setAccountOpen(false)}
+        onRemoveSavedApp={handleRemoveSavedAppById}
+        onRemoveSavedProduct={handleRemoveSavedProductById}
+        onSelectApp={(a) => {
+          if (route !== 'store') navigate('store');
+          setDetailApp(a);
+        }}
+        onOpenShop={() => navigate('shop')}
+        onTrackRef={(refCode) => {
+          setTrackOrderInitialRef(refCode);
+          setTrackOrderOpen(true);
+        }}
       />
 
       <LegalModal
@@ -1419,12 +1674,75 @@ export default function App() {
         onClose={() => setLegalTab(null)}
       />
 
+      {/* Slim Sticky Bottom Compare Tray */}
+      {route === 'store' && compareApps.length > 0 && (
+        <div
+          data-testid="app-compare-tray"
+          className="fixed inset-x-0 bottom-0 z-40 border-t border-cyan-500/30 bg-white/95 px-3 py-2 shadow-2xl backdrop-blur-md dark:border-cyan-400/25 dark:bg-[#090d1b]/95"
+        >
+          <div className="mx-auto flex max-w-[1280px] items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2 overflow-hidden">
+              <Scale
+                className="h-4 w-4 shrink-0 text-cyan-600 dark:text-cyan-300"
+                aria-hidden="true"
+              />
+              <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto">
+                {compareApps.map((app) => (
+                  <span
+                    key={app.id}
+                    className="inline-flex max-w-[115px] shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-800 dark:border-slate-400/20 dark:bg-[#131932] dark:text-slate-100"
+                  >
+                    <span className="truncate">{app.name}</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCompareAppIds((prev) => prev.filter((id) => id !== app.id))
+                      }
+                      aria-label={`Remove ${app.name} from comparison`}
+                      className="text-slate-400 hover:text-orange-600 cursor-pointer dark:hover:text-orange-300"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="app-compare-clear-btn"
+                onClick={() => {
+                  setCompareAppIds([]);
+                  setCompareModalOpen(false);
+                }}
+                className="min-h-[34px] rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 cursor-pointer dark:border-slate-400/20 dark:bg-[#131932] dark:text-slate-300"
+              >
+                {ui.catalog.compareClear}
+              </button>
+              <button
+                type="button"
+                data-testid="app-compare-open-btn"
+                onClick={() => setCompareModalOpen(true)}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-cyan-600 px-3 text-[11px] font-semibold text-white hover:bg-cyan-700 cursor-pointer dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300"
+              >
+                <span>
+                  {ui.catalog.compareNow} ({compareApps.length}/3)
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Quiet Toast Feedback */}
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 left-5 z-40 flex max-w-sm items-center gap-3 rounded-xl border border-cyan-500/35 bg-white px-4 py-3 text-xs font-medium text-slate-900 shadow-2xl dark:border-cyan-400/35 dark:bg-[#0e152c] dark:text-slate-100"
+          className={`fixed left-5 z-40 flex max-w-sm items-center gap-3 rounded-xl border border-cyan-500/35 bg-white px-4 py-3 text-xs font-medium text-slate-900 shadow-2xl dark:border-cyan-400/35 dark:bg-[#0e152c] dark:text-slate-100 ${
+            route === 'store' && compareApps.length > 0 ? 'bottom-16' : 'bottom-5'
+          }`}
         >
           <span className="flex-1 leading-snug">{toast}</span>
           <button

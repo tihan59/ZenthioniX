@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Check,
   CheckCircle2,
+  CreditCard,
   ExternalLink,
   Eye,
+  FileText,
   Heart,
   Lock,
   Loader2,
@@ -13,8 +16,10 @@ import {
   Plus,
   Search,
   Send,
+  Share2,
   ShoppingBag,
   ShoppingCart,
+  Sparkles,
   Star,
   Tag,
   Trash2,
@@ -36,12 +41,18 @@ import {
 } from '../lib/firebase';
 import type {
   AccentColor,
+  CustomerUser,
+  DeliveryZone,
   InquiryContactMethod,
+  OrderInvoiceData,
+  OrderInvoiceLineItem,
   PublicAppReview,
   ShopCartItem,
   ShopConfig,
   ShopCoupon,
+  ShopPaymentMethod,
   ShopProduct,
+  ShopSortOption,
   SiteContactSettings,
   SiteLanguage,
 } from '../types';
@@ -56,11 +67,14 @@ import {
   type RatingStarTier,
 } from '../utils/reviewHelpers';
 import {
+  DEFAULT_DELIVERY_SETTINGS,
+  DEFAULT_PAYMENT_SETTINGS,
   SHOP_CART_STORAGE_KEY,
   addItemToShopCart,
   buildWhatsAppShopCartUrl,
   buildWhatsAppShopOrderUrl,
   calculateCouponDiscount,
+  calculateDeliveryFee,
   computeShopCartTotals,
   filterShopProducts,
   formatCurrencyAmount,
@@ -71,7 +85,9 @@ import {
   removeShopCartItem,
   updateShopCartItemNote,
   updateShopCartQuantity,
+  validateShopPaymentInput,
 } from '../utils/shopHelpers';
+import { OrderInvoiceModal } from './OrderInvoiceModal';
 
 interface ShopViewProps {
   config: ShopConfig;
@@ -82,6 +98,9 @@ interface ShopViewProps {
   contactSettings: SiteContactSettings;
   savedProductIds?: readonly string[];
   language?: SiteLanguage;
+  customerUser?: CustomerUser | null;
+  initialProductId?: string | null;
+  onInitialProductConsumed?: () => void;
   onToggleSaveProduct?: (product: ShopProduct) => void;
   onOpenOrderTracking?: () => void;
   onBackToStore: () => void;
@@ -264,6 +283,9 @@ export function ShopView({
   contactSettings,
   savedProductIds = [],
   language = 'en',
+  customerUser = null,
+  initialProductId = null,
+  onInitialProductConsumed,
   onToggleSaveProduct,
   onOpenOrderTracking,
   onBackToStore,
@@ -273,13 +295,38 @@ export function ShopView({
   const [adminPreviewUnlocked, setAdminPreviewUnlocked] = useState(false);
   const [activeSectorId, setActiveSectorId] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [sortBy, setSortBy] = useState<ShopSortOption>('featured');
+  const [inStockOnly, setInStockOnly] = useState(false);
+  const [copiedProductLink, setCopiedProductLink] = useState(false);
+  const consumedInitialProductRef = useRef(false);
   const [selectedProduct, setSelectedProduct] = useState<ShopProduct | null>(null);
   const [selectedGalleryIndex, setSelectedGalleryIndex] = useState(0);
   const [selectedVariant, setSelectedVariant] = useState('');
   const [modalTab, setModalTab] = useState<'order' | 'reviews'>('order');
   const [heroImgFailed, setHeroImgFailed] = useState(false);
 
-  const tShop = getUiText(language).shop;
+  const allUi = getUiText(language);
+  const tShop = allUi.shop;
+  const tCheckout = allUi.checkout;
+  const paymentSettings = config.paymentSettings ?? DEFAULT_PAYMENT_SETTINGS;
+  const deliverySettings = config.deliverySettings ?? DEFAULT_DELIVERY_SETTINGS;
+  const flashSale = config.flashSale;
+
+  // Delivery Zone + Payment + Printable Invoice state
+  const [deliveryZone, setDeliveryZone] = useState<DeliveryZone>('inside_dhaka');
+  const [paymentMethod, setPaymentMethod] = useState<ShopPaymentMethod>(() =>
+    paymentSettings.codEnabled !== false ? 'cod' : 'bkash',
+  );
+  const [paymentSenderNumber, setPaymentSenderNumber] = useState('');
+  const [paymentTrxId, setPaymentTrxId] = useState('');
+  const [invoiceData, setInvoiceData] = useState<OrderInvoiceData | null>(null);
+  const [invoiceModalOpen, setInvoiceModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (paymentSettings.codEnabled === false && paymentMethod === 'cod') {
+      setPaymentMethod('bkash');
+    }
+  }, [paymentSettings.codEnabled, paymentMethod]);
 
   // Promo / Coupon code state
   const [couponCodeInput, setCouponCodeInput] = useState('');
@@ -394,8 +441,8 @@ export function ShopView({
   }, [selectedProduct, cartOpen]);
 
   const cartTotals = useMemo(
-    () => computeShopCartTotals(cart, appliedCoupon),
-    [cart, appliedCoupon],
+    () => computeShopCartTotals(cart, appliedCoupon, deliveryZone, deliverySettings),
+    [cart, appliedCoupon, deliveryZone, deliverySettings],
   );
 
   const reviewsByProductId = useMemo(() => {
@@ -421,17 +468,35 @@ export function ShopView({
     [shopReviews, products],
   );
 
+  const ratingByProductId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const product of products) {
+      const revs = reviewsByProductId.get(toShopReviewTargetId(product.id)) || [];
+      const avg = summarizeReviewRatings(revs).averageRating;
+      if (avg !== null) {
+        map.set(product.id, avg);
+      }
+    }
+    return map;
+  }, [products, reviewsByProductId]);
+
   const visibleProducts = useMemo(() => {
     if (activeSectorId === '__saved__') {
       const savedSet = new Set(savedProductIds);
       return filterShopProducts(products, 'all', searchQuery, {
         publishedOnly: !isAdmin,
+        inStockOnly,
+        sortBy,
+        ratingByProductId,
       }).filter((item) => savedSet.has(item.id));
     }
     return filterShopProducts(products, activeSectorId, searchQuery, {
       publishedOnly: !isAdmin,
+      inStockOnly,
+      sortBy,
+      ratingByProductId,
     });
-  }, [products, activeSectorId, searchQuery, isAdmin, savedProductIds]);
+  }, [products, activeSectorId, searchQuery, isAdmin, inStockOnly, sortBy, ratingByProductId, savedProductIds]);
 
   const sectorCounts = useMemo(() => {
     const scoped = products.filter((p) => (isAdmin ? true : p.published));
@@ -516,6 +581,7 @@ export function ShopView({
     setSelectedProduct(product);
     setSelectedGalleryIndex(0);
     setSelectedVariant(product.variants?.[0] || '');
+    setCopiedProductLink(false);
     setModalTab(initialTab);
     setOrderError(null);
     setOrderReceipt(null);
@@ -526,6 +592,30 @@ export function ShopView({
     setHoverRating(null);
     setReviewStarFilter('all');
     setReviewSort('newest');
+  };
+
+  useEffect(() => {
+    if (!initialProductId || consumedInitialProductRef.current || showLockedScreen || products.length === 0) {
+      return;
+    }
+    const target = products.find((p) => p.id === initialProductId && (isAdmin || p.published));
+    if (target) {
+      consumedInitialProductRef.current = true;
+      openOrderModal(target, 'order');
+      onInitialProductConsumed?.();
+    }
+  }, [initialProductId, isAdmin, onInitialProductConsumed, products, showLockedScreen]);
+
+  const handleCopyProductLink = async (product: ShopProduct) => {
+    const shareUrl = `${window.location.origin}/?product=${encodeURIComponent(product.id)}`;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopiedProductLink(true);
+      onNotify(tShop.shareProductCopied);
+      window.setTimeout(() => setCopiedProductLink(false), 2600);
+    } catch {
+      onNotify(shareUrl);
+    }
   };
 
   const syncInquiryBestEffort = async (
@@ -561,9 +651,33 @@ export function ShopView({
       return;
     }
 
+    const payCheck = validateShopPaymentInput(
+      paymentMethod,
+      paymentSenderNumber,
+      paymentTrxId,
+      paymentSettings.codEnabled,
+    );
+    if (!payCheck.ok) {
+      setOrderError(payCheck.error);
+      return;
+    }
+
     setSubmittingOrder(true);
     try {
       const combinedVariantNote = [selectedVariant, variantNote.trim()].filter(Boolean).join(' · ');
+      const parsedUnit = parsePriceNumericValue(selectedProduct.priceText);
+      const unitAmt = parsedUnit?.amount ?? 0;
+      const couponCalc =
+        unitAmt > 0 && appliedCoupon
+          ? calculateCouponDiscount(unitAmt, appliedCoupon)
+          : { valid: false, discountAmount: 0, finalTotal: unitAmt };
+      const afterDiscount = couponCalc.valid ? couponCalc.finalTotal : unitAmt;
+      const delCalc = calculateDeliveryFee(
+        unitAmt > 0 ? afterDiscount : null,
+        deliveryZone,
+        deliverySettings,
+      );
+
       const res = await submitShopOrderInquiry({
         name: orderName,
         contactMethod,
@@ -575,6 +689,15 @@ export function ShopView({
         priceText: selectedProduct.priceText,
         variantNote: combinedVariantNote,
         couponCode: appliedCoupon?.code,
+        deliveryZone,
+        paymentMethod,
+        ...(paymentMethod !== 'cod'
+          ? {
+              paymentSenderNumber: paymentSenderNumber.trim(),
+              paymentTrxId: paymentTrxId.trim(),
+            }
+          : {}),
+        ...(customerUser?.uid ? { customerUid: customerUser.uid } : {}),
         message: orderMessage,
         companyWebsite: honeypot,
       });
@@ -591,10 +714,51 @@ export function ShopView({
           serviceTitle: res.inquiry.serviceTitle,
           targetScope: res.inquiry.targetScope,
           couponCode: res.inquiry.couponCode,
+          customerUid: customerUser?.uid,
+          paymentMethod,
+          ...(paymentMethod !== 'cod'
+            ? {
+                paymentSenderNumber: paymentSenderNumber.trim(),
+                paymentTrxId: paymentTrxId.trim(),
+              }
+            : {}),
+          deliveryZone,
+          deliveryFee: delCalc.fee,
           urgency: 'standard',
           message: res.inquiry.message,
         });
       }
+
+      const invoiceLine: OrderInvoiceLineItem = {
+        title: selectedProduct.title,
+        ...(combinedVariantNote ? { variant: combinedVariantNote } : {}),
+        quantity: 1,
+        unitPrice: unitAmt,
+        lineTotal: unitAmt,
+      };
+      setInvoiceData({
+        referenceCode: res.referenceCode,
+        createdAt: new Date().toISOString(),
+        customerName: orderName.trim() || 'Customer',
+        contactMethod,
+        contactValue: contactValue.trim(),
+        deliveryAddress: orderLocation.trim(),
+        deliveryZone,
+        deliveryFee: delCalc.fee,
+        paymentMethod,
+        ...(paymentMethod !== 'cod'
+          ? {
+              paymentSenderNumber: paymentSenderNumber.trim(),
+              paymentTrxId: paymentTrxId.trim(),
+            }
+          : {}),
+        paymentVerified: false,
+        ...(appliedCoupon?.code ? { couponCode: appliedCoupon.code } : {}),
+        discountAmount: couponCalc.valid ? couponCalc.discountAmount : 0,
+        subtotal: unitAmt,
+        grandTotal: unitAmt > 0 ? afterDiscount + delCalc.fee : 0,
+        items: [invoiceLine],
+      });
 
       setOrderReceipt({
         referenceCode: res.referenceCode,
@@ -605,6 +769,8 @@ export function ShopView({
       setOrderLocation('');
       setVariantNote('');
       setOrderMessage('');
+      setPaymentSenderNumber('');
+      setPaymentTrxId('');
       setAppliedCoupon(null);
       setCouponCodeInput('');
       onNotify(`Order ${res.referenceCode} sent to Admin Inbox.`);
@@ -636,15 +802,43 @@ export function ShopView({
       return;
     }
 
+    const payCheck = validateShopPaymentInput(
+      paymentMethod,
+      paymentSenderNumber,
+      paymentTrxId,
+      paymentSettings.codEnabled,
+    );
+    if (!payCheck.ok) {
+      setCartError(payCheck.error);
+      return;
+    }
+
     setCartSubmitting(true);
     try {
+      const cartSnapshot = cart.map((item) => ({ ...item }));
+      const totalsSnapshot = computeShopCartTotals(
+        cartSnapshot,
+        appliedCoupon,
+        deliveryZone,
+        deliverySettings,
+      );
+
       const res = await submitShopOrderInquiry({
         name: cartName,
         contactMethod: 'whatsapp',
         contactValue: cartPhone,
         location: cartLocation,
-        items: cart,
+        items: cartSnapshot,
         couponCode: appliedCoupon?.code,
+        deliveryZone,
+        paymentMethod,
+        ...(paymentMethod !== 'cod'
+          ? {
+              paymentSenderNumber: paymentSenderNumber.trim(),
+              paymentTrxId: paymentTrxId.trim(),
+            }
+          : {}),
+        ...(customerUser?.uid ? { customerUid: customerUser.uid } : {}),
         message: cartNote,
         companyWebsite: cartHoneypot,
       });
@@ -661,23 +855,71 @@ export function ShopView({
           serviceTitle: res.inquiry.serviceTitle,
           targetScope: res.inquiry.targetScope,
           couponCode: res.inquiry.couponCode,
+          customerUid: customerUser?.uid,
+          paymentMethod,
+          ...(paymentMethod !== 'cod'
+            ? {
+                paymentSenderNumber: paymentSenderNumber.trim(),
+                paymentTrxId: paymentTrxId.trim(),
+              }
+            : {}),
+          deliveryZone,
+          deliveryFee: totalsSnapshot.deliveryFee,
           urgency: 'standard',
           message: res.inquiry.message,
         });
       }
+
+      const invoiceItems: OrderInvoiceLineItem[] = cartSnapshot.map((item) => {
+        const parsed = parsePriceNumericValue(item.priceText);
+        const unitPrice = parsed?.amount ?? 0;
+        return {
+          title: item.title,
+          ...(item.selectedVariant ? { variant: item.selectedVariant } : {}),
+          quantity: item.quantity,
+          unitPrice,
+          lineTotal: unitPrice * item.quantity,
+        };
+      });
+
+      setInvoiceData({
+        referenceCode: res.referenceCode,
+        createdAt: new Date().toISOString(),
+        customerName: cartName.trim(),
+        contactMethod: 'whatsapp',
+        contactValue: cartPhone.trim(),
+        deliveryAddress: cartLocation.trim(),
+        deliveryZone,
+        deliveryFee: totalsSnapshot.deliveryFee,
+        paymentMethod,
+        ...(paymentMethod !== 'cod'
+          ? {
+              paymentSenderNumber: paymentSenderNumber.trim(),
+              paymentTrxId: paymentTrxId.trim(),
+            }
+          : {}),
+        paymentVerified: false,
+        ...(appliedCoupon?.code ? { couponCode: appliedCoupon.code } : {}),
+        discountAmount: totalsSnapshot.discountAmount,
+        subtotal: totalsSnapshot.subtotalNumeric ?? 0,
+        grandTotal: totalsSnapshot.grandTotalNumeric ?? 0,
+        items: invoiceItems,
+      });
 
       setCartReceipt({
         referenceCode: res.referenceCode,
         name: cartName.trim(),
         phone: cartPhone.trim(),
         location: cartLocation.trim(),
-        totalItems: cartTotals.totalItems,
+        totalItems: totalsSnapshot.totalItems,
       });
       setCart([]);
       setCartName('');
       setCartPhone('');
       setCartLocation('');
       setCartNote('');
+      setPaymentSenderNumber('');
+      setPaymentTrxId('');
       setAppliedCoupon(null);
       setCouponCodeInput('');
       onNotify(`Website order ${res.referenceCode} submitted!`);
@@ -864,8 +1106,13 @@ export function ShopView({
       phone: cartPhone,
       location: cartLocation,
       note: cartNote,
+      deliveryZone,
+      paymentMethod,
+      paymentSenderNumber,
+      paymentTrxId,
     },
     appliedCoupon,
+    deliverySettings,
   );
   const facebookHref = getSafeWebUrl(contactSettings.facebookUrl);
 
@@ -877,6 +1124,25 @@ export function ShopView({
     selectedParsedPrice && appliedCoupon
       ? calculateCouponDiscount(selectedParsedPrice.amount, appliedCoupon)
       : null;
+  const singleOrderSubtotal = selectedParsedPrice
+    ? singleOrderCouponCalc?.valid
+      ? singleOrderCouponCalc.finalTotal
+      : selectedParsedPrice.amount
+    : null;
+  const singleOrderDelivery = calculateDeliveryFee(
+    singleOrderSubtotal,
+    deliveryZone,
+    deliverySettings,
+  );
+
+  const activeMerchantNumber =
+    paymentMethod === 'bkash'
+      ? paymentSettings.bkashNumber
+      : paymentMethod === 'nagad'
+        ? paymentSettings.nagadNumber
+        : paymentMethod === 'rocket'
+          ? paymentSettings.rocketNumber
+          : '';
 
   const selectedProductReviews = selectedProduct
     ? reviewsByProductId.get(toShopReviewTargetId(selectedProduct.id)) || []
@@ -890,6 +1156,30 @@ export function ShopView({
 
   return (
     <main data-testid="shop-storefront" className="flex-1 bg-[#f8fafc] dark:bg-[#070913]">
+      {/* Subtle Single-Line Promotional Offer Strip */}
+      {flashSale?.enabled && flashSale.title && (
+        <div
+          data-testid="shop-offer-strip"
+          className="border-b border-cyan-500/20 bg-cyan-50/90 px-4 py-2 text-xs text-slate-900 dark:border-cyan-400/20 dark:bg-[#0d1630] dark:text-slate-100"
+        >
+          <div className="mx-auto flex max-w-[1280px] items-center justify-center gap-3 text-center">
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-cyan-700 dark:text-cyan-300" aria-hidden="true" />
+            <span className="truncate font-medium">{flashSale.title}</span>
+            {flashSale.ctaText && (
+              <button
+                type="button"
+                onClick={() =>
+                  document.getElementById('shop-catalog')?.scrollIntoView({ behavior: 'smooth' })
+                }
+                className="shrink-0 font-semibold text-cyan-700 underline-offset-4 hover:underline cursor-pointer dark:text-cyan-300"
+              >
+                {flashSale.ctaText}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Admin preview notice banner when Shop is locked publicly */}
       {config.isLocked && isAdmin && adminPreviewUnlocked && (
         <div className="border-b border-amber-300 bg-amber-50 px-5 py-2.5 text-xs text-amber-950 dark:border-amber-400/30 dark:bg-amber-500/12 dark:text-amber-100">
@@ -1020,7 +1310,7 @@ export function ShopView({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <div className="relative flex-1 sm:flex-initial">
               <Search
                 className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
@@ -1032,9 +1322,36 @@ export function ShopView({
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search products…"
                 aria-label="Search shop products"
-                className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 sm:w-56 dark:border-slate-400/18 dark:bg-[#0d1225] dark:text-slate-100"
+                className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 sm:w-48 dark:border-slate-400/18 dark:bg-[#0d1225] dark:text-slate-100"
               />
             </div>
+
+            <select
+              data-testid="shop-sort-select"
+              aria-label="Sort products"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as ShopSortOption)}
+              className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 focus:border-cyan-500 focus:outline-none dark:border-slate-400/18 dark:bg-[#0d1225] dark:text-slate-200"
+            >
+              <option value="featured">{tShop.sortFeatured}</option>
+              <option value="price_asc">{tShop.sortPriceAsc}</option>
+              <option value="price_desc">{tShop.sortPriceDesc}</option>
+              <option value="rating_desc">{tShop.sortRatingDesc}</option>
+            </select>
+
+            <button
+              type="button"
+              data-testid="shop-instock-toggle"
+              aria-pressed={inStockOnly}
+              onClick={() => setInStockOnly((prev) => !prev)}
+              className={`min-h-[40px] rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                inStockOnly
+                  ? 'border-emerald-500/60 bg-emerald-50 text-emerald-800 dark:border-emerald-400/45 dark:bg-emerald-500/16 dark:text-emerald-200'
+                  : 'border-slate-200 bg-white text-slate-700 hover:border-cyan-500/45 dark:border-slate-400/18 dark:bg-[#0d1225] dark:text-slate-300'
+              }`}
+            >
+              {tShop.inStockOnly}
+            </button>
 
             <button
               type="button"
@@ -1133,12 +1450,13 @@ export function ShopView({
                 ? 'Try clearing your search or switching to All sectors.'
                 : 'New items added from the Admin Panel will appear here immediately.'}
             </p>
-            {(searchQuery || activeSectorId !== 'all') && (
+            {(searchQuery || activeSectorId !== 'all' || inStockOnly) && (
               <button
                 type="button"
                 onClick={() => {
                   setSearchQuery('');
                   setActiveSectorId('all');
+                  setInStockOnly(false);
                 }}
                 className="mt-5 inline-flex min-h-[40px] items-center rounded-lg border border-cyan-600/35 bg-cyan-50 px-4 py-2 text-xs font-semibold text-cyan-800 hover:bg-cyan-100 cursor-pointer dark:border-cyan-400/40 dark:bg-cyan-400/12 dark:text-cyan-200"
               >
@@ -1519,16 +1837,29 @@ export function ShopView({
                     Your order has been sent straight to our Admin Inbox. We will call or message
                     you shortly to confirm delivery.
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCartReceipt(null);
-                      setCartOpen(false);
-                    }}
-                    className="mt-4 inline-flex min-h-[38px] items-center rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 cursor-pointer dark:bg-emerald-400 dark:text-[#070913]"
-                  >
-                    Continue Shopping
-                  </button>
+                  <div className="mt-4 flex flex-wrap items-center gap-2">
+                    {invoiceData && invoiceData.referenceCode === cartReceipt.referenceCode && (
+                      <button
+                        type="button"
+                        data-testid="shop-cart-view-invoice"
+                        onClick={() => setInvoiceModalOpen(true)}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-emerald-600/40 bg-white px-3.5 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 cursor-pointer dark:border-emerald-400/35 dark:bg-[#0d1225] dark:text-emerald-200"
+                      >
+                        <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{tCheckout.viewInvoice}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCartReceipt(null);
+                        setCartOpen(false);
+                      }}
+                      className="inline-flex min-h-[38px] items-center rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 cursor-pointer dark:bg-emerald-400 dark:text-[#070913]"
+                    >
+                      Continue Shopping
+                    </button>
+                  </div>
                 </div>
               ) : cart.length === 0 ? (
                 <div className="py-16 text-center">
@@ -1705,8 +2036,8 @@ export function ShopView({
                     )}
                   </div>
 
-                  {/* Subtotal + Discount Summary */}
-                  <div className="space-y-1.5 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs dark:border-slate-400/14 dark:bg-[#090d1b]">
+                  {/* Delivery Zone & Payment Method + Subtotal Summary */}
+                  <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3.5 text-xs dark:border-slate-400/14 dark:bg-[#090d1b]">
                     <div className="flex items-center justify-between">
                       <span className="text-slate-600 dark:text-slate-300">
                         Subtotal ({cartTotals.totalItems}{' '}
@@ -1724,9 +2055,24 @@ export function ShopView({
                         </span>
                       </div>
                     )}
-                    <div className="flex items-center justify-between border-t border-slate-200 pt-1.5 dark:border-slate-400/12">
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-600 dark:text-slate-300">
+                        Delivery ({deliveryZone === 'inside_dhaka' ? tCheckout.insideDhaka : tCheckout.outsideDhaka})
+                      </span>
+                      <span className="font-mono font-semibold tabular-nums text-slate-800 dark:text-slate-200">
+                        {cartTotals.deliveryLabel ?? 'Calculated'}
+                      </span>
+                    </div>
+                    {deliverySettings.freeDeliveryThreshold > 0 && cartTotals.subtotalNumeric !== null && (
+                      <p className="text-[11px] font-medium text-cyan-700 dark:text-cyan-300">
+                        {cartTotals.isFreeDelivery
+                          ? tCheckout.freeDeliveryUnlocked
+                          : `Add ৳${cartTotals.remainingForFree.toLocaleString('en-US')} more for free delivery`}
+                      </p>
+                    )}
+                    <div className="flex items-center justify-between border-t border-slate-200 pt-2 dark:border-slate-400/12">
                       <span className="font-semibold text-slate-900 dark:text-slate-100">
-                        Estimated Total
+                        Grand Total
                       </span>
                       <span className="font-mono text-sm font-bold tabular-nums text-cyan-700 dark:text-cyan-300">
                         {cartTotals.finalTotalLabel ?? cartTotals.subtotalLabel ?? 'Custom price per item'}
@@ -1835,6 +2181,105 @@ export function ShopView({
                         placeholder="Preferred delivery time or special note"
                         className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-cyan-500 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
                       />
+                    </div>
+
+                    {/* Delivery Zone & Mobile Banking Payment Selector */}
+                    <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 dark:border-slate-400/16 dark:bg-[#090d1b]">
+                      <div>
+                        <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                          {tCheckout.deliveryZoneLabel}
+                        </span>
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setDeliveryZone('inside_dhaka')}
+                            className={`rounded-lg border px-2.5 py-2 text-left text-xs font-medium transition-colors cursor-pointer ${
+                              deliveryZone === 'inside_dhaka'
+                                ? 'border-cyan-600 bg-cyan-600/10 text-cyan-800 dark:border-cyan-400 dark:text-cyan-200'
+                                : 'border-slate-200 bg-white text-slate-600 dark:border-slate-400/20 dark:bg-[#11162a] dark:text-slate-300'
+                            }`}
+                          >
+                            <div>{tCheckout.insideDhaka}</div>
+                            <div className="font-mono text-[10px] opacity-80">৳{deliverySettings.dhakaFee}</div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeliveryZone('outside_dhaka')}
+                            className={`rounded-lg border px-2.5 py-2 text-left text-xs font-medium transition-colors cursor-pointer ${
+                              deliveryZone === 'outside_dhaka'
+                                ? 'border-cyan-600 bg-cyan-600/10 text-cyan-800 dark:border-cyan-400 dark:text-cyan-200'
+                                : 'border-slate-200 bg-white text-slate-600 dark:border-slate-400/20 dark:bg-[#11162a] dark:text-slate-300'
+                            }`}
+                          >
+                            <div>{tCheckout.outsideDhaka}</div>
+                            <div className="font-mono text-[10px] opacity-80">৳{deliverySettings.outsideDhakaFee}</div>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <span className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                          <CreditCard className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+                          <span>{tCheckout.paymentMethodLabel}</span>
+                        </span>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {paymentSettings.codEnabled !== false && (
+                            <button
+                              type="button"
+                              onClick={() => setPaymentMethod('cod')}
+                              className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer ${
+                                paymentMethod === 'cod'
+                                  ? 'border-cyan-600 bg-cyan-600 text-white dark:border-cyan-400 dark:bg-cyan-400 dark:text-[#070913]'
+                                  : 'border-slate-200 bg-white text-slate-700 dark:border-slate-400/20 dark:bg-[#11162a] dark:text-slate-300'
+                              }`}
+                            >
+                              {tCheckout.cod}
+                            </button>
+                          )}
+                          {(['bkash', 'nagad', 'rocket'] as const).map((methodKey) => (
+                            <button
+                              key={methodKey}
+                              type="button"
+                              onClick={() => setPaymentMethod(methodKey)}
+                              className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer ${
+                                paymentMethod === methodKey
+                                  ? 'border-cyan-600 bg-cyan-600 text-white dark:border-cyan-400 dark:bg-cyan-400 dark:text-[#070913]'
+                                  : 'border-slate-200 bg-white text-slate-700 dark:border-slate-400/20 dark:bg-[#11162a] dark:text-slate-300'
+                              }`}
+                            >
+                              {tCheckout[methodKey]}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {paymentMethod !== 'cod' && (
+                        <div className="space-y-2 rounded-lg border border-cyan-500/30 bg-white p-3 dark:border-cyan-400/25 dark:bg-[#11162a]">
+                          <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                            {paymentSettings.instructions}
+                          </p>
+                          <p className="font-mono text-xs font-bold text-cyan-700 dark:text-cyan-300">
+                            {tCheckout[paymentMethod]}:{' '}
+                            {activeMerchantNumber || 'Contact on WhatsApp'}
+                          </p>
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                            <input
+                              type="tel"
+                              value={paymentSenderNumber}
+                              onChange={(e) => setPaymentSenderNumber(e.target.value)}
+                              placeholder={tCheckout.senderLabel}
+                              className="min-h-[36px] w-full rounded-md border border-slate-200 bg-slate-50 px-2.5 font-mono text-xs text-slate-900 dark:border-slate-400/20 dark:bg-[#090d1b] dark:text-slate-100"
+                            />
+                            <input
+                              type="text"
+                              value={paymentTrxId}
+                              onChange={(e) => setPaymentTrxId(e.target.value)}
+                              placeholder={tCheckout.trxLabel}
+                              className="min-h-[36px] w-full rounded-md border border-slate-200 bg-slate-50 px-2.5 font-mono text-xs text-slate-900 dark:border-slate-400/20 dark:bg-[#090d1b] dark:text-slate-100"
+                            />
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {cartError && (
@@ -2086,6 +2531,22 @@ export function ShopView({
                       </a>
                     ) : null}
                   </div>
+
+                  <button
+                    type="button"
+                    data-testid="shop-product-share-link"
+                    onClick={() => void handleCopyProductLink(selectedProduct)}
+                    className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:border-cyan-500/45 hover:text-cyan-700 cursor-pointer dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-300 dark:hover:border-cyan-400/40 dark:hover:text-cyan-300"
+                  >
+                    {copiedProductLink ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-300" aria-hidden="true" />
+                    ) : (
+                      <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>
+                      {copiedProductLink ? tShop.shareProductCopied : tShop.shareProductLink}
+                    </span>
+                  </button>
                 </div>
               </div>
 
@@ -2151,13 +2612,26 @@ export function ShopView({
                         <p className="mt-1 text-slate-600 dark:text-slate-300">
                           Item: {orderReceipt.productTitle}
                         </p>
-                        <button
-                          type="button"
-                          onClick={() => setOrderReceipt(null)}
-                          className="mt-4 inline-flex min-h-[36px] items-center rounded-lg border border-emerald-600/35 bg-white px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-50 cursor-pointer dark:bg-[#0d1225] dark:text-emerald-200"
-                        >
-                          Place another order
-                        </button>
+                        <div className="mt-4 flex flex-wrap items-center gap-2">
+                          {invoiceData && invoiceData.referenceCode === orderReceipt.referenceCode && (
+                            <button
+                              type="button"
+                              data-testid="shop-order-view-invoice"
+                              onClick={() => setInvoiceModalOpen(true)}
+                              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 cursor-pointer dark:bg-emerald-400 dark:text-[#070913]"
+                            >
+                              <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{tCheckout.viewInvoice}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setOrderReceipt(null)}
+                            className="inline-flex min-h-[36px] items-center rounded-lg border border-emerald-600/35 bg-white px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-50 cursor-pointer dark:bg-[#0d1225] dark:text-emerald-200"
+                          >
+                            Place another order
+                          </button>
+                        </div>
                       </div>
                     ) : (
                       <form onSubmit={handleSubmitOrderInquiry} className="mt-4 space-y-3.5">
@@ -2299,6 +2773,99 @@ export function ShopView({
                               className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-cyan-500 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
                             />
                           </div>
+                        </div>
+
+                        {/* Delivery Zone & Mobile Banking Payment Selector */}
+                        <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-400/16 dark:bg-[#090d1b]">
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setDeliveryZone('inside_dhaka')}
+                              className={`rounded-md border px-2.5 py-1.5 text-left font-medium cursor-pointer ${
+                                deliveryZone === 'inside_dhaka'
+                                  ? 'border-cyan-600 bg-cyan-600/10 text-cyan-800 dark:border-cyan-400 dark:text-cyan-200'
+                                  : 'border-slate-200 bg-white text-slate-600 dark:border-slate-400/20 dark:bg-[#11162a] dark:text-slate-300'
+                              }`}
+                            >
+                              {tCheckout.insideDhaka} · ৳{deliverySettings.dhakaFee}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeliveryZone('outside_dhaka')}
+                              className={`rounded-md border px-2.5 py-1.5 text-left font-medium cursor-pointer ${
+                                deliveryZone === 'outside_dhaka'
+                                  ? 'border-cyan-600 bg-cyan-600/10 text-cyan-800 dark:border-cyan-400 dark:text-cyan-200'
+                                  : 'border-slate-200 bg-white text-slate-600 dark:border-slate-400/20 dark:bg-[#11162a] dark:text-slate-300'
+                              }`}
+                            >
+                              {tCheckout.outsideDhaka} · ৳{deliverySettings.outsideDhakaFee}
+                            </button>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {paymentSettings.codEnabled !== false && (
+                              <button
+                                type="button"
+                                onClick={() => setPaymentMethod('cod')}
+                                className={`rounded-md border px-2 py-1.5 font-medium cursor-pointer ${
+                                  paymentMethod === 'cod'
+                                    ? 'border-cyan-600 bg-cyan-600 text-white dark:border-cyan-400 dark:bg-cyan-400 dark:text-[#070913]'
+                                    : 'border-slate-200 bg-white text-slate-700 dark:border-slate-400/20 dark:bg-[#11162a] dark:text-slate-300'
+                                }`}
+                              >
+                                {tCheckout.cod}
+                              </button>
+                            )}
+                            {(['bkash', 'nagad', 'rocket'] as const).map((methodKey) => (
+                              <button
+                                key={methodKey}
+                                type="button"
+                                onClick={() => setPaymentMethod(methodKey)}
+                                className={`rounded-md border px-2 py-1.5 font-medium cursor-pointer ${
+                                  paymentMethod === methodKey
+                                    ? 'border-cyan-600 bg-cyan-600 text-white dark:border-cyan-400 dark:bg-cyan-400 dark:text-[#070913]'
+                                    : 'border-slate-200 bg-white text-slate-700 dark:border-slate-400/20 dark:bg-[#11162a] dark:text-slate-300'
+                                }`}
+                              >
+                                {tCheckout[methodKey]}
+                              </button>
+                            ))}
+                          </div>
+
+                          {paymentMethod !== 'cod' && (
+                            <div className="space-y-2 rounded-md border border-cyan-500/30 bg-white p-2.5 dark:border-cyan-400/25 dark:bg-[#11162a]">
+                              <p className="font-mono text-[11px] font-bold text-cyan-700 dark:text-cyan-300">
+                                {tCheckout[paymentMethod]}: {activeMerchantNumber || 'Contact on WhatsApp'}
+                              </p>
+                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                <input
+                                  type="tel"
+                                  value={paymentSenderNumber}
+                                  onChange={(e) => setPaymentSenderNumber(e.target.value)}
+                                  placeholder={tCheckout.senderLabel}
+                                  className="min-h-[34px] w-full rounded-md border border-slate-200 bg-slate-50 px-2.5 font-mono text-xs text-slate-900 dark:border-slate-400/20 dark:bg-[#090d1b] dark:text-slate-100"
+                                />
+                                <input
+                                  type="text"
+                                  value={paymentTrxId}
+                                  onChange={(e) => setPaymentTrxId(e.target.value)}
+                                  placeholder={tCheckout.trxLabel}
+                                  className="min-h-[34px] w-full rounded-md border border-slate-200 bg-slate-50 px-2.5 font-mono text-xs text-slate-900 dark:border-slate-400/20 dark:bg-[#090d1b] dark:text-slate-100"
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          {singleOrderSubtotal !== null && (
+                            <div className="flex items-center justify-between pt-1 text-[11px] text-slate-600 dark:text-slate-300">
+                              <span>
+                                Delivery: {singleOrderDelivery.isFree ? 'Free' : `৳${singleOrderDelivery.fee}`}
+                              </span>
+                              <span className="font-mono font-bold text-cyan-700 dark:text-cyan-300">
+                                Total: ৳{(singleOrderSubtotal + singleOrderDelivery.fee).toLocaleString('en-US')}
+                              </span>
+                            </div>
+                          )}
                         </div>
 
                         {/* Promo Code in Direct Order */}
@@ -2712,6 +3279,12 @@ export function ShopView({
           </div>
         </div>
       )}
+      <OrderInvoiceModal
+        isOpen={invoiceModalOpen}
+        invoice={invoiceData}
+        language={language}
+        onClose={() => setInvoiceModalOpen(false)}
+      />
     </main>
   );
 }

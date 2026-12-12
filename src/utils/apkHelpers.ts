@@ -238,3 +238,159 @@ export function getAppInitials(name: string): string {
   if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
   return `${words[0][0]}${words[1][0]}`.toUpperCase();
 }
+
+export interface AndroidPermissionMeta {
+  key: string;
+  labelEn: string;
+  labelBn: string;
+  reasonEn: string;
+  reasonBn: string;
+  tier: 'standard' | 'runtime' | 'special';
+}
+
+export const ANDROID_PERMISSION_CATALOG: readonly AndroidPermissionMeta[] = [
+  {
+    key: 'INTERNET',
+    labelEn: 'Network & Internet Access',
+    labelBn: 'ইন্টারনেট ও নেটওয়ার্ক অ্যাক্সেস',
+    reasonEn: 'Required to check for updates, sync settings, or fetch online data.',
+    reasonBn: 'অ্যাপ আপডেট যাচাই ও অনলাইন ডেটা লোড করার জন্য ব্যবহৃত হয়।',
+    tier: 'standard',
+  },
+  {
+    key: 'POST_NOTIFICATIONS',
+    labelEn: 'Notifications',
+    labelBn: 'নোটিফিকেশন',
+    reasonEn: 'Shows alerts, reminders, or background progress notifications.',
+    reasonBn: 'গুরুত্বপূর্ণ অ্যালার্ট বা প্রোগ্রেস নোটিফিকেশন দেখাতে ব্যবহৃত হয়।',
+    tier: 'runtime',
+  },
+  {
+    key: 'CAMERA',
+    labelEn: 'Camera',
+    labelBn: 'ক্যামেরা',
+    reasonEn: 'Used for scanning QR codes or capturing photos inside the app.',
+    reasonBn: 'QR কোড স্ক্যান বা ইন-অ্যাপ ছবি তোলার জন্য ব্যবহৃত হয়।',
+    tier: 'runtime',
+  },
+  {
+    key: 'READ_MEDIA_IMAGES',
+    labelEn: 'Photos & Storage Read',
+    labelBn: 'ছবি ও স্টোরেজ রিড',
+    reasonEn: 'Lets you pick images or files you explicitly choose to open.',
+    reasonBn: 'আপনার নির্বাচিত ছবি বা ফাইল অ্যাপে আপলোড/ওপেন করতে লাগে।',
+    tier: 'runtime',
+  },
+  {
+    key: 'ACCESS_FINE_LOCATION',
+    labelEn: 'Precise Location',
+    labelBn: 'লোকেশন অ্যাক্সেস',
+    reasonEn: 'Used only when location-aware features or maps are active.',
+    reasonBn: 'শুধুমাত্র লোকেশন বা ম্যাপ-ভিত্তিক ফিচার চালু থাকলে ব্যবহৃত হয়।',
+    tier: 'runtime',
+  },
+  {
+    key: 'RECORD_AUDIO',
+    labelEn: 'Microphone',
+    labelBn: 'মাইক্রোফোন',
+    reasonEn: 'Allows voice input or audio recording when requested by the user.',
+    reasonBn: 'ভয়েস ইনপুট বা অডিও রেকর্ডিং ফিচারে ব্যবহৃত হয়।',
+    tier: 'runtime',
+  },
+  {
+    key: 'BLUETOOTH_CONNECT',
+    labelEn: 'Bluetooth Devices',
+    labelBn: 'ব্লুটুথ সংযোগ',
+    reasonEn: 'Connects with nearby paired audio or hardware accessories.',
+    reasonBn: 'কাছাকাছি পেয়ার করা ব্লুটুথ ডিভাইসের সাথে সংযোগ করতে লাগে।',
+    tier: 'runtime',
+  },
+  {
+    key: 'FOREGROUND_SERVICE',
+    labelEn: 'Background Task Service',
+    labelBn: 'ব্যাকগ্রাউন্ড টাস্ক সার্ভিস',
+    reasonEn: 'Keeps active downloads, playback, or security shields running visibly.',
+    reasonBn: 'অ্যাক্টিভ ডাউনলোড বা প্রটেকশন সার্ভিস চালু রাখতে সহায়তা করে।',
+    tier: 'standard',
+  },
+  {
+    key: 'VIBRATE',
+    labelEn: 'Haptic Vibration',
+    labelBn: 'ভাইব্রেশন ফিডব্যাক',
+    reasonEn: 'Provides subtle tactile feedback on alerts and actions.',
+    reasonBn: 'অ্যালার্ট ও বাটন ট্যাপে হালকা ভাইব্রেশন ফিডব্যাক দেয়।',
+    tier: 'standard',
+  },
+  {
+    key: 'RECEIVE_BOOT_COMPLETED',
+    labelEn: 'Start After Reboot',
+    labelBn: 'রিস্টার্টের পর অটো-রিস্টোর',
+    reasonEn: 'Restores scheduled reminders or protection rules after device restart.',
+    reasonBn: 'ফোন রিস্টার্ট হওয়ার পর শিডিউল বা সিকিউরিটি রুল পুনরায় চালু করে।',
+    tier: 'standard',
+  },
+  {
+    key: 'REQUEST_INSTALL_PACKAGES',
+    labelEn: 'Install Packages',
+    labelBn: 'প্যাকেজ ইনস্টলার অনুমতি',
+    reasonEn: 'Allows launching the system installer for verified APK updates.',
+    reasonBn: 'ভেরিফায়েড APK আপডেট ইনস্টলার চালু করার অনুমতি।',
+    tier: 'special',
+  },
+];
+
+export function sanitizeAppPermissions(raw: unknown): string[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[\n,]+/)
+      : [];
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const item of list) {
+    if (typeof item !== 'string') continue;
+    const normalized = item
+      .trim()
+      .replace(/^android\.permission\./i, '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9_]/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 64);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    cleaned.push(normalized);
+    if (cleaned.length >= 16) break;
+  }
+  return cleaned;
+}
+
+export function describeAndroidPermission(
+  permKey: string,
+  lang: 'en' | 'bn' = 'en',
+): { key: string; label: string; reason: string; tier: 'standard' | 'runtime' | 'special' } {
+  const normalized = permKey.trim().replace(/^android\.permission\./i, '').toUpperCase();
+  const known = ANDROID_PERMISSION_CATALOG.find((item) => item.key === normalized);
+  if (known) {
+    return {
+      key: known.key,
+      label: lang === 'bn' ? known.labelBn : known.labelEn,
+      reason: lang === 'bn' ? known.reasonBn : known.reasonEn,
+      tier: known.tier,
+    };
+  }
+  const readable = normalized
+    .split('_')
+    .filter(Boolean)
+    .map((w) => w.charAt(0) + w.slice(1).toLowerCase())
+    .join(' ');
+  return {
+    key: normalized,
+    label: readable || normalized,
+    reason:
+      lang === 'bn'
+        ? 'অ্যাপের নির্দিষ্ট ফিচার সঠিকভাবে চালানোর জন্য এই সিস্টেম অনুমতিটি প্রয়োজন।'
+        : 'Declared in AndroidManifest to support specific app functionality.',
+    tier: 'runtime',
+  };
+}
+

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Box, ChevronRight, Download, Heart, History } from 'lucide-react';
+import { Box, ChevronRight, Download, Heart, History, Scale } from 'lucide-react';
 import type { AppRelease, SiteLanguage } from '../types';
 import { formatDownloads, formatReleaseDate } from '../utils/apkHelpers';
 import {
@@ -17,12 +17,14 @@ interface AppCardProps {
   isSelectedIn3D: boolean;
   canControl3D: boolean;
   isSaved?: boolean;
+  isComparing?: boolean;
   language?: SiteLanguage;
   onDownload: (app: AppRelease) => void;
   onOpenDetails: (app: AppRelease) => void;
   onOpenVersionHistory: (app: AppRelease) => void;
   onPreviewIn3D: (app: AppRelease) => void;
   onToggleSave?: (app: AppRelease) => void;
+  onToggleCompare?: (app: AppRelease) => void;
 }
 
 const ACCENT_CATEGORY_TEXT: Record<AppRelease['accentColor'], string> = {
@@ -45,12 +47,14 @@ export function AppCard({
   isSelectedIn3D,
   canControl3D,
   isSaved = false,
+  isComparing = false,
   language = 'en',
   onDownload,
   onOpenDetails,
   onOpenVersionHistory,
   onPreviewIn3D,
   onToggleSave,
+  onToggleCompare,
 }: AppCardProps) {
   const cardRef = useRef<HTMLElement | null>(null);
   const sheenRef = useRef<HTMLDivElement | null>(null);
@@ -233,12 +237,12 @@ export function AppCard({
 
       {/* Footer Actions */}
       <div className="relative z-10 mt-6 border-t border-slate-100 pt-4 dark:border-slate-400/10">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => onDownload(app)}
             aria-label={`Download ${app.name} APK`}
-            className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-2 rounded-lg bg-cyan-600 px-4 py-2 text-sm font-semibold text-white transition-all duration-150 hover:bg-cyan-700 active:scale-[0.98] whitespace-nowrap cursor-pointer dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300"
+            className="inline-flex min-h-[42px] min-w-[128px] flex-1 items-center justify-center gap-2 rounded-lg bg-cyan-600 px-3.5 py-2 text-sm font-semibold text-white transition-all duration-150 hover:bg-cyan-700 active:scale-[0.98] whitespace-nowrap cursor-pointer dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300"
           >
             <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{t.downloadApk}</span>
@@ -259,6 +263,24 @@ export function AppCard({
               }`}
             >
               <Heart className={`h-4 w-4 ${isSaved ? 'fill-current' : ''}`} aria-hidden="true" />
+            </button>
+          )}
+
+          {onToggleCompare && (
+            <button
+              type="button"
+              data-testid={`compare-app-${app.id}`}
+              onClick={() => onToggleCompare(app)}
+              aria-pressed={isComparing}
+              aria-label={isComparing ? `Remove ${app.name} from compare` : `Compare ${app.name}`}
+              title={isComparing ? t.compareAdded : t.compareAdd}
+              className={`inline-flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+                isComparing
+                  ? 'border-cyan-500/65 bg-cyan-50 text-cyan-700 dark:border-cyan-400/50 dark:bg-cyan-400/14 dark:text-cyan-200'
+                  : 'border-slate-200 bg-slate-50 text-slate-500 hover:border-cyan-400 hover:text-cyan-700 dark:border-slate-400/18 dark:bg-[#131932] dark:text-slate-300 dark:hover:border-cyan-400/40 dark:hover:text-cyan-300'
+              }`}
+            >
+              <Scale className="h-4 w-4" aria-hidden="true" />
             </button>
           )}
 

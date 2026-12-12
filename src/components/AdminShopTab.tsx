@@ -9,9 +9,11 @@ import {
   YAxis,
 } from 'recharts';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   BarChart3,
+  Copy,
   ExternalLink,
   Eye,
   EyeOff,
@@ -23,10 +25,13 @@ import {
   Plus,
   Save,
   ShoppingBag,
+  Sparkles,
   Star,
   Tag,
   Trash2,
+  Truck,
   Unlock,
+  Wallet,
   X,
 } from 'lucide-react';
 import {
@@ -75,11 +80,13 @@ import {
   buildUniqueShopProductId,
   buildUniqueShopSectorId,
   formatCurrencyAmount,
+  getLowStockProducts,
   normalizeCouponCode,
   parsePriceNumericValue,
   sanitizeShopGalleryImages,
   sanitizeShopProduct,
   sanitizeShopVariants,
+  summarizeCouponRedemptions,
   validateShopCouponInput,
   validateShopProductInput,
 } from '../utils/shopHelpers';
@@ -94,6 +101,7 @@ interface AdminShopTabProps {
   onShopConfigChanged: (next: ShopConfig) => void;
   onShopProductsChanged: (next: ShopProduct[]) => void;
   onOpenShopPage: () => void;
+  onLogActivity?: (action: string, targetType: string, targetId: string, summary: string) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -170,6 +178,7 @@ export function AdminShopTab({
   onShopConfigChanged,
   onShopProductsChanged,
   onOpenShopPage,
+  onLogActivity,
   onNotify,
 }: AdminShopTabProps) {
   // Lock screen text draft state
@@ -177,10 +186,40 @@ export function AdminShopTab({
   const [lockSubtitle, setLockSubtitle] = useState(shopConfig.lockSubtitle);
   const [savingConfig, setSavingConfig] = useState(false);
 
+  // Payment, delivery & offer strip draft state
+  const [bkashNumber, setBkashNumber] = useState(shopConfig.paymentSettings?.bkashNumber ?? '');
+  const [nagadNumber, setNagadNumber] = useState(shopConfig.paymentSettings?.nagadNumber ?? '');
+  const [rocketNumber, setRocketNumber] = useState(shopConfig.paymentSettings?.rocketNumber ?? '');
+  const [paymentInstructions, setPaymentInstructions] = useState(
+    shopConfig.paymentSettings?.instructions ?? '',
+  );
+  const [codEnabled, setCodEnabled] = useState(shopConfig.paymentSettings?.codEnabled !== false);
+  const [dhakaFee, setDhakaFee] = useState(String(shopConfig.deliverySettings?.dhakaFee ?? 60));
+  const [outsideDhakaFee, setOutsideDhakaFee] = useState(
+    String(shopConfig.deliverySettings?.outsideDhakaFee ?? 120),
+  );
+  const [freeDeliveryThreshold, setFreeDeliveryThreshold] = useState(
+    String(shopConfig.deliverySettings?.freeDeliveryThreshold ?? 0),
+  );
+  const [offerEnabled, setOfferEnabled] = useState(Boolean(shopConfig.flashSale?.enabled));
+  const [offerTitle, setOfferTitle] = useState(shopConfig.flashSale?.title ?? '');
+  const [offerCtaText, setOfferCtaText] = useState(shopConfig.flashSale?.ctaText ?? '');
+
   useEffect(() => {
     setLockTitle(shopConfig.lockTitle);
     setLockSubtitle(shopConfig.lockSubtitle);
-  }, [shopConfig.lockTitle, shopConfig.lockSubtitle]);
+    setBkashNumber(shopConfig.paymentSettings?.bkashNumber ?? '');
+    setNagadNumber(shopConfig.paymentSettings?.nagadNumber ?? '');
+    setRocketNumber(shopConfig.paymentSettings?.rocketNumber ?? '');
+    setPaymentInstructions(shopConfig.paymentSettings?.instructions ?? '');
+    setCodEnabled(shopConfig.paymentSettings?.codEnabled !== false);
+    setDhakaFee(String(shopConfig.deliverySettings?.dhakaFee ?? 60));
+    setOutsideDhakaFee(String(shopConfig.deliverySettings?.outsideDhakaFee ?? 120));
+    setFreeDeliveryThreshold(String(shopConfig.deliverySettings?.freeDeliveryThreshold ?? 0));
+    setOfferEnabled(Boolean(shopConfig.flashSale?.enabled));
+    setOfferTitle(shopConfig.flashSale?.title ?? '');
+    setOfferCtaText(shopConfig.flashSale?.ctaText ?? '');
+  }, [shopConfig]);
 
   // Theme listener for Recharts colors
   const [isDark, setIsDark] = useState<boolean>(() =>
@@ -369,7 +408,14 @@ export function AdminShopTab({
       nextLocked
         ? 'Shop is now locked (Coming Soon screen visible to visitors).'
         : 'Shop unlocked! Public catalog is now live.',
-    );
+    ).then(() => {
+      onLogActivity?.(
+        'update',
+        'shop_config',
+        'lock',
+        nextLocked ? 'Locked public Shop storefront' : 'Unlocked public Shop storefront',
+      );
+    });
   };
 
   const handleSaveLockCopy = (e: React.FormEvent) => {
@@ -387,7 +433,49 @@ export function AdminShopTab({
         lockSubtitle: cleanSubtitle,
       },
       'Coming Soon lock screen message saved.',
-    );
+    ).then(() => {
+      onLogActivity?.('update', 'shop_config', 'lock_copy', 'Updated Coming Soon lock screen copy');
+    });
+  };
+
+  const handleSaveCheckoutSettings = (e: React.FormEvent) => {
+    e.preventDefault();
+    const parseNonNeg = (raw: string, fallback: number) => {
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0 ? Math.min(100000, Math.round(n)) : fallback;
+    };
+    const nextConfig: ShopConfig = {
+      ...shopConfig,
+      paymentSettings: {
+        bkashNumber: bkashNumber.trim().slice(0, 32),
+        nagadNumber: nagadNumber.trim().slice(0, 32),
+        rocketNumber: rocketNumber.trim().slice(0, 32),
+        instructions: paymentInstructions.trim().slice(0, 240),
+        codEnabled,
+      },
+      deliverySettings: {
+        dhakaFee: parseNonNeg(dhakaFee, 60),
+        outsideDhakaFee: parseNonNeg(outsideDhakaFee, 120),
+        freeDeliveryThreshold: parseNonNeg(freeDeliveryThreshold, 0),
+      },
+      flashSale: {
+        enabled: offerEnabled,
+        title: offerTitle.trim().slice(0, 100),
+        endsAt: shopConfig.flashSale?.endsAt ?? '',
+        ctaText: offerCtaText.trim().slice(0, 40),
+      },
+    };
+    void persistShopConfig(
+      nextConfig,
+      'Saved payment numbers, delivery fees, and offer banner.',
+    ).then(() => {
+      onLogActivity?.(
+        'update',
+        'shop_config',
+        'checkout',
+        'Updated Shop payment accounts, delivery charges, and offer strip',
+      );
+    });
   };
 
   const handleAddSector = (e: React.FormEvent) => {
@@ -502,6 +590,7 @@ export function AdminShopTab({
       setCoupons(nextCoupons);
       setCouponCodeInput('');
       setCouponLabel('');
+      onLogActivity?.('create', 'shop_coupon', createdCoupon.code, `Created promo code ${createdCoupon.code}`);
       onNotify(`Created promo code ${createdCoupon.code}.`);
     } catch (err) {
       setCouponError(err instanceof Error ? err.message : 'Unable to create promo code.');
@@ -525,6 +614,12 @@ export function AdminShopTab({
         await saveCouponToFirestore({ ...coupon, active: nextActive }, true, coupon.usedCount);
       }
       setCoupons(nextList);
+      onLogActivity?.(
+        'update',
+        'shop_coupon',
+        coupon.code,
+        nextActive ? `Activated promo code ${coupon.code}` : `Paused promo code ${coupon.code}`,
+      );
       onNotify(nextActive ? `Activated promo ${coupon.code}.` : `Paused promo ${coupon.code}.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to update promo code.');
@@ -544,6 +639,7 @@ export function AdminShopTab({
         await deleteCouponFromFirestore(coupon.code);
       }
       setCoupons(nextList);
+      onLogActivity?.('delete', 'shop_coupon', coupon.code, `Deleted promo code ${coupon.code}`);
       onNotify(`Deleted promo code ${coupon.code}.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to delete promo code.');
@@ -592,6 +688,28 @@ export function AdminShopTab({
     setAccentColor(product.accentColor);
     setFormError(null);
     setFormOpen(true);
+  };
+
+  const openDuplicateProduct = (product: ShopProduct) => {
+    setEditingProductId(null);
+    const copyTitle = `${product.title} (Copy)`.slice(0, SHOP_PRODUCT_TITLE_MAX);
+    setTitle(copyTitle);
+    setSectorId(product.sectorId);
+    setPriceText(product.priceText);
+    setCompareAtPriceText(product.compareAtPriceText || '');
+    setStockCountText(product.stockCount !== undefined ? String(product.stockCount) : '');
+    setVariantsText((product.variants ?? []).join(', '));
+    setSpecs(product.specs);
+    setDescription(product.description);
+    setImageUrl(product.imageUrl);
+    setGalleryImagesText((product.galleryImages ?? []).join('\n'));
+    setInStock(product.inStock);
+    setFeatured(product.featured);
+    setPublished(false);
+    setAccentColor(product.accentColor);
+    setFormError(null);
+    setFormOpen(true);
+    onNotify(`Duplicated "${product.title}" into a new draft — review and save.`);
   };
 
   const closeProductForm = () => {
@@ -660,6 +778,7 @@ export function AdminShopTab({
           await syncShopProductToFirestore(savedProduct, sortOrder, true, shopConfig, shopProducts);
         }
         onShopProductsChanged(nextProducts);
+        onLogActivity?.('update', 'shop_product', savedProduct.id, `Updated shop product "${savedProduct.title}"`);
         onNotify(`Updated "${savedProduct.title}".`);
       } else {
         if (shopProducts.length >= MAX_SHOP_PRODUCTS) {
@@ -693,6 +812,7 @@ export function AdminShopTab({
           );
         }
         onShopProductsChanged(nextProducts);
+        onLogActivity?.('create', 'shop_product', savedProduct.id, `Added shop product "${savedProduct.title}"`);
         onNotify(`Added "${savedProduct.title}" to Shop.`);
       }
 
@@ -748,6 +868,12 @@ export function AdminShopTab({
         );
       }
       onShopProductsChanged(nextProducts);
+      onLogActivity?.(
+        'update',
+        'shop_product',
+        updated.id,
+        updated.published ? `Published "${updated.title}"` : `Moved "${updated.title}" to Draft`,
+      );
       onNotify(
         updated.published ? `Published "${updated.title}".` : `Moved "${updated.title}" to Draft.`,
       );
@@ -776,6 +902,7 @@ export function AdminShopTab({
       }
 
       onShopProductsChanged(nextProducts);
+      onLogActivity?.('delete', 'shop_product', confirmDelete.id, `Deleted shop product "${confirmDelete.title}"`);
       onNotify(`Deleted "${confirmDelete.title}" from Shop.`);
       setConfirmDelete(null);
     } catch (err) {
@@ -977,6 +1104,199 @@ export function AdminShopTab({
         </form>
       </section>
 
+      {/* 1b. Payment Accounts, Delivery Zone Fees & Offer Strip */}
+      <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6 dark:border-slate-400/14 dark:bg-[#0d1225] dark:shadow-none">
+        <div className="flex flex-col gap-2 border-b border-slate-200 pb-4 sm:flex-row sm:items-center sm:justify-between dark:border-slate-400/12">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-semibold text-cyan-700 dark:text-cyan-300">
+              <Wallet className="h-4 w-4" aria-hidden="true" />
+              <span>Checkout, Delivery &amp; Promo Banner</span>
+            </div>
+            <h2 className="mt-1 font-display text-lg font-bold text-slate-900 dark:text-slate-50">
+              bKash / Nagad / Rocket, Delivery Zones &amp; Offer Strip
+            </h2>
+          </div>
+        </div>
+
+        <form onSubmit={handleSaveCheckoutSettings} className="mt-5 space-y-5">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div>
+              <label htmlFor="shop-bkash-num" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                bKash Number (Personal/Merchant)
+              </label>
+              <input
+                id="shop-bkash-num"
+                type="text"
+                maxLength={32}
+                value={bkashNumber}
+                onChange={(e) => setBkashNumber(e.target.value)}
+                placeholder="017XXXXXXXX"
+                className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="shop-nagad-num" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Nagad Number
+              </label>
+              <input
+                id="shop-nagad-num"
+                type="text"
+                maxLength={32}
+                value={nagadNumber}
+                onChange={(e) => setNagadNumber(e.target.value)}
+                placeholder="017XXXXXXXX"
+                className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="shop-rocket-num" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Rocket Number
+              </label>
+              <input
+                id="shop-rocket-num"
+                type="text"
+                maxLength={32}
+                value={rocketNumber}
+                onChange={(e) => setRocketNumber(e.target.value)}
+                placeholder="017XXXXXXXX-X"
+                className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+              />
+            </div>
+
+            <div className="flex items-end pb-2">
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={codEnabled}
+                  onChange={(e) => setCodEnabled(e.target.checked)}
+                />
+                <span>Allow Cash on Delivery (COD)</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="sm:col-span-2">
+              <label htmlFor="shop-pay-notes" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Payment Instructions (shown in checkout)
+              </label>
+              <input
+                id="shop-pay-notes"
+                type="text"
+                maxLength={240}
+                value={paymentInstructions}
+                onChange={(e) => setPaymentInstructions(e.target.value)}
+                placeholder="Send Money and enter your Sender Mobile & TrxID below."
+                className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="shop-dhaka-fee" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                <Truck className="mr-1 inline h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+                Inside Dhaka Fee (৳)
+              </label>
+              <input
+                id="shop-dhaka-fee"
+                type="number"
+                min={0}
+                max={100000}
+                value={dhakaFee}
+                onChange={(e) => setDhakaFee(e.target.value)}
+                className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="shop-outside-fee" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Outside Dhaka Fee (৳)
+              </label>
+              <input
+                id="shop-outside-fee"
+                type="number"
+                min={0}
+                max={100000}
+                value={outsideDhakaFee}
+                onChange={(e) => setOutsideDhakaFee(e.target.value)}
+                className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:grid-cols-2 lg:grid-cols-4 dark:border-slate-400/14 dark:bg-[#090d1c]">
+            <div>
+              <label htmlFor="shop-free-threshold" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Free Delivery Threshold (৳, 0 = off)
+              </label>
+              <input
+                id="shop-free-threshold"
+                type="number"
+                min={0}
+                max={1000000}
+                value={freeDeliveryThreshold}
+                onChange={(e) => setFreeDeliveryThreshold(e.target.value)}
+                className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+              />
+            </div>
+
+            <div className="flex items-end pb-2">
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={offerEnabled}
+                  onChange={(e) => setOfferEnabled(e.target.checked)}
+                />
+                <Sparkles className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
+                <span>Show Shop Offer Strip</span>
+              </label>
+            </div>
+
+            <div>
+              <label htmlFor="shop-offer-title" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Offer Strip Text
+              </label>
+              <input
+                id="shop-offer-title"
+                type="text"
+                maxLength={100}
+                value={offerTitle}
+                onChange={(e) => setOfferTitle(e.target.value)}
+                placeholder="Free delivery on orders over ৳1,500"
+                className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="shop-offer-cta" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Offer Highlight (optional)
+              </label>
+              <input
+                id="shop-offer-cta"
+                type="text"
+                maxLength={40}
+                value={offerCtaText}
+                onChange={(e) => setOfferCtaText(e.target.value)}
+                placeholder="Use LAUNCH10"
+                className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={savingConfig}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-cyan-600 px-4 py-2 text-xs font-semibold text-white hover:bg-cyan-700 cursor-pointer disabled:opacity-60 dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300"
+            >
+              {savingConfig ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Save className="h-3.5 w-3.5" aria-hidden="true" />}
+              <span>Save Checkout &amp; Delivery Settings</span>
+            </button>
+          </div>
+        </form>
+      </section>
+
       {/* 2. Editable Shop Sectors (Cloths, Gadgets, Accessories + Custom) */}
       <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6 dark:border-slate-400/14 dark:bg-[#0d1225] dark:shadow-none">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
@@ -1161,6 +1481,49 @@ export function AdminShopTab({
             </button>
           ))}
         </div>
+
+        {/* Low Stock Alerts Callout */}
+        {(() => {
+          const lowStockItems = getLowStockProducts(shopProducts, 3);
+          if (lowStockItems.length === 0) return null;
+          return (
+            <div
+              data-testid="admin-low-stock-alerts"
+              className="mt-4 rounded-xl border border-amber-300/80 bg-amber-50/80 p-4 text-xs dark:border-amber-400/30 dark:bg-amber-500/10"
+            >
+              <div className="flex items-center gap-2 font-semibold text-amber-900 dark:text-amber-200">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" aria-hidden="true" />
+                <span>Low Stock Alerts ({lowStockItems.length})</span>
+              </div>
+              <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {lowStockItems.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-white/90 px-3 py-2 dark:border-amber-400/20 dark:bg-[#0d1225]"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate font-semibold text-slate-900 dark:text-slate-100">
+                        {item.title}
+                      </p>
+                      <p className="font-mono text-[11px] text-orange-700 dark:text-orange-300">
+                        {!item.inStock || item.stockCount === 0
+                          ? 'Out of stock'
+                          : `Only ${item.stockCount} left`}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openEditProduct(item)}
+                      className="shrink-0 rounded-md border border-amber-400/60 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer dark:border-amber-400/35 dark:bg-amber-500/16 dark:text-amber-200"
+                    >
+                      Restock / Edit
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Add / Edit Product Form */}
         {formOpen && (
@@ -1457,10 +1820,18 @@ export function AdminShopTab({
                         {product.sectorName}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span>
+                      <span
+                        className={
+                          !product.inStock || (typeof product.stockCount === 'number' && product.stockCount <= 3)
+                            ? 'font-semibold text-orange-700 dark:text-orange-300'
+                            : ''
+                        }
+                      >
                         {product.inStock
                           ? product.stockCount !== undefined
-                            ? `In Stock (${product.stockCount})`
+                            ? product.stockCount <= 3
+                              ? `Low Stock (${product.stockCount})`
+                              : `In Stock (${product.stockCount})`
                             : 'In Stock'
                           : 'Out of Stock'}
                       </span>
@@ -1514,6 +1885,15 @@ export function AdminShopTab({
                   </button>
                   <button
                     type="button"
+                    onClick={() => openDuplicateProduct(product)}
+                    title="Duplicate product into new draft"
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-200"
+                  >
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Duplicate</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => openEditProduct(product)}
                     className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-200"
                   >
@@ -1536,169 +1916,178 @@ export function AdminShopTab({
       </section>
 
       {/* 4. Promo & Coupon Code Manager */}
-      <section
-        aria-label="Shop promo codes"
-        className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6 dark:border-slate-400/14 dark:bg-[#0d1225] dark:shadow-none"
-      >
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <div className="flex items-center gap-2 text-xs font-semibold text-cyan-700 dark:text-cyan-300">
-              <Tag className="h-4 w-4" aria-hidden="true" />
-              <span>Promotions &amp; Discounts</span>
-            </div>
-            <h2 className="mt-1 font-display text-lg font-bold text-slate-900 dark:text-slate-50">
-              Promo / Coupon Codes ({coupons.length})
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
-              Customers can apply active promo codes inside the Shop Cart Drawer and Product Checkout form.
-            </p>
-          </div>
-          {couponsLoading && (
-            <Loader2 className="h-4 w-4 animate-spin text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
-          )}
-        </div>
-
-        <form onSubmit={handleCreateCoupon} className="mt-5 grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:grid-cols-2 lg:grid-cols-6 dark:border-slate-400/14 dark:bg-[#090d1c]">
-          <div>
-            <label htmlFor="coupon-code-input" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
-              Code
-            </label>
-            <input
-              id="coupon-code-input"
-              type="text"
-              maxLength={24}
-              required
-              value={couponCodeInput}
-              onChange={(e) => setCouponCodeInput(e.target.value.toUpperCase())}
-              placeholder="LAUNCH10"
-              className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs uppercase text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="coupon-type-select" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
-              Type
-            </label>
-            <select
-              id="coupon-type-select"
-              value={couponType}
-              onChange={(e) => setCouponType(e.target.value as 'percent' | 'fixed')}
-              className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
-            >
-              <option value="percent">Percent (%)</option>
-              <option value="fixed">Fixed Amount</option>
-            </select>
-          </div>
-
-          <div>
-            <label htmlFor="coupon-amount-input" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
-              {couponType === 'percent' ? 'Discount %' : 'Amount Off'}
-            </label>
-            <input
-              id="coupon-amount-input"
-              type="number"
-              required
-              min={1}
-              max={couponType === 'percent' ? 90 : 500000}
-              value={couponAmount}
-              onChange={(e) => setCouponAmount(e.target.value)}
-              className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="coupon-min-input" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
-              Min Order
-            </label>
-            <input
-              id="coupon-min-input"
-              type="number"
-              min={0}
-              max={1000000}
-              value={couponMinOrder}
-              onChange={(e) => setCouponMinOrder(e.target.value)}
-              className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="coupon-label-input" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
-              Display Note (optional)
-            </label>
-            <input
-              id="coupon-label-input"
-              type="text"
-              maxLength={60}
-              value={couponLabel}
-              onChange={(e) => setCouponLabel(e.target.value)}
-              placeholder="e.g., Launch Special"
-              className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
-            />
-          </div>
-
-          <div className="flex items-end">
-            <button
-              type="submit"
-              disabled={savingCoupon}
-              className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-lg bg-cyan-600 px-3 text-xs font-semibold text-white hover:bg-cyan-700 cursor-pointer disabled:opacity-60 dark:bg-cyan-400 dark:text-[#070913]"
-            >
-              {savingCoupon ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-              ) : (
-                <Percent className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
-              <span>Add Coupon</span>
-            </button>
-          </div>
-        </form>
-
-        {couponError && (
-          <p
-            role="alert"
-            className="mt-3 rounded-lg border border-orange-300 bg-orange-50 px-3.5 py-2 text-xs text-orange-800 dark:border-orange-400/35 dark:bg-orange-500/12 dark:text-orange-200"
+      {(() => {
+        const couponAnalytics = summarizeCouponRedemptions(coupons, inquiries);
+        return (
+          <section
+            aria-label="Shop promo codes"
+            className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6 dark:border-slate-400/14 dark:bg-[#0d1225] dark:shadow-none"
           >
-            {couponError}
-          </p>
-        )}
-
-        {coupons.length > 0 ? (
-          <div className="mt-4 divide-y divide-slate-200 rounded-xl border border-slate-200 dark:divide-slate-400/12 dark:border-slate-400/14">
-            {coupons.map((coupon) => (
-              <div
-                key={coupon.code}
-                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
-              >
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <span className="font-mono text-sm font-bold text-slate-900 dark:text-slate-100">
-                    {coupon.code}
-                  </span>
-                  <span aria-hidden="true" className="text-slate-400">·</span>
-                  <span className="font-medium text-cyan-700 dark:text-cyan-300">
-                    {coupon.discountType === 'percent'
-                      ? `${coupon.amount}% OFF`
-                      : `${coupon.amount} OFF`}
-                  </span>
-                  {coupon.minOrderAmount > 0 && (
-                    <>
-                      <span aria-hidden="true" className="text-slate-400">·</span>
-                      <span className="font-mono text-slate-500 dark:text-slate-400">
-                        Min {coupon.minOrderAmount}
-                      </span>
-                    </>
-                  )}
-                  <span aria-hidden="true" className="text-slate-400">·</span>
-                  <span className={coupon.active ? 'text-emerald-700 font-medium dark:text-emerald-300' : 'text-slate-500'}>
-                    {coupon.active ? 'Active' : 'Paused'}
-                  </span>
-                  {coupon.usedCount > 0 && (
-                    <>
-                      <span aria-hidden="true" className="text-slate-400">·</span>
-                      <span className="font-mono text-slate-500 dark:text-slate-400">
-                        {coupon.usedCount} used
-                      </span>
-                    </>
-                  )}
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <div className="flex items-center gap-2 text-xs font-semibold text-cyan-700 dark:text-cyan-300">
+                  <Tag className="h-4 w-4" aria-hidden="true" />
+                  <span>Promotions &amp; Discounts</span>
                 </div>
+                <div className="mt-1 flex flex-wrap items-center gap-3">
+                  <h2 className="font-display text-lg font-bold text-slate-900 dark:text-slate-50">
+                    Promo / Coupon Codes ({coupons.length})
+                  </h2>
+                  <span
+                    data-testid="admin-coupon-total-redemptions"
+                    className="font-mono text-xs font-semibold tabular-nums text-emerald-700 dark:text-emerald-300"
+                  >
+                    Total Redemptions: {couponAnalytics.totalRedemptions}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+                  Customers can apply active promo codes inside the Shop Cart Drawer and Product Checkout form.
+                </p>
+              </div>
+              {couponsLoading && (
+                <Loader2 className="h-4 w-4 animate-spin text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+              )}
+            </div>
+
+            <form onSubmit={handleCreateCoupon} className="mt-5 grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:grid-cols-2 lg:grid-cols-6 dark:border-slate-400/14 dark:bg-[#090d1c]">
+              <div>
+                <label htmlFor="coupon-code-input" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                  Code
+                </label>
+                <input
+                  id="coupon-code-input"
+                  type="text"
+                  maxLength={24}
+                  required
+                  value={couponCodeInput}
+                  onChange={(e) => setCouponCodeInput(e.target.value.toUpperCase())}
+                  placeholder="LAUNCH10"
+                  className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs uppercase text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="coupon-type-select" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                  Type
+                </label>
+                <select
+                  id="coupon-type-select"
+                  value={couponType}
+                  onChange={(e) => setCouponType(e.target.value as 'percent' | 'fixed')}
+                  className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+                >
+                  <option value="percent">Percent (%)</option>
+                  <option value="fixed">Fixed Amount</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="coupon-amount-input" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                  {couponType === 'percent' ? 'Discount %' : 'Amount Off'}
+                </label>
+                <input
+                  id="coupon-amount-input"
+                  type="number"
+                  required
+                  min={1}
+                  max={couponType === 'percent' ? 90 : 500000}
+                  value={couponAmount}
+                  onChange={(e) => setCouponAmount(e.target.value)}
+                  className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="coupon-min-input" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                  Min Order
+                </label>
+                <input
+                  id="coupon-min-input"
+                  type="number"
+                  min={0}
+                  max={1000000}
+                  value={couponMinOrder}
+                  onChange={(e) => setCouponMinOrder(e.target.value)}
+                  className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="coupon-label-input" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                  Display Note (optional)
+                </label>
+                <input
+                  id="coupon-label-input"
+                  type="text"
+                  maxLength={60}
+                  value={couponLabel}
+                  onChange={(e) => setCouponLabel(e.target.value)}
+                  placeholder="e.g., Launch Special"
+                  className="mt-1 min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-100"
+                />
+              </div>
+
+              <div className="flex items-end">
+                <button
+                  type="submit"
+                  disabled={savingCoupon}
+                  className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-lg bg-cyan-600 px-3 text-xs font-semibold text-white hover:bg-cyan-700 cursor-pointer disabled:opacity-60 dark:bg-cyan-400 dark:text-[#070913]"
+                >
+                  {savingCoupon ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Percent className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>Add Coupon</span>
+                </button>
+              </div>
+            </form>
+
+            {couponError && (
+              <p
+                role="alert"
+                className="mt-3 rounded-lg border border-orange-300 bg-orange-50 px-3.5 py-2 text-xs text-orange-800 dark:border-orange-400/35 dark:bg-orange-500/12 dark:text-orange-200"
+              >
+                {couponError}
+              </p>
+            )}
+
+            {coupons.length > 0 ? (
+              <div className="mt-4 divide-y divide-slate-200 rounded-xl border border-slate-200 dark:divide-slate-400/12 dark:border-slate-400/14">
+                {coupons.map((coupon) => {
+                  const redemptions = couponAnalytics.byCode[coupon.code] ?? coupon.usedCount ?? 0;
+                  return (
+                    <div
+                      key={coupon.code}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <span className="font-mono text-sm font-bold text-slate-900 dark:text-slate-100">
+                          {coupon.code}
+                        </span>
+                        <span aria-hidden="true" className="text-slate-400">·</span>
+                        <span className="font-medium text-cyan-700 dark:text-cyan-300">
+                          {coupon.discountType === 'percent'
+                            ? `${coupon.amount}% OFF`
+                            : `${coupon.amount} OFF`}
+                        </span>
+                        {coupon.minOrderAmount > 0 && (
+                          <>
+                            <span aria-hidden="true" className="text-slate-400">·</span>
+                            <span className="font-mono text-slate-500 dark:text-slate-400">
+                              Min {coupon.minOrderAmount}
+                            </span>
+                          </>
+                        )}
+                        <span aria-hidden="true" className="text-slate-400">·</span>
+                        <span className={coupon.active ? 'text-emerald-700 font-medium dark:text-emerald-300' : 'text-slate-500'}>
+                          {coupon.active ? 'Active' : 'Paused'}
+                        </span>
+                        <span aria-hidden="true" className="text-slate-400">·</span>
+                        <span className="font-mono text-slate-600 dark:text-slate-300">
+                          {redemptions} {redemptions === 1 ? 'used' : 'used'}
+                        </span>
+                      </div>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
@@ -1717,14 +2106,17 @@ export function AdminShopTab({
                   </button>
                 </div>
               </div>
-            ))}
-          </div>
-        ) : !couponsLoading ? (
-          <p className="mt-4 text-xs text-slate-500 dark:text-slate-400">
-            No promo codes configured yet. Create a code like LAUNCH10 above to offer launch discounts.
-          </p>
-        ) : null}
-      </section>
+                  );
+                })}
+              </div>
+            ) : !couponsLoading ? (
+              <p className="mt-4 text-xs text-slate-500 dark:text-slate-400">
+                No promo codes configured yet. Create a code like LAUNCH10 above to offer launch discounts.
+              </p>
+            ) : null}
+          </section>
+        );
+      })()}
 
       {/* Confirm Delete Modal */}
       {confirmDelete && (

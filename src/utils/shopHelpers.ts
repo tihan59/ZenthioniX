@@ -1,12 +1,19 @@
 import type {
   AccentColor,
   CouponDiscountType,
+  DeliveryZone,
   InquiryStatus,
+  ServiceInquiry,
   ShopCartItem,
   ShopConfig,
   ShopCoupon,
+  ShopDeliverySettings,
+  ShopFlashSale,
+  ShopPaymentMethod,
+  ShopPaymentSettings,
   ShopProduct,
   ShopSector,
+  ShopSortOption,
 } from '../types';
 
 export const MAX_SHOP_SECTORS = 16;
@@ -31,6 +38,27 @@ export const DEFAULT_SHOP_SECTORS: ShopSector[] = [
   { id: 'accessories', name: 'Accessories', slug: 'accessories', sortOrder: 2 },
 ];
 
+export const DEFAULT_PAYMENT_SETTINGS: ShopPaymentSettings = {
+  bkashNumber: '01744548785',
+  nagadNumber: '01744548785',
+  rocketNumber: '',
+  instructions: 'Send Money (Personal) to the number below and paste your TrxID here for quick verification.',
+  codEnabled: true,
+};
+
+export const DEFAULT_DELIVERY_SETTINGS: ShopDeliverySettings = {
+  dhakaFee: 70,
+  outsideDhakaFee: 130,
+  freeDeliveryThreshold: 2500,
+};
+
+export const DEFAULT_FLASH_SALE: ShopFlashSale = {
+  enabled: false,
+  title: 'Season Launch Offer — Free Delivery on orders over ৳2,500',
+  endsAt: '',
+  ctaText: 'Shop Featured',
+};
+
 export const DEFAULT_SHOP_CONFIG: ShopConfig = {
   isLocked: true,
   lockTitle: 'ZenthioniX Shop — Coming Soon',
@@ -38,12 +66,18 @@ export const DEFAULT_SHOP_CONFIG: ShopConfig = {
     'Our curated collection of Cloths, hardware Gadgets, and everyday carry Accessories is preparing for launch. Check back soon or contact us for early orders.',
   sectors: DEFAULT_SHOP_SECTORS.map((s) => ({ ...s })),
   initialized: false,
+  paymentSettings: { ...DEFAULT_PAYMENT_SETTINGS },
+  deliverySettings: { ...DEFAULT_DELIVERY_SETTINGS },
+  flashSale: { ...DEFAULT_FLASH_SALE },
 };
 
 export function cloneDefaultShopConfig(): ShopConfig {
   return {
     ...DEFAULT_SHOP_CONFIG,
     sectors: DEFAULT_SHOP_SECTORS.map((s) => ({ ...s })),
+    paymentSettings: { ...DEFAULT_PAYMENT_SETTINGS },
+    deliverySettings: { ...DEFAULT_DELIVERY_SETTINGS },
+    flashSale: { ...DEFAULT_FLASH_SALE },
   };
 }
 
@@ -171,6 +205,77 @@ export function sanitizeShopSectors(raw: unknown): ShopSector[] {
   return cleaned.map((sector, index) => ({ ...sector, sortOrder: index }));
 }
 
+export function sanitizeShopPaymentSettings(
+  raw: unknown,
+  fallback: ShopPaymentSettings = DEFAULT_PAYMENT_SETTINGS,
+): ShopPaymentSettings {
+  if (!raw || typeof raw !== 'object') return { ...fallback };
+  const obj = raw as Record<string, unknown>;
+  return {
+    bkashNumber:
+      typeof obj.bkashNumber === 'string'
+        ? obj.bkashNumber.trim().slice(0, 32)
+        : fallback.bkashNumber,
+    nagadNumber:
+      typeof obj.nagadNumber === 'string'
+        ? obj.nagadNumber.trim().slice(0, 32)
+        : fallback.nagadNumber,
+    rocketNumber:
+      typeof obj.rocketNumber === 'string'
+        ? obj.rocketNumber.trim().slice(0, 32)
+        : fallback.rocketNumber,
+    instructions:
+      typeof obj.instructions === 'string'
+        ? obj.instructions.trim().slice(0, 280)
+        : fallback.instructions,
+    codEnabled: typeof obj.codEnabled === 'boolean' ? obj.codEnabled : fallback.codEnabled,
+  };
+}
+
+export function sanitizeShopDeliverySettings(
+  raw: unknown,
+  fallback: ShopDeliverySettings = DEFAULT_DELIVERY_SETTINGS,
+): ShopDeliverySettings {
+  if (!raw || typeof raw !== 'object') return { ...fallback };
+  const obj = raw as Record<string, unknown>;
+  const clampFee = (v: unknown, def: number): number => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < 0) return def;
+    return Math.min(100000, Math.round(n));
+  };
+  const clampThreshold = (v: unknown, def: number): number => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < 0) return def;
+    return Math.min(10000000, Math.round(n));
+  };
+  return {
+    dhakaFee: clampFee(obj.dhakaFee, fallback.dhakaFee),
+    outsideDhakaFee: clampFee(obj.outsideDhakaFee, fallback.outsideDhakaFee),
+    freeDeliveryThreshold: clampThreshold(
+      obj.freeDeliveryThreshold,
+      fallback.freeDeliveryThreshold,
+    ),
+  };
+}
+
+export function sanitizeShopFlashSale(
+  raw: unknown,
+  fallback: ShopFlashSale = DEFAULT_FLASH_SALE,
+): ShopFlashSale {
+  if (!raw || typeof raw !== 'object') return { ...fallback };
+  const obj = raw as Record<string, unknown>;
+  return {
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : fallback.enabled,
+    title:
+      typeof obj.title === 'string' && obj.title.trim().length > 0
+        ? obj.title.trim().slice(0, 90)
+        : fallback.title,
+    endsAt: typeof obj.endsAt === 'string' ? obj.endsAt.trim().slice(0, 40) : fallback.endsAt,
+    ctaText:
+      typeof obj.ctaText === 'string' ? obj.ctaText.trim().slice(0, 32) : fallback.ctaText,
+  };
+}
+
 export function sanitizeShopConfig(
   raw: unknown,
   fallback: ShopConfig = cloneDefaultShopConfig(),
@@ -198,6 +303,15 @@ export function sanitizeShopConfig(
     lockSubtitle,
     sectors,
     initialized: typeof obj.initialized === 'boolean' ? obj.initialized : fallback.initialized,
+    paymentSettings: sanitizeShopPaymentSettings(
+      obj.paymentSettings,
+      fallback.paymentSettings ?? DEFAULT_PAYMENT_SETTINGS,
+    ),
+    deliverySettings: sanitizeShopDeliverySettings(
+      obj.deliverySettings,
+      fallback.deliverySettings ?? DEFAULT_DELIVERY_SETTINGS,
+    ),
+    flashSale: sanitizeShopFlashSale(obj.flashSale, fallback.flashSale ?? DEFAULT_FLASH_SALE),
   };
 }
 
@@ -367,13 +481,22 @@ export function filterShopProducts(
   products: readonly ShopProduct[],
   sectorId: string,
   searchQuery: string,
-  options?: { publishedOnly?: boolean },
+  options?: {
+    publishedOnly?: boolean;
+    inStockOnly?: boolean;
+    sortBy?: ShopSortOption;
+    ratingByProductId?: ReadonlyMap<string, number>;
+  },
 ): ShopProduct[] {
   const publishedOnly = options?.publishedOnly ?? true;
+  const inStockOnly = options?.inStockOnly ?? false;
+  const sortBy: ShopSortOption = options?.sortBy ?? 'featured';
+  const ratingMap = options?.ratingByProductId;
   const q = searchQuery.trim().toLowerCase();
 
   return products
     .filter((item) => (publishedOnly ? item.published : true))
+    .filter((item) => (inStockOnly ? item.inStock : true))
     .filter((item) => (sectorId === 'all' ? true : item.sectorId === sectorId))
     .filter((item) => {
       if (!q) return true;
@@ -381,6 +504,19 @@ export function filterShopProducts(
       return haystack.includes(q);
     })
     .sort((a, b) => {
+      if (sortBy === 'price_asc' || sortBy === 'price_desc') {
+        const pa = parsePriceNumericValue(a.priceText)?.amount ?? null;
+        const pb = parsePriceNumericValue(b.priceText)?.amount ?? null;
+        if (pa !== null && pb !== null && pa !== pb) {
+          return sortBy === 'price_asc' ? pa - pb : pb - pa;
+        }
+        if (pa !== null && pb === null) return -1;
+        if (pa === null && pb !== null) return 1;
+      } else if (sortBy === 'rating_desc' && ratingMap) {
+        const ra = ratingMap.get(a.id) ?? -1;
+        const rb = ratingMap.get(b.id) ?? -1;
+        if (ra !== rb) return rb - ra;
+      }
       if (a.featured !== b.featured) return a.featured ? -1 : 1;
       return (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
     });
@@ -667,15 +803,93 @@ export function calculateCouponDiscount(
   return { valid: true, discountAmount, finalTotal };
 }
 
+export function calculateDeliveryFee(
+  orderSubtotalAfterDiscount: number | null,
+  deliveryZone: DeliveryZone,
+  deliverySettings: ShopDeliverySettings = DEFAULT_DELIVERY_SETTINGS,
+): {
+  fee: number;
+  isFree: boolean;
+  remainingForFree: number;
+} {
+  const settings = sanitizeShopDeliverySettings(deliverySettings);
+  const baseFee = deliveryZone === 'inside_dhaka' ? settings.dhakaFee : settings.outsideDhakaFee;
+  if (
+    orderSubtotalAfterDiscount !== null &&
+    Number.isFinite(orderSubtotalAfterDiscount) &&
+    settings.freeDeliveryThreshold > 0
+  ) {
+    if (orderSubtotalAfterDiscount >= settings.freeDeliveryThreshold) {
+      return { fee: 0, isFree: true, remainingForFree: 0 };
+    }
+    return {
+      fee: baseFee,
+      isFree: baseFee === 0,
+      remainingForFree: Math.max(
+        0,
+        Math.round((settings.freeDeliveryThreshold - orderSubtotalAfterDiscount) * 100) / 100,
+      ),
+    };
+  }
+  return { fee: baseFee, isFree: baseFee === 0, remainingForFree: 0 };
+}
+
+export function validateShopPaymentInput(
+  method: ShopPaymentMethod,
+  senderNumber: string,
+  trxId: string,
+  codEnabled = true,
+): { ok: true } | { ok: false; error: string } {
+  if (method === 'cod') {
+    if (!codEnabled) {
+      return { ok: false, error: 'Cash on Delivery is currently disabled. Choose bKash, Nagad, or Rocket.' };
+    }
+    return { ok: true };
+  }
+  const cleanDigits = senderNumber.replace(/\D/g, '');
+  if (cleanDigits.length < 7 || cleanDigits.length > 15) {
+    return {
+      ok: false,
+      error: `Enter the ${method.toUpperCase()} sender mobile number (7–15 digits).`,
+    };
+  }
+  const cleanTrx = trxId.trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  if (cleanTrx.length < 4 || cleanTrx.length > 48) {
+    return {
+      ok: false,
+      error: `Enter your ${method.toUpperCase()} Transaction ID (TrxID, 4–48 characters).`,
+    };
+  }
+  return { ok: true };
+}
+
+export function formatOrderPaymentLabel(
+  method?: ShopPaymentMethod,
+  verified?: boolean,
+): string {
+  if (!method || method === 'cod') return 'Cash on Delivery';
+  const brand =
+    method === 'bkash' ? 'bKash' : method === 'nagad' ? 'Nagad' : 'Rocket';
+  return verified ? `${brand} (Verified)` : `${brand} (Pending Verification)`;
+}
+
 export function computeShopCartTotals(
   cart: readonly ShopCartItem[],
   coupon?: ShopCoupon | null,
+  deliveryZone?: DeliveryZone,
+  deliverySettings?: ShopDeliverySettings,
 ): {
   totalItems: number;
   subtotalNumeric: number | null;
   subtotalCurrency: string;
   subtotalLabel: string | null;
+  discountAmount: number;
   discountLabel: string | null;
+  deliveryFee: number;
+  deliveryLabel: string | null;
+  isFreeDelivery: boolean;
+  remainingForFree: number;
+  grandTotalNumeric: number | null;
   finalTotalLabel: string | null;
   couponError?: string;
 } {
@@ -700,13 +914,28 @@ export function computeShopCartTotals(
     numericSum += parsed.amount * qty;
   }
 
+  const effectiveZone: DeliveryZone = deliveryZone || 'inside_dhaka';
+  const effectiveDeliverySettings = sanitizeShopDeliverySettings(deliverySettings);
+
   if (!canComputeSubtotal || numericSum <= 0) {
+    const fallbackDel = deliveryZone
+      ? calculateDeliveryFee(null, effectiveZone, effectiveDeliverySettings)
+      : { fee: 0, isFree: true, remainingForFree: 0 };
     return {
       totalItems,
       subtotalNumeric: null,
       subtotalCurrency: sharedCurrency || '',
       subtotalLabel: null,
+      discountAmount: 0,
       discountLabel: null,
+      deliveryFee: fallbackDel.fee,
+      deliveryLabel:
+        deliveryZone && fallbackDel.fee > 0
+          ? formatCurrencyAmount(sharedCurrency || '৳', fallbackDel.fee)
+          : null,
+      isFreeDelivery: fallbackDel.isFree,
+      remainingForFree: fallbackDel.remainingForFree,
+      grandTotalNumeric: null,
       finalTotalLabel: null,
     };
   }
@@ -714,54 +943,91 @@ export function computeShopCartTotals(
   const currency = sharedCurrency || '';
   const subtotalLabel = formatCurrencyAmount(currency, numericSum);
 
+  let afterDiscount = numericSum;
+  let discountAmount = 0;
+  let discountLabel: string | null = null;
+  let couponError: string | undefined;
+
   if (coupon) {
     const calc = calculateCouponDiscount(numericSum, coupon);
     if (!calc.valid) {
-      return {
-        totalItems,
-        subtotalNumeric: numericSum,
-        subtotalCurrency: currency,
-        subtotalLabel,
-        discountLabel: null,
-        finalTotalLabel: subtotalLabel,
-        couponError: calc.reason,
-      };
+      couponError = calc.reason;
+    } else {
+      afterDiscount = calc.finalTotal;
+      discountAmount = calc.discountAmount;
+      discountLabel =
+        calc.discountAmount > 0 ? `-${formatCurrencyAmount(currency, calc.discountAmount)}` : null;
     }
-    return {
-      totalItems,
-      subtotalNumeric: numericSum,
-      subtotalCurrency: currency,
-      subtotalLabel,
-      discountLabel: calc.discountAmount > 0 ? `-${formatCurrencyAmount(currency, calc.discountAmount)}` : null,
-      finalTotalLabel: formatCurrencyAmount(currency, calc.finalTotal),
-    };
   }
+
+  const del = deliveryZone
+    ? calculateDeliveryFee(afterDiscount, effectiveZone, effectiveDeliverySettings)
+    : { fee: 0, isFree: true, remainingForFree: 0 };
+
+  const deliveryLabel = deliveryZone
+    ? del.fee === 0
+      ? 'Free'
+      : formatCurrencyAmount(currency || '৳', del.fee)
+    : null;
+
+  const grandTotal = Math.max(0, Math.round((afterDiscount + del.fee) * 100) / 100);
 
   return {
     totalItems,
     subtotalNumeric: numericSum,
     subtotalCurrency: currency,
     subtotalLabel,
-    discountLabel: null,
-    finalTotalLabel: subtotalLabel,
+    discountAmount,
+    discountLabel,
+    deliveryFee: del.fee,
+    deliveryLabel,
+    isFreeDelivery: del.isFree,
+    remainingForFree: del.remainingForFree,
+    grandTotalNumeric: grandTotal,
+    finalTotalLabel: formatCurrencyAmount(currency, grandTotal),
+    ...(couponError ? { couponError } : {}),
   };
 }
 
 export function formatCartOrderSummary(
   cart: readonly ShopCartItem[],
-  customer: { name: string; phone: string; location: string; note?: string },
+  customer: {
+    name: string;
+    phone: string;
+    location: string;
+    note?: string;
+    deliveryZone?: DeliveryZone;
+    paymentMethod?: ShopPaymentMethod;
+    paymentSenderNumber?: string;
+    paymentTrxId?: string;
+  },
   coupon?: ShopCoupon | null,
+  deliverySettings?: ShopDeliverySettings,
 ): string {
-  const totals = computeShopCartTotals(cart, coupon);
+  const totals = computeShopCartTotals(cart, coupon, customer.deliveryZone, deliverySettings);
   const itemLines = cart.map((item, idx) => {
     const variantPart = item.selectedVariant?.trim() ? ` [${item.selectedVariant.trim()}]` : '';
     const notePart = item.note.trim() ? ` (${item.note.trim()})` : '';
     return `${idx + 1}. ${item.title}${variantPart} (${item.sectorName}) × ${item.quantity} — ${item.priceText}${notePart}`;
   });
+  const zoneLabel =
+    customer.deliveryZone === 'outside_dhaka'
+      ? 'Outside Dhaka'
+      : customer.deliveryZone === 'inside_dhaka'
+        ? 'Inside Dhaka'
+        : '';
+  const payMethodLabel =
+    customer.paymentMethod && customer.paymentMethod !== 'cod'
+      ? `${customer.paymentMethod.toUpperCase()} (Sender: ${customer.paymentSenderNumber || 'N/A'}, TrxID: ${customer.paymentTrxId || 'N/A'})`
+      : customer.paymentMethod === 'cod'
+        ? 'Cash on Delivery'
+        : '';
+
   const lines = [
     `Customer: ${customer.name.trim()}`,
     `Phone / WhatsApp: ${customer.phone.trim()}`,
-    `Delivery Location: ${customer.location.trim()}`,
+    `Delivery Location: ${customer.location.trim()}${zoneLabel ? ` [${zoneLabel}]` : ''}`,
+    ...(payMethodLabel ? [`Payment: ${payMethodLabel}`] : []),
     '',
     'Ordered Items:',
     ...itemLines,
@@ -769,9 +1035,14 @@ export function formatCartOrderSummary(
   if (totals.subtotalLabel) {
     lines.push('', `Subtotal (${totals.totalItems} items): ${totals.subtotalLabel}`);
   }
-  if (coupon && totals.discountLabel && totals.finalTotalLabel) {
+  if (coupon && totals.discountLabel) {
     lines.push(`Promo Code (${coupon.code}): ${totals.discountLabel}`);
-    lines.push(`Final Total: ${totals.finalTotalLabel}`);
+  }
+  if (customer.deliveryZone && totals.deliveryLabel) {
+    lines.push(`Delivery Charge (${zoneLabel}): ${totals.deliveryLabel}`);
+  }
+  if (totals.finalTotalLabel) {
+    lines.push(`Grand Total: ${totals.finalTotalLabel}`);
   }
   if (customer.note && customer.note.trim()) {
     lines.push(`Additional Note: ${customer.note.trim()}`);
@@ -782,13 +1053,23 @@ export function formatCartOrderSummary(
 export function buildWhatsAppShopCartUrl(
   whatsappNumber: string,
   cart: readonly ShopCartItem[],
-  customer?: { name?: string; phone?: string; location?: string; note?: string },
+  customer?: {
+    name?: string;
+    phone?: string;
+    location?: string;
+    note?: string;
+    deliveryZone?: DeliveryZone;
+    paymentMethod?: ShopPaymentMethod;
+    paymentSenderNumber?: string;
+    paymentTrxId?: string;
+  },
   coupon?: ShopCoupon | null,
+  deliverySettings?: ShopDeliverySettings,
 ): string | null {
   if (cart.length === 0) return null;
   const digits = whatsappNumber.replace(/\D/g, '');
   if (digits.length < 7 || digits.length > 15) return null;
-  const totals = computeShopCartTotals(cart, coupon);
+  const totals = computeShopCartTotals(cart, coupon, customer?.deliveryZone, deliverySettings);
   const lines = ['Hi ZenthioniX Shop, I want to order these cart items:'];
   cart.forEach((item, idx) => {
     const variantPart = item.selectedVariant?.trim() ? ` [${item.selectedVariant.trim()}]` : '';
@@ -798,9 +1079,23 @@ export function buildWhatsAppShopCartUrl(
   if (totals.subtotalLabel) {
     lines.push(`Subtotal: ${totals.subtotalLabel}`);
   }
-  if (coupon && totals.discountLabel && totals.finalTotalLabel) {
+  if (coupon && totals.discountLabel) {
     lines.push(`Promo (${coupon.code}): ${totals.discountLabel}`);
-    lines.push(`Final Total: ${totals.finalTotalLabel}`);
+  }
+  if (customer?.deliveryZone && totals.deliveryLabel) {
+    lines.push(
+      `Delivery (${customer.deliveryZone === 'outside_dhaka' ? 'Outside Dhaka' : 'Inside Dhaka'}): ${totals.deliveryLabel}`,
+    );
+  }
+  if (totals.finalTotalLabel) {
+    lines.push(`Grand Total: ${totals.finalTotalLabel}`);
+  }
+  if (customer?.paymentMethod) {
+    lines.push(
+      customer.paymentMethod === 'cod'
+        ? 'Payment: Cash on Delivery'
+        : `Payment: ${customer.paymentMethod.toUpperCase()} (TrxID: ${customer.paymentTrxId || ''})`,
+    );
   }
   if (customer?.name?.trim()) lines.push(`Name: ${customer.name.trim()}`);
   if (customer?.phone?.trim()) lines.push(`Phone: ${customer.phone.trim()}`);
@@ -809,11 +1104,21 @@ export function buildWhatsAppShopCartUrl(
   return `https://wa.me/${digits}?text=${encodeURIComponent(lines.join('\n'))}`;
 }
 
-export function getOrderStageInfo(status: InquiryStatus): {
+export function getOrderStageInfo(
+  status: InquiryStatus,
+  trackingNote?: string,
+): {
   stepIndex: number;
   label: string;
   description: string;
 } {
+  if (status === 'closed' && trackingNote && /^cancelled/i.test(trackingNote.trim())) {
+    return {
+      stepIndex: 0,
+      label: 'Cancelled by Customer',
+      description: 'This pending order was cancelled before dispatch.',
+    };
+  }
   switch (status) {
     case 'in_progress':
       return {
@@ -841,4 +1146,60 @@ export function getOrderStageInfo(status: InquiryStatus): {
         description: 'We received your request and will verify details shortly.',
       };
   }
+}
+
+export function isOrderCancelledNote(trackingNote?: string): boolean {
+  return Boolean(trackingNote && /^cancelled/i.test(trackingNote.trim()));
+}
+
+export function canCustomerCancelOrder(status: InquiryStatus, trackingNote?: string): boolean {
+  return status === 'new' && !isOrderCancelledNote(trackingNote);
+}
+
+export function canCustomerRequestReturn(status: InquiryStatus, trackingNote?: string): boolean {
+  if (isOrderCancelledNote(trackingNote)) return false;
+  return status === 'replied' || status === 'closed';
+}
+
+export function getLowStockProducts(
+  products: readonly ShopProduct[],
+  threshold = 3,
+): ShopProduct[] {
+  const safeThreshold = Math.max(0, Math.round(threshold));
+  return products
+    .filter((p) => !p.inStock || (typeof p.stockCount === 'number' && p.stockCount <= safeThreshold))
+    .sort((a, b) => {
+      if (a.inStock !== b.inStock) return a.inStock ? 1 : -1;
+      const sa = typeof a.stockCount === 'number' ? a.stockCount : Number.MAX_SAFE_INTEGER;
+      const sb = typeof b.stockCount === 'number' ? b.stockCount : Number.MAX_SAFE_INTEGER;
+      if (sa !== sb) return sa - sb;
+      return a.title.localeCompare(b.title);
+    });
+}
+
+export function summarizeCouponRedemptions(
+  coupons: readonly ShopCoupon[],
+  inquiries: readonly Pick<ServiceInquiry, 'kind' | 'couponCode'>[] = [],
+): {
+  totalRedemptions: number;
+  byCode: Record<string, number>;
+} {
+  const orderCounts: Record<string, number> = {};
+  for (const item of inquiries) {
+    if (item.kind !== 'shop_order' || !item.couponCode) continue;
+    const normalized = normalizeCouponCode(item.couponCode);
+    if (!normalized) continue;
+    orderCounts[normalized] = (orderCounts[normalized] ?? 0) + 1;
+  }
+
+  const byCode: Record<string, number> = {};
+  let totalRedemptions = 0;
+  for (const coupon of coupons) {
+    const code = normalizeCouponCode(coupon.code);
+    if (!code) continue;
+    const count = Math.max(coupon.usedCount || 0, orderCounts[code] ?? 0);
+    byCode[code] = count;
+    totalRedemptions += count;
+  }
+  return { totalRedemptions, byCode };
 }

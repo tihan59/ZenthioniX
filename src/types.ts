@@ -57,6 +57,7 @@ export interface AppRelease {
   isSampleBuild?: boolean;
   hasCustomApk?: boolean;
   iconCropScale?: number;
+  permissions?: string[];
   versionHistory?: AppVersionEntry[];
   createdAt: string;
   updatedAt: string;
@@ -129,11 +130,16 @@ export type InquiryKind =
   | 'app_review'
   | 'shop_order'
   | 'shop_review'
-  | 'app_request';
+  | 'app_request'
+  | 'bug_report'
+  | 'return_request';
 export type InquiryContactMethod = 'whatsapp' | 'email' | 'facebook' | 'none';
 export type InquiryUrgency = 'standard' | 'urgent';
 export type InquiryStatus = 'new' | 'in_progress' | 'replied' | 'closed';
 export type SiteLanguage = 'en' | 'bn';
+export type ShopPaymentMethod = 'cod' | 'bkash' | 'nagad' | 'rocket';
+export type DeliveryZone = 'inside_dhaka' | 'outside_dhaka';
+export type ShopSortOption = 'featured' | 'price_asc' | 'price_desc' | 'rating_desc';
 
 export interface ServiceInquiry {
   id: string;
@@ -155,6 +161,13 @@ export interface ServiceInquiry {
   adminNote: string;
   trackingNote?: string;
   couponCode?: string;
+  customerUid?: string;
+  paymentMethod?: ShopPaymentMethod;
+  paymentSenderNumber?: string;
+  paymentTrxId?: string;
+  paymentVerified?: boolean;
+  deliveryZone?: DeliveryZone;
+  deliveryFee?: number;
   isPublic?: boolean;
   approvedAt?: string;
   createdAt: string;
@@ -304,12 +317,36 @@ export interface ShopSector {
   sortOrder: number;
 }
 
+export interface ShopPaymentSettings {
+  bkashNumber: string;
+  nagadNumber: string;
+  rocketNumber: string;
+  instructions: string;
+  codEnabled: boolean;
+}
+
+export interface ShopDeliverySettings {
+  dhakaFee: number;
+  outsideDhakaFee: number;
+  freeDeliveryThreshold: number;
+}
+
+export interface ShopFlashSale {
+  enabled: boolean;
+  title: string;
+  endsAt: string;
+  ctaText: string;
+}
+
 export interface ShopConfig {
   isLocked: boolean;
   lockTitle: string;
   lockSubtitle: string;
   sectors: ShopSector[];
   initialized: boolean;
+  paymentSettings?: ShopPaymentSettings;
+  deliverySettings?: ShopDeliverySettings;
+  flashSale?: ShopFlashSale;
 }
 
 export interface ShopProduct {
@@ -365,6 +402,8 @@ export interface OrderTrackingStatus {
   stageLabel: string;
   itemSummary: string;
   trackingNote: string;
+  paymentLabel?: string;
+  ownerUid?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -374,4 +413,47 @@ export interface WishlistStorage {
   productIds: string[];
 }
 
+export interface CustomerUser {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL?: string;
+}
 
+export interface OrderInvoiceLineItem {
+  title: string;
+  variant?: string;
+  quantity: number;
+  unitPrice: number;
+  lineTotal: number;
+}
+
+export interface OrderInvoiceData {
+  referenceCode: string;
+  createdAt: string;
+  customerName: string;
+  contactMethod: InquiryContactMethod;
+  contactValue: string;
+  deliveryAddress: string;
+  deliveryZone: DeliveryZone;
+  deliveryFee: number;
+  paymentMethod: ShopPaymentMethod;
+  paymentSenderNumber?: string;
+  paymentTrxId?: string;
+  paymentVerified?: boolean;
+  couponCode?: string;
+  discountAmount: number;
+  subtotal: number;
+  grandTotal: number;
+  items: OrderInvoiceLineItem[];
+}
+
+export interface AdminActivityLog {
+  id: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  summary: string;
+  actorEmail: string;
+  createdAt: string;
+}

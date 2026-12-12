@@ -1,6 +1,9 @@
 import { useState } from 'react';
 import {
+  Bug,
+  CheckCircle2,
   Copy,
+  Download,
   ExternalLink,
   EyeOff,
   Globe,
@@ -8,11 +11,13 @@ import {
   Loader2,
   Mail,
   RefreshCw,
+  RotateCcw,
   Save,
   Sparkles,
   Star,
   Trash2,
   Truck,
+  Wallet,
 } from 'lucide-react';
 import { deleteAdminInquiry, updateAdminInquiry } from '../lib/api';
 import {
@@ -20,6 +25,7 @@ import {
   getFirebaseIdToken,
   updateInquiryInFirestore,
 } from '../lib/firebase';
+import { buildInquiriesCsv } from '../utils/exportHelpers';
 import type { InquiryStatus, ServiceInquiry } from '../types';
 
 interface AdminInboxTabProps {
@@ -31,6 +37,7 @@ interface AdminInboxTabProps {
   onRefresh: () => Promise<void>;
   onUpdated: (next: ServiceInquiry) => void;
   onDeleted: (id: string) => void;
+  onLogActivity?: (action: string, targetType: string, targetId: string, summary: string) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -55,19 +62,26 @@ const METHOD_LABEL: Record<ServiceInquiry['contactMethod'], string> = {
   none: 'Not provided',
 };
 
-function getInquiryKind(
-  item: ServiceInquiry,
-): 'service' | 'app_review' | 'shop_order' | 'shop_review' | 'app_request' {
+type InboxKindKey =
+  | 'service'
+  | 'app_review'
+  | 'shop_order'
+  | 'shop_review'
+  | 'app_request'
+  | 'bug_report'
+  | 'return_request';
+
+function getInquiryKind(item: ServiceInquiry): InboxKindKey {
   if (item.kind === 'app_review') return 'app_review';
   if (item.kind === 'shop_order') return 'shop_order';
   if (item.kind === 'shop_review') return 'shop_review';
   if (item.kind === 'app_request') return 'app_request';
+  if (item.kind === 'bug_report') return 'bug_report';
+  if (item.kind === 'return_request') return 'return_request';
   return 'service';
 }
 
-function isReviewKind(
-  kind: 'service' | 'app_review' | 'shop_order' | 'shop_review' | 'app_request',
-): boolean {
+function isReviewKind(kind: InboxKindKey): boolean {
   return kind === 'app_review' || kind === 'shop_review';
 }
 
@@ -125,12 +139,11 @@ export function AdminInboxTab({
   onRefresh,
   onUpdated,
   onDeleted,
+  onLogActivity,
   onNotify,
 }: AdminInboxTabProps) {
   const [filter, setFilter] = useState<'all' | InquiryStatus>('all');
-  const [kindFilter, setKindFilter] = useState<
-    'all' | 'service' | 'shop_order' | 'shop_review' | 'app_review' | 'app_request'
-  >('all');
+  const [kindFilter, setKindFilter] = useState<'all' | InboxKindKey>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
   const [trackingNoteDrafts, setTrackingNoteDrafts] = useState<Record<string, string>>({});
@@ -158,7 +171,13 @@ export function AdminInboxTab({
 
   const applyPatch = async (
     item: ServiceInquiry,
-    patch: { status?: InquiryStatus; adminNote?: string; trackingNote?: string; isPublic?: boolean },
+    patch: {
+      status?: InquiryStatus;
+      adminNote?: string;
+      trackingNote?: string;
+      paymentVerified?: boolean;
+      isPublic?: boolean;
+    },
   ): Promise<ServiceInquiry> => {
     const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
     let updated: ServiceInquiry;
@@ -183,6 +202,7 @@ export function AdminInboxTab({
     try {
       const updated = await applyPatch(item, { status });
       onUpdated(updated);
+      onLogActivity?.('update', 'inquiry', item.referenceCode, `Marked ${item.referenceCode} as ${STATUS_LABEL[status]}`);
       onNotify(`Marked ${item.referenceCode} as ${STATUS_LABEL[status]}.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to update status.');
@@ -211,9 +231,36 @@ export function AdminInboxTab({
     try {
       const updated = await applyPatch(item, { trackingNote });
       onUpdated(updated);
+      onLogActivity?.('update', 'shop_order', item.referenceCode, `Updated tracking note on ${item.referenceCode}`);
       onNotify(`Updated public order tracking status for ${item.referenceCode}.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to save tracking note.');
+    } finally {
+      setSavingId(null);
+    }
+  };
+
+  const handleTogglePaymentVerified = async (item: ServiceInquiry) => {
+    const nextVerified = !item.paymentVerified;
+    setSavingId(item.id);
+    try {
+      const updated = await applyPatch(item, { paymentVerified: nextVerified });
+      onUpdated(updated);
+      onLogActivity?.(
+        'update',
+        'shop_order',
+        item.referenceCode,
+        nextVerified
+          ? `Verified payment TrxID for ${item.referenceCode}`
+          : `Unmarked payment verification for ${item.referenceCode}`,
+      );
+      onNotify(
+        nextVerified
+          ? `Marked payment verified for ${item.referenceCode}.`
+          : `Payment verification removed for ${item.referenceCode}.`,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to update payment verification.');
     } finally {
       setSavingId(null);
     }
@@ -227,6 +274,12 @@ export function AdminInboxTab({
     try {
       const updated = await applyPatch(item, { isPublic: nextPublic });
       onUpdated(updated);
+      onLogActivity?.(
+        'update',
+        'review',
+        item.referenceCode,
+        nextPublic ? `Approved public review ${item.referenceCode}` : `Hid public review ${item.referenceCode}`,
+      );
       onNotify(
         nextPublic
           ? `Approved & published review ${item.referenceCode} on ${item.appName || (k === 'shop_review' ? 'shop product' : 'app page')}.`
@@ -252,6 +305,7 @@ export function AdminInboxTab({
       onDeleted(item.id);
       setConfirmDeleteId(null);
       if (selectedId === item.id) setSelectedId(null);
+      onLogActivity?.('delete', 'inquiry', item.referenceCode, `Deleted inquiry ${item.referenceCode}`);
       onNotify(`Deleted inquiry ${item.referenceCode}.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to delete inquiry.');
@@ -269,10 +323,27 @@ export function AdminInboxTab({
     }
   };
 
+  const handleExportCsv = () => {
+    const csv = buildInquiriesCsv(visible);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `zenthionix-inquiries-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    onLogActivity?.('export', 'inbox', kindFilter, `Exported ${visible.length} inbox record(s) to CSV`);
+    onNotify(`Exported ${visible.length} record(s) to CSV.`);
+  };
+
   const kindCounts = {
     all: inquiries.length,
     service: inquiries.filter((i) => getInquiryKind(i) === 'service').length,
     shop_order: inquiries.filter((i) => getInquiryKind(i) === 'shop_order').length,
+    return_request: inquiries.filter((i) => getInquiryKind(i) === 'return_request').length,
+    bug_report: inquiries.filter((i) => getInquiryKind(i) === 'bug_report').length,
     shop_review: inquiries.filter((i) => getInquiryKind(i) === 'shop_review').length,
     app_review: inquiries.filter((i) => getInquiryKind(i) === 'app_review').length,
     app_request: inquiries.filter((i) => getInquiryKind(i) === 'app_request').length,
@@ -301,7 +372,9 @@ export function AdminInboxTab({
                 ['all', 'All'],
                 ['service', 'Services'],
                 ['app_request', 'App Requests'],
+                ['bug_report', 'Bug Reports'],
                 ['shop_order', 'Shop Orders'],
+                ['return_request', 'Returns / Warranty'],
                 ['shop_review', 'Shop Reviews'],
                 ['app_review', 'App Reviews'],
               ] as const
@@ -361,15 +434,26 @@ export function AdminInboxTab({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void onRefresh()}
-          disabled={loading}
-          className="self-start inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 transition-colors hover:border-cyan-500/50 hover:text-slate-950 disabled:opacity-60 sm:self-auto cursor-pointer dark:border-slate-400/18 dark:bg-[#0d1225] dark:text-slate-300 dark:hover:border-cyan-400/40 dark:hover:text-white"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
-          <span>Refresh</span>
-        </button>
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          <button
+            type="button"
+            disabled={visible.length === 0}
+            onClick={handleExportCsv}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 transition-colors hover:border-cyan-500/50 hover:text-slate-950 disabled:opacity-50 cursor-pointer dark:border-slate-400/18 dark:bg-[#0d1225] dark:text-slate-300 dark:hover:border-cyan-400/40 dark:hover:text-white"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Export CSV</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void onRefresh()}
+            disabled={loading}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 transition-colors hover:border-cyan-500/50 hover:text-slate-950 disabled:opacity-60 cursor-pointer dark:border-slate-400/18 dark:bg-[#0d1225] dark:text-slate-300 dark:hover:border-cyan-400/40 dark:hover:text-white"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+            <span>Refresh</span>
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -455,6 +539,17 @@ export function AdminInboxTab({
                         <span className="text-cyan-700 font-medium dark:text-cyan-300">Shop Order</span>
                       </>
                     )}
+                    {getInquiryKind(item) === 'return_request' && (
+                      <>
+                        <span aria-hidden="true" className="text-slate-400 dark:text-slate-600">
+                          ·
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-amber-700 font-medium dark:text-amber-300">
+                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                          Return / Warranty
+                        </span>
+                      </>
+                    )}
                     {getInquiryKind(item) === 'app_request' && (
                       <>
                         <span aria-hidden="true" className="text-slate-400 dark:text-slate-600">
@@ -463,6 +558,17 @@ export function AdminInboxTab({
                         <span className="inline-flex items-center gap-1 text-emerald-700 font-medium dark:text-emerald-300">
                           <Sparkles className="h-3 w-3" aria-hidden="true" />
                           App Request
+                        </span>
+                      </>
+                    )}
+                    {getInquiryKind(item) === 'bug_report' && (
+                      <>
+                        <span aria-hidden="true" className="text-slate-400 dark:text-slate-600">
+                          ·
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-orange-700 font-medium dark:text-orange-300">
+                          <Bug className="h-3 w-3" aria-hidden="true" />
+                          Bug Report
                         </span>
                       </>
                     )}
@@ -519,9 +625,19 @@ export function AdminInboxTab({
                         · Shop Order
                       </span>
                     )}
+                    {getInquiryKind(selected) === 'return_request' && (
+                      <span className="ml-2 text-amber-700 dark:text-amber-300">
+                        · Return / Warranty Request
+                      </span>
+                    )}
                     {getInquiryKind(selected) === 'app_request' && (
                       <span className="ml-2 text-emerald-700 dark:text-emerald-300">
                         · App Request
+                      </span>
+                    )}
+                    {getInquiryKind(selected) === 'bug_report' && (
+                      <span className="ml-2 text-orange-700 dark:text-orange-300">
+                        · Bug / Beta Report
                       </span>
                     )}
                     {getInquiryKind(selected) === 'shop_review' && (
@@ -600,9 +716,13 @@ export function AdminInboxTab({
                         ? 'Shop Product'
                         : getInquiryKind(selected) === 'shop_order'
                           ? 'Delivery Location & Order Summary'
-                          : getInquiryKind(selected) === 'app_request'
-                            ? 'Requested Category / Focus'
-                            : 'Target Website / App'}
+                          : getInquiryKind(selected) === 'return_request'
+                            ? 'Linked Order & Product'
+                            : getInquiryKind(selected) === 'app_request'
+                              ? 'Requested Category / Focus'
+                              : getInquiryKind(selected) === 'bug_report'
+                                ? 'App Build / Device Details'
+                                : 'Target Website / App'}
                   </p>
                   <p className="mt-1 break-all text-xs text-slate-700 dark:text-slate-200">
                     {selected.targetScope || 'Not specified'}
@@ -700,42 +820,90 @@ export function AdminInboxTab({
                 </div>
               )}
 
-              {/* Public Order Tracking Note (only shown to customer when they check order status by ref code — zero PII exposed) */}
+              {/* Payment & Delivery Verification + Public Order Tracking Note */}
               {getInquiryKind(selected) === 'shop_order' && (
-                <div className="mt-5 rounded-xl border border-cyan-500/25 bg-cyan-50/60 p-4 dark:border-cyan-400/20 dark:bg-cyan-400/6">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    <Truck className="h-4 w-4 text-cyan-700 dark:text-cyan-300" aria-hidden="true" />
-                    <label htmlFor="inbox-tracking-note">
-                      Public Order Tracking Note (shown on Track Order for {selected.referenceCode})
-                    </label>
-                  </div>
-                  <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
-                    Customer name, phone, and address remain strictly private. Only delivery stage and this note appear when tracked.
-                  </p>
-                  <div className="mt-2.5 flex flex-col gap-2 sm:flex-row sm:items-center">
-                    <input
-                      id="inbox-tracking-note"
-                      type="text"
-                      maxLength={240}
-                      value={currentTrackingNote}
-                      onChange={(e) =>
-                        setTrackingNoteDrafts((prev) => ({
-                          ...prev,
-                          [selected.id]: e.target.value,
-                        }))
-                      }
-                      placeholder="e.g., Dispatched via Steadfast Courier · Parcel #STF-88412"
-                      className="min-h-[38px] flex-1 rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-400/20 dark:bg-[#090d1c] dark:text-slate-100"
-                    />
-                    <button
-                      type="button"
-                      disabled={savingId === selected.id}
-                      onClick={() => void handleSaveTrackingNote(selected)}
-                      className="inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-cyan-600 px-3.5 text-xs font-semibold text-white hover:bg-cyan-700 disabled:opacity-60 cursor-pointer dark:bg-cyan-400 dark:text-[#070913]"
-                    >
-                      <Save className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Update Tracking</span>
-                    </button>
+                <div className="mt-5 space-y-4">
+                  {(selected.paymentMethod || selected.deliveryZone) && (
+                    <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:flex-row sm:items-center sm:justify-between dark:border-slate-400/14 dark:bg-[#090d1c]">
+                      <div className="space-y-1 text-xs">
+                        <p className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                          <Wallet className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+                          <span>
+                            Payment:{' '}
+                            {selected.paymentMethod === 'cod'
+                              ? 'Cash on Delivery (COD)'
+                              : (selected.paymentMethod || 'cod').toUpperCase()}
+                          </span>
+                          {selected.deliveryZone && (
+                            <span className="font-normal text-slate-500 dark:text-slate-400">
+                              · {selected.deliveryZone === 'outside_dhaka' ? 'Outside Dhaka' : 'Inside Dhaka'} (
+                              ৳{selected.deliveryFee ?? 0})
+                            </span>
+                          )}
+                        </p>
+                        {(selected.paymentSenderNumber || selected.paymentTrxId) && (
+                          <p className="font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                            Sender: {selected.paymentSenderNumber || '—'} · TrxID:{' '}
+                            <span className="font-semibold text-slate-900 dark:text-white">
+                              {selected.paymentTrxId || '—'}
+                            </span>
+                          </p>
+                        )}
+                      </div>
+
+                      {selected.paymentMethod && selected.paymentMethod !== 'cod' && (
+                        <button
+                          type="button"
+                          disabled={savingId === selected.id}
+                          onClick={() => void handleTogglePaymentVerified(selected)}
+                          className={`inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer ${
+                            selected.paymentVerified
+                              ? 'bg-emerald-600 text-white hover:bg-emerald-700 dark:bg-emerald-500 dark:text-[#04120c]'
+                              : 'border border-amber-400/60 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-400/40 dark:bg-amber-500/12 dark:text-amber-200'
+                          }`}
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>{selected.paymentVerified ? 'Payment Verified' : 'Verify Payment TrxID'}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="rounded-xl border border-cyan-500/25 bg-cyan-50/60 p-4 dark:border-cyan-400/20 dark:bg-cyan-400/6">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      <Truck className="h-4 w-4 text-cyan-700 dark:text-cyan-300" aria-hidden="true" />
+                      <label htmlFor="inbox-tracking-note">
+                        Public Order Tracking Note (shown on Track Order for {selected.referenceCode})
+                      </label>
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
+                      Customer name, phone, and address remain strictly private. Only delivery stage and this note appear when tracked.
+                    </p>
+                    <div className="mt-2.5 flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <input
+                        id="inbox-tracking-note"
+                        type="text"
+                        maxLength={240}
+                        value={currentTrackingNote}
+                        onChange={(e) =>
+                          setTrackingNoteDrafts((prev) => ({
+                            ...prev,
+                            [selected.id]: e.target.value,
+                          }))
+                        }
+                        placeholder="e.g., Dispatched via Steadfast Courier · Parcel #STF-88412"
+                        className="min-h-[38px] flex-1 rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-400/20 dark:bg-[#090d1c] dark:text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingId === selected.id}
+                        onClick={() => void handleSaveTrackingNote(selected)}
+                        className="inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-cyan-600 px-3.5 text-xs font-semibold text-white hover:bg-cyan-700 disabled:opacity-60 cursor-pointer dark:bg-cyan-400 dark:text-[#070913]"
+                      >
+                        <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Update Tracking</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}

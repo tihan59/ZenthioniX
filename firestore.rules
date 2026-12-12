@@ -162,6 +162,7 @@ service cloud.firestore {
         'featured',
         'published',
         'hasCustomApk',
+        'permissions',
         'ownerId',
         'createdAt',
         'updatedAt'
@@ -196,6 +197,7 @@ service cloud.firestore {
       data.featured is bool &&
       data.published is bool &&
       data.hasCustomApk is bool &&
+      (!('permissions' in data) || (data.permissions is list && data.permissions.size() <= 16 && (data.permissions.size() == 0 || (data.permissions[0] is string && data.permissions[0].size() <= 64)))) &&
       data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
@@ -582,6 +584,13 @@ service cloud.firestore {
         'adminNote',
         'trackingNote',
         'couponCode',
+        'customerUid',
+        'paymentMethod',
+        'paymentSenderNumber',
+        'paymentTrxId',
+        'paymentVerified',
+        'deliveryZone',
+        'deliveryFee',
         'isPublic',
         'createdAt',
         'updatedAt'
@@ -589,7 +598,7 @@ service cloud.firestore {
       data.referenceCode is string && data.referenceCode.size() >= 3 && data.referenceCode.size() <= 24 &&
         data.referenceCode.matches('^[a-zA-Z0-9_-]+$') &&
       data.kind is string && data.kind.size() <= 16 &&
-        data.kind in ['service', 'app_review', 'shop_order', 'shop_review', 'app_request'] &&
+        data.kind in ['service', 'app_review', 'shop_order', 'shop_review', 'app_request', 'bug_report', 'return_request'] &&
       data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
       data.contactMethod is string && data.contactMethod.size() <= 16 && data.contactMethod in ['whatsapp', 'email', 'facebook', 'none'] &&
       data.contactValue is string && data.contactValue.size() <= 160 &&
@@ -609,6 +618,13 @@ service cloud.firestore {
       data.adminNote is string && data.adminNote.size() <= 1000 &&
       (!('trackingNote' in data) || (data.trackingNote is string && data.trackingNote.size() <= 240)) &&
       (!('couponCode' in data) || (data.couponCode is string && data.couponCode.size() <= 24)) &&
+      (!('customerUid' in data) || (data.customerUid is string && data.customerUid.size() <= 128 && (data.customerUid == '' || data.customerUid.matches('^[a-zA-Z0-9_-]+$')))) &&
+      (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod in ['cod', 'bkash', 'nagad', 'rocket'])) &&
+      (!('paymentSenderNumber' in data) || (data.paymentSenderNumber is string && data.paymentSenderNumber.size() <= 32)) &&
+      (!('paymentTrxId' in data) || (data.paymentTrxId is string && data.paymentTrxId.size() <= 48)) &&
+      (!('paymentVerified' in data) || data.paymentVerified is bool) &&
+      (!('deliveryZone' in data) || (data.deliveryZone is string && data.deliveryZone in ['inside_dhaka', 'outside_dhaka'])) &&
+      (!('deliveryFee' in data) || (data.deliveryFee is number && data.deliveryFee >= 0 && data.deliveryFee <= 100000)) &&
       data.isPublic is bool &&
       (data.isPublic == false || data.kind in ['app_review', 'shop_review']) &&
       data.createdAt is timestamp &&
@@ -690,6 +706,36 @@ service cloud.firestore {
         s.sortOrder is number && s.sortOrder >= 0 && s.sortOrder <= 1000;
     }
 
+    function isValidShopPaymentSettings(p) {
+      return p is map &&
+        p.keys().hasAll(['bkashNumber', 'nagadNumber', 'rocketNumber', 'instructions', 'codEnabled']) &&
+        p.keys().hasOnly(['bkashNumber', 'nagadNumber', 'rocketNumber', 'instructions', 'codEnabled']) &&
+        p.bkashNumber is string && p.bkashNumber.size() <= 32 &&
+        p.nagadNumber is string && p.nagadNumber.size() <= 32 &&
+        p.rocketNumber is string && p.rocketNumber.size() <= 32 &&
+        p.instructions is string && p.instructions.size() <= 280 &&
+        p.codEnabled is bool;
+    }
+
+    function isValidShopDeliverySettings(d) {
+      return d is map &&
+        d.keys().hasAll(['dhakaFee', 'outsideDhakaFee', 'freeDeliveryThreshold']) &&
+        d.keys().hasOnly(['dhakaFee', 'outsideDhakaFee', 'freeDeliveryThreshold']) &&
+        d.dhakaFee is number && d.dhakaFee >= 0 && d.dhakaFee <= 100000 &&
+        d.outsideDhakaFee is number && d.outsideDhakaFee >= 0 && d.outsideDhakaFee <= 100000 &&
+        d.freeDeliveryThreshold is number && d.freeDeliveryThreshold >= 0 && d.freeDeliveryThreshold <= 10000000;
+    }
+
+    function isValidShopFlashSale(f) {
+      return f is map &&
+        f.keys().hasAll(['enabled', 'title', 'endsAt', 'ctaText']) &&
+        f.keys().hasOnly(['enabled', 'title', 'endsAt', 'ctaText']) &&
+        f.enabled is bool &&
+        f.title is string && f.title.size() <= 90 &&
+        f.endsAt is string && f.endsAt.size() <= 40 &&
+        f.ctaText is string && f.ctaText.size() <= 32;
+    }
+
     function isValidShopConfig(data) {
       return data.keys().hasAll([
         'isLocked',
@@ -706,6 +752,9 @@ service cloud.firestore {
         'lockSubtitle',
         'sectors',
         'initialized',
+        'paymentSettings',
+        'deliverySettings',
+        'flashSale',
         'ownerId',
         'updatedAt'
       ]) &&
@@ -715,6 +764,9 @@ service cloud.firestore {
       data.sectors is list && data.sectors.size() <= 16 &&
         (data.sectors.size() == 0 || isValidShopSector(data.sectors[0])) &&
       data.initialized is bool &&
+      (!('paymentSettings' in data) || isValidShopPaymentSettings(data.paymentSettings)) &&
+      (!('deliverySettings' in data) || isValidShopDeliverySettings(data.deliverySettings)) &&
+      (!('flashSale' in data) || isValidShopFlashSale(data.flashSale)) &&
       data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
       data.updatedAt is timestamp;
     }
@@ -834,6 +886,8 @@ service cloud.firestore {
         'stageLabel',
         'itemSummary',
         'trackingNote',
+        'paymentLabel',
+        'ownerUid',
         'createdAt',
         'updatedAt'
       ]) &&
@@ -842,8 +896,43 @@ service cloud.firestore {
       data.stageLabel is string && data.stageLabel.size() >= 2 && data.stageLabel.size() <= 60 &&
       data.itemSummary is string && data.itemSummary.size() >= 2 && data.itemSummary.size() <= 200 &&
       data.trackingNote is string && data.trackingNote.size() <= 240 &&
+      (!('paymentLabel' in data) || (data.paymentLabel is string && data.paymentLabel.size() <= 60)) &&
+      (!('ownerUid' in data) || (data.ownerUid is string && data.ownerUid.size() <= 128 && (data.ownerUid == '' || data.ownerUid.matches('^[a-zA-Z0-9_-]+$')))) &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
+    }
+
+    function isValidWishlistMap(w) {
+      return w is map &&
+        w.keys().hasAll(['appIds', 'productIds']) &&
+        w.keys().hasOnly(['appIds', 'productIds']) &&
+        w.appIds is list && w.appIds.size() <= 100 &&
+          (w.appIds.size() == 0 || (w.appIds[0] is string && w.appIds[0].size() <= 128)) &&
+        w.productIds is list && w.productIds.size() <= 100 &&
+          (w.productIds.size() == 0 || (w.productIds[0] is string && w.productIds[0].size() <= 128));
+    }
+
+    function isValidUserProfile(data, userUid) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'wishlist', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'email', 'wishlist', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == userUid &&
+        data.displayName is string && data.displayName.size() <= 80 &&
+        data.email is string && data.email.size() <= 160 &&
+        isValidWishlistMap(data.wishlist) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminLog(data) {
+      return data.keys().hasAll(['action', 'targetType', 'targetId', 'summary', 'actorEmail', 'ownerId', 'createdAt']) &&
+        data.keys().hasOnly(['action', 'targetType', 'targetId', 'summary', 'actorEmail', 'ownerId', 'createdAt']) &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 48 &&
+        data.targetType is string && data.targetType.size() >= 1 && data.targetType.size() <= 32 &&
+        data.targetId is string && data.targetId.size() <= 128 &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 240 &&
+        data.actorEmail is string && data.actorEmail.size() <= 160 &&
+        data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+        data.createdAt is timestamp;
     }
 
     // Android App Release Catalog
@@ -889,6 +978,7 @@ service cloud.firestore {
           'featured',
           'published',
           'hasCustomApk',
+          'permissions',
           'updatedAt'
         ]);
 
@@ -1152,6 +1242,9 @@ service cloud.firestore {
           'lockSubtitle',
           'sectors',
           'initialized',
+          'paymentSettings',
+          'deliverySettings',
+          'flashSale',
           'ownerId',
           'updatedAt'
         ]);
@@ -1201,16 +1294,20 @@ service cloud.firestore {
       allow delete: if isVerifiedUser() && isValidId(productId) && isAdmin();
     }
 
-    // Private Admin Inbox (Customer service inquiries, shop orders, and pending reviews)
+    // Private Admin Inbox & Owner Customer Portal Orders/Inquiries
     match /inquiries/{inquiryId} {
-      allow get: if isVerifiedUser() && isValidId(inquiryId) && isAdmin();
-      allow list: if isVerifiedUser() && isAdmin();
+      allow get: if isVerifiedUser() && isValidId(inquiryId) &&
+        (isAdmin() || (resource != null && existing().customerUid == request.auth.uid));
+      allow list: if isVerifiedUser() &&
+        (isAdmin() || resource.data.customerUid == request.auth.uid);
 
       allow create: if isValidId(inquiryId) &&
         isValidInquiry(incoming()) &&
         incoming().status == 'new' &&
         incoming().adminNote == '' &&
         incoming().isPublic == false &&
+        (!('paymentVerified' in incoming()) || incoming().paymentVerified == false) &&
+        (!('customerUid' in incoming()) || incoming().customerUid == '' || (isVerifiedUser() && incoming().customerUid == request.auth.uid)) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
@@ -1233,15 +1330,33 @@ service cloud.firestore {
         incoming().message == existing().message &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        (incoming().isPublic == false || existing().kind in ['app_review', 'shop_review']) &&
-        isAdmin() &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'status',
-          'adminNote',
-          'trackingNote',
-          'isPublic',
-          'updatedAt'
-        ]);
+        (
+          (
+            (incoming().isPublic == false || existing().kind in ['app_review', 'shop_review']) &&
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'adminNote',
+              'trackingNote',
+              'paymentVerified',
+              'isPublic',
+              'updatedAt'
+            ])
+          ) || (
+            'customerUid' in resource.data &&
+            existing().customerUid == request.auth.uid &&
+            existing().kind == 'shop_order' &&
+            existing().status == 'new' &&
+            incoming().status == 'closed' &&
+            incoming().adminNote == existing().adminNote &&
+            incoming().isPublic == existing().isPublic &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'trackingNote',
+              'updatedAt'
+            ])
+          )
+        );
 
       allow delete: if isVerifiedUser() && isValidId(inquiryId) && isAdmin();
     }
@@ -1289,6 +1404,7 @@ service cloud.firestore {
         isValidOrderStatusDoc(incoming(), refCode) &&
         incoming().status == 'new' &&
         incoming().trackingNote == '' &&
+        (!('ownerUid' in incoming()) || incoming().ownerUid == '' || (isVerifiedUser() && incoming().ownerUid == request.auth.uid)) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
@@ -1298,13 +1414,29 @@ service cloud.firestore {
         incoming().referenceCode == existing().referenceCode &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        isAdmin() &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'status',
-          'stageLabel',
-          'trackingNote',
-          'updatedAt'
-        ]);
+        (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'stageLabel',
+              'trackingNote',
+              'paymentLabel',
+              'updatedAt'
+            ])
+          ) || (
+            'ownerUid' in resource.data &&
+            existing().ownerUid == request.auth.uid &&
+            existing().status == 'new' &&
+            incoming().status == 'closed' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'stageLabel',
+              'trackingNote',
+              'updatedAt'
+            ])
+          )
+        );
 
       allow delete: if isVerifiedUser() && isValidTrackingRef(refCode) && isAdmin();
     }
@@ -1379,6 +1511,50 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly(['total', 'byApp', 'updatedAt']);
 
       allow delete: if isVerifiedUser() && isValidDateId(dateKey) && isAdmin();
+    }
+
+    // Owner-Only Customer Profile & Cross-Device Wishlist
+    match /users/{userUid} {
+      allow get: if isVerifiedUser() && isValidId(userUid) && request.auth.uid == userUid;
+      allow list: if false;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(userUid) &&
+        request.auth.uid == userUid &&
+        isValidUserProfile(incoming(), userUid) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(userUid) &&
+        request.auth.uid == userUid &&
+        isValidUserProfile(incoming(), userUid) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'email',
+          'wishlist',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // Immutable Admin Activity Logs
+    match /adminLogs/{logId} {
+      allow get: if isVerifiedUser() && isValidId(logId) && isAdmin();
+      allow list: if isVerifiedUser() && isAdmin();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(logId) &&
+        isValidAdminLog(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isAdmin();
+
+      allow update, delete: if false;
     }
   }
 }

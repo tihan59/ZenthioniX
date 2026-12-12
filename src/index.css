@@ -242,3 +242,31 @@ html.dark progress.zx-rating-bar::-moz-progress-bar {
   background-color: #fbbf24;
 }
 
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+  .zx-print-invoice-root,
+  .zx-print-invoice-root * {
+    visibility: visible !important;
+  }
+  .zx-print-invoice-root {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    max-height: none !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    border: none !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+    padding: 24px !important;
+  }
+  .zx-no-print {
+    display: none !important;
+  }
+}
+
+

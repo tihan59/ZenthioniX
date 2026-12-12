@@ -2,6 +2,7 @@ import { type FormEvent, useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   Box,
+  Bug,
   Check,
   CheckCircle2,
   ChevronLeft,
@@ -12,20 +13,41 @@ import {
   History,
   Info,
   Loader2,
+  Lock,
   MessageSquare,
   Network,
   QrCode,
+  Scale,
   Send,
+  Share2,
+  Shield,
+  Smartphone,
   Star,
   X,
 } from 'lucide-react';
-import type { AppRelease, PublicAppReview, SemanticMatch, SiteLanguage } from '../types';
-import { fetchPublicAppReviews, fetchSimilarApps, submitAppFeedback } from '../lib/api';
+import type {
+  AppRelease,
+  CustomerUser,
+  PublicAppReview,
+  SemanticMatch,
+  SiteLanguage,
+} from '../types';
+import {
+  fetchPublicAppReviews,
+  fetchSimilarApps,
+  submitAppFeedback,
+  submitAppRequest,
+} from '../lib/api';
 import {
   fetchApprovedReviewsFromFirestore,
   submitInquiryToFirestore,
 } from '../lib/firebase';
-import { formatDownloads, formatReleaseDate } from '../utils/apkHelpers';
+import {
+  describeAndroidPermission,
+  formatDownloads,
+  formatReleaseDate,
+  sanitizeAppPermissions,
+} from '../utils/apkHelpers';
 import {
   FEEDBACK_MAX_CHARS,
   FEEDBACK_MAX_EMAIL,
@@ -40,7 +62,9 @@ interface AppDetailModalProps {
   app: AppRelease | null;
   canControl3D: boolean;
   isSaved?: boolean;
+  isComparing?: boolean;
   language?: SiteLanguage;
+  customerUser?: CustomerUser | null;
   onClose: () => void;
   onDownload: (app: AppRelease) => void;
   onPreviewIn3D: (app: AppRelease) => void;
@@ -48,6 +72,7 @@ interface AppDetailModalProps {
   onOpenInstallGuide: () => void;
   onOpenVersionHistory?: (app: AppRelease) => void;
   onToggleSave?: (app: AppRelease) => void;
+  onToggleCompare?: (app: AppRelease) => void;
   onNotify?: (message: string) => void;
 }
 
@@ -55,7 +80,9 @@ export function AppDetailModal({
   app,
   canControl3D,
   isSaved = false,
+  isComparing = false,
   language = 'en',
+  customerUser = null,
   onClose,
   onDownload,
   onPreviewIn3D,
@@ -63,10 +90,12 @@ export function AppDetailModal({
   onOpenInstallGuide,
   onOpenVersionHistory,
   onToggleSave,
+  onToggleCompare,
   onNotify,
 }: AppDetailModalProps) {
   const [copiedHash, setCopiedHash] = useState(false);
   const [copiedApkLink, setCopiedApkLink] = useState(false);
+  const [copiedShareLink, setCopiedShareLink] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [similar, setSimilar] = useState<SemanticMatch[] | null>(null);
   const [similarLoading, setSimilarLoading] = useState(false);
@@ -83,7 +112,11 @@ export function AppDetailModal({
   }>({ totalCount: 0, ratedCount: 0, averageRating: null });
   const [reviewsLoading, setReviewsLoading] = useState(false);
 
-  // Comment / review form state
+  // Comment / review + bug report mode state
+  const [feedbackMode, setFeedbackMode] = useState<'review' | 'bug'>('review');
+  const [reportScope, setReportScope] = useState<'bug' | 'beta'>('bug');
+  const [deviceModel, setDeviceModel] = useState('');
+  const [androidVersion, setAndroidVersion] = useState('');
   const [reviewerName, setReviewerName] = useState('');
   const [reviewerEmail, setReviewerEmail] = useState('');
   const [rating, setRating] = useState<number>(0);
@@ -99,9 +132,14 @@ export function AppDetailModal({
     setSimilar(null);
     setSimilarError(null);
     setCopiedHash(false);
+    setCopiedShareLink(false);
     setLightboxIdx(null);
-    setReviewerName('');
-    setReviewerEmail('');
+    setFeedbackMode('review');
+    setReportScope('bug');
+    setDeviceModel('');
+    setAndroidVersion('');
+    setReviewerName(customerUser?.displayName || '');
+    setReviewerEmail(customerUser?.email || '');
     setRating(0);
     setComment('');
     setHoneypot('');
@@ -171,7 +209,8 @@ export function AppDetailModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [app, lightboxIdx, safeScreenshots.length, onClose]);
 
-  const t = getUiText(language).catalog;
+  const allUi = getUiText(language);
+  const t = allUi.catalog;
 
   const apkTargetUrl = app
     ? app.externalApkUrl?.trim()
@@ -227,6 +266,19 @@ export function AppDetailModal({
     }
   };
 
+  const handleCopyShareLink = async () => {
+    if (!app || typeof window === 'undefined') return;
+    const url = `${window.location.origin}/?app=${encodeURIComponent(app.id)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedShareLink(true);
+      window.setTimeout(() => setCopiedShareLink(false), 2000);
+      onNotify?.(t.shareLinkCopied);
+    } catch {
+      onNotify?.(url);
+    }
+  };
+
   const handleFindSimilar = async () => {
     setSimilarLoading(true);
     setSimilarError(null);
@@ -242,6 +294,95 @@ export function AppDetailModal({
 
   const handleSubmitFeedback = async (e: FormEvent) => {
     e.preventDefault();
+    if (feedbackMode === 'bug') {
+      const desc = comment.trim();
+      if (desc.length < 6) {
+        setFeedbackError('Please describe the bug or beta tester request (at least 6 characters).');
+        return;
+      }
+      setFeedbackSubmitting(true);
+      setFeedbackError(null);
+      try {
+        if (honeypot.trim()) {
+          setFeedbackReceipt('BG-OK');
+          setComment('');
+          onNotify?.('Report received — thank you!');
+          return;
+        }
+        const scopeLabel =
+          reportScope === 'beta' ? 'Beta Tester Program' : 'Bug Report';
+        const deviceInfo = [deviceModel.trim(), androidVersion.trim()].filter(Boolean).join(' · ');
+        let refCode = '';
+        let docId = '';
+        let hadServerPersist = false;
+        try {
+          const res = await submitAppRequest({
+            kind: 'bug_report',
+            name: reviewerName.trim() || 'Tester',
+            contactMethod: reviewerEmail.trim() ? 'email' : 'none',
+            contactValue: reviewerEmail.trim() || '',
+            appTitle: app.name,
+            platformFocus: deviceInfo ? `${scopeLabel} (${deviceInfo})` : scopeLabel,
+            appId: app.id,
+            appVersion: app.version,
+            deviceModel: deviceModel.trim() || undefined,
+            androidVersion: androidVersion.trim() || undefined,
+            urgency: 'standard',
+            description: desc,
+            companyWebsite: honeypot || undefined,
+          });
+          refCode = res.referenceCode;
+          docId = res.id || `bug-${Date.now()}`;
+          hadServerPersist = Boolean(refCode);
+        } catch {
+          docId = `bug-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+          refCode = `BG-${Math.floor(1000 + Math.random() * 9000)}`;
+        }
+
+        const firestorePromise = submitInquiryToFirestore({
+          id: docId,
+          referenceCode: refCode,
+          kind: 'bug_report',
+          name: reviewerName.trim() || 'Tester',
+          contactMethod: reviewerEmail.trim() ? 'email' : 'none',
+          contactValue: reviewerEmail.trim() || '',
+          serviceId: `bug:${app.id}`,
+          serviceTitle: `${scopeLabel}: ${app.name}`,
+          targetScope: deviceInfo ? `${app.version} · ${deviceInfo}` : `${app.version} · ${scopeLabel}`,
+          appId: app.id,
+          appName: app.name,
+          appVersion: app.version,
+          urgency: 'standard',
+          message: desc,
+          customerUid: customerUser?.uid,
+        });
+
+        if (hadServerPersist) {
+          await Promise.race([
+            firestorePromise.catch(() => undefined),
+            new Promise<void>((resolve) => {
+              setTimeout(resolve, 3500);
+            }),
+          ]);
+        } else {
+          await firestorePromise;
+        }
+
+        setFeedbackReceipt(refCode);
+        setComment('');
+        setDeviceModel('');
+        setAndroidVersion('');
+        onNotify?.(`Bug/Beta report logged (${refCode})`);
+      } catch (err) {
+        setFeedbackError(
+          err instanceof Error ? err.message : 'Unable to submit report. Please try again.',
+        );
+      } finally {
+        setFeedbackSubmitting(false);
+      }
+      return;
+    }
+
     const check = validateAppFeedback({
       comment,
       name: reviewerName,
@@ -302,6 +443,7 @@ export function AppDetailModal({
         rating: check.value.rating,
         urgency: 'standard',
         message: check.value.comment,
+        customerUid: customerUser?.uid,
       });
 
       if (hadServerPersist) {
@@ -330,6 +472,8 @@ export function AppDetailModal({
       setFeedbackSubmitting(false);
     }
   };
+
+  const declaredPermissions = sanitizeAppPermissions(app.permissions ?? []);
 
   const remainingChars = FEEDBACK_MAX_CHARS - comment.length;
 
@@ -444,6 +588,40 @@ export function AppDetailModal({
               <span>{isSaved ? 'Saved' : 'Save'}</span>
             </button>
           )}
+          {onToggleCompare && (
+            <button
+              type="button"
+              data-testid="app-detail-compare-btn"
+              onClick={() => onToggleCompare(app)}
+              aria-pressed={isComparing}
+              className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border px-3.5 py-2.5 text-xs font-semibold transition-colors cursor-pointer ${
+                isComparing
+                  ? 'border-cyan-500/60 bg-cyan-50 text-cyan-800 dark:border-cyan-400/50 dark:bg-cyan-400/14 dark:text-cyan-200'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-cyan-400 hover:text-cyan-700 dark:border-slate-400/20 dark:bg-[#131932] dark:text-slate-200 dark:hover:text-cyan-300'
+              }`}
+            >
+              <Scale className="h-4 w-4" aria-hidden="true" />
+              <span>{isComparing ? t.compareAdded : t.compareAdd}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="app-detail-share-link"
+            onClick={() => void handleCopyShareLink()}
+            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs font-semibold text-slate-700 transition-colors hover:border-cyan-500/45 hover:text-cyan-800 cursor-pointer dark:border-slate-400/20 dark:bg-[#131932] dark:text-slate-200 dark:hover:text-cyan-300"
+          >
+            {copiedShareLink ? (
+              <>
+                <Check className="h-4 w-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                <span>{t.shareLinkCopied}</span>
+              </>
+            ) : (
+              <>
+                <Share2 className="h-4 w-4" aria-hidden="true" />
+                <span>{t.shareAppLink}</span>
+              </>
+            )}
+          </button>
           {canControl3D && (
             <button
               type="button"
@@ -647,7 +825,54 @@ export function AppDetailModal({
           </p>
         </div>
 
-        {/* Comments & Reviews -> delivered directly to Admin Inbox */}
+        {/* App Permissions Breakdown */}
+        <div
+          data-testid="app-permissions-breakdown"
+          className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-400/12"
+        >
+          <div className="flex items-center gap-2">
+            <Shield className="h-4 w-4 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {allUi.permissions.title}
+            </h3>
+          </div>
+          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+            {allUi.permissions.subtitle}
+          </p>
+
+          {declaredPermissions.length === 0 ? (
+            <p className="mt-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 dark:border-slate-400/12 dark:bg-[#090d1c] dark:text-slate-300">
+              {allUi.permissions.empty}
+            </p>
+          ) : (
+            <ul className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {declaredPermissions.map((perm) => {
+                const info = describeAndroidPermission(perm, language);
+                return (
+                  <li
+                    key={info.key}
+                    className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-400/12 dark:bg-[#090d1c]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        <Lock className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+                        {info.label}
+                      </span>
+                      <span className="font-mono text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        {info.tier}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                      {info.reason}
+                    </p>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+
+        {/* Comments, Reviews & Bug Report / Beta -> delivered directly to Admin Inbox */}
         <section
           aria-labelledby="app-feedback-heading"
           className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-400/12"
@@ -794,41 +1019,128 @@ export function AppDetailModal({
                 />
               </div>
 
-              {/* Optional star rating */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Rating (optional)
-                </span>
-                <div className="flex items-center gap-1" role="group" aria-label="App star rating">
-                  {[1, 2, 3, 4, 5].map((star) => {
-                    const active = star <= rating;
-                    return (
-                      <button
-                        key={star}
-                        type="button"
-                        aria-label={`Rate ${star} ${star === 1 ? 'star' : 'stars'}`}
-                        aria-pressed={rating === star}
-                        onClick={() => setRating((prev) => (prev === star ? 0 : star))}
-                        className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-amber-500 cursor-pointer dark:text-slate-500 dark:hover:bg-slate-400/10 dark:hover:text-amber-300"
-                      >
-                        <Star
-                          className={`h-4 w-4 ${
-                            active
-                              ? 'fill-amber-400 text-amber-400'
-                              : 'text-slate-400 dark:text-slate-500'
-                          }`}
-                          aria-hidden="true"
-                        />
-                      </button>
-                    );
-                  })}
-                  {rating > 0 && (
-                    <span className="ml-1.5 font-mono text-xs tabular-nums text-amber-600 dark:text-amber-300">
-                      {rating}/5
-                    </span>
-                  )}
-                </div>
+              {/* Mode switch: Review vs Bug Report / Beta */}
+              <div className="flex flex-wrap items-center gap-2 pb-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFeedbackMode('review');
+                    setFeedbackError(null);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                    feedbackMode === 'review'
+                      ? 'bg-cyan-600 text-white dark:bg-cyan-400 dark:text-[#070913]'
+                      : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-400/20 dark:bg-[#131932] dark:text-slate-300'
+                  }`}
+                >
+                  <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Review / Comment</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="app-bug-report-tab"
+                  onClick={() => {
+                    setFeedbackMode('bug');
+                    setFeedbackError(null);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                    feedbackMode === 'bug'
+                      ? 'bg-orange-600 text-white dark:bg-orange-400 dark:text-[#070913]'
+                      : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-400/20 dark:bg-[#131932] dark:text-slate-300'
+                  }`}
+                >
+                  <Bug className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{allUi.bugReport.tabLabel}</span>
+                </button>
               </div>
+
+              {feedbackMode === 'review' ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Rating (optional)
+                  </span>
+                  <div className="flex items-center gap-1" role="group" aria-label="App star rating">
+                    {[1, 2, 3, 4, 5].map((star) => {
+                      const active = star <= rating;
+                      return (
+                        <button
+                          key={star}
+                          type="button"
+                          aria-label={`Rate ${star} ${star === 1 ? 'star' : 'stars'}`}
+                          aria-pressed={rating === star}
+                          onClick={() => setRating((prev) => (prev === star ? 0 : star))}
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-amber-500 cursor-pointer dark:text-slate-500 dark:hover:bg-slate-400/10 dark:hover:text-amber-300"
+                        >
+                          <Star
+                            className={`h-4 w-4 ${
+                              active
+                                ? 'fill-amber-400 text-amber-400'
+                                : 'text-slate-400 dark:text-slate-500'
+                            }`}
+                            aria-hidden="true"
+                          />
+                        </button>
+                      );
+                    })}
+                    {rating > 0 && (
+                      <span className="ml-1.5 font-mono text-xs tabular-nums text-amber-600 dark:text-amber-300">
+                        {rating}/5
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3 rounded-xl border border-orange-300/60 bg-orange-50/60 p-3.5 dark:border-orange-400/25 dark:bg-orange-950/15">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setReportScope('bug')}
+                      className={`rounded-md px-2.5 py-1 text-xs font-semibold cursor-pointer ${
+                        reportScope === 'bug'
+                          ? 'bg-orange-600 text-white'
+                          : 'bg-white text-slate-700 border border-slate-200 dark:bg-[#131932] dark:text-slate-300 dark:border-slate-400/20'
+                      }`}
+                    >
+                      {allUi.bugReport.bugOption}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReportScope('beta')}
+                      className={`rounded-md px-2.5 py-1 text-xs font-semibold cursor-pointer ${
+                        reportScope === 'beta'
+                          ? 'bg-cyan-600 text-white'
+                          : 'bg-white text-slate-700 border border-slate-200 dark:bg-[#131932] dark:text-slate-300 dark:border-slate-400/20'
+                      }`}
+                    >
+                      {allUi.bugReport.betaOption}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="relative">
+                      <Smartphone
+                        className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="text"
+                        maxLength={60}
+                        value={deviceModel}
+                        onChange={(e) => setDeviceModel(e.target.value)}
+                        placeholder={allUi.bugReport.devicePlaceholder}
+                        className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-400/20 dark:bg-[#090d1c] dark:text-slate-100"
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      maxLength={32}
+                      value={androidVersion}
+                      onChange={(e) => setAndroidVersion(e.target.value)}
+                      placeholder={allUi.bugReport.androidPlaceholder}
+                      className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none dark:border-slate-400/20 dark:bg-[#090d1c] dark:text-slate-100"
+                    />
+                  </div>
+                </div>
+              )}
 
               {/* Optional Name & Email */}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -912,14 +1224,24 @@ export function AppDetailModal({
                 <button
                   type="submit"
                   disabled={feedbackSubmitting}
-                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-cyan-600 px-5 py-2 text-xs font-semibold text-white transition-colors hover:bg-cyan-700 disabled:opacity-60 whitespace-nowrap cursor-pointer dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300"
+                  className={`inline-flex min-h-[40px] items-center gap-2 rounded-lg px-5 py-2 text-xs font-semibold text-white transition-colors disabled:opacity-60 whitespace-nowrap cursor-pointer ${
+                    feedbackMode === 'bug'
+                      ? 'bg-orange-600 hover:bg-orange-700 dark:bg-orange-400 dark:text-[#070913] dark:hover:bg-orange-300'
+                      : 'bg-cyan-600 hover:bg-cyan-700 dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300'
+                  }`}
                 >
                   {feedbackSubmitting ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                   ) : (
                     <Send className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
-                  <span>{feedbackSubmitting ? 'Submitting…' : 'Submit'}</span>
+                  <span>
+                    {feedbackSubmitting
+                      ? 'Submitting…'
+                      : feedbackMode === 'bug'
+                        ? allUi.bugReport.submit
+                        : 'Submit'}
+                  </span>
                 </button>
               </div>
             </form>

@@ -1,4 +1,5 @@
 import type {
+  AdminActivityLog,
   AppRelease,
   AppVersionEntry,
   AuthStatus,
@@ -355,7 +356,13 @@ export async function fetchAdminInquiries(
 
 export async function updateAdminInquiry(
   id: string,
-  patch: { status?: InquiryStatus; adminNote?: string; trackingNote?: string; isPublic?: boolean },
+  patch: {
+    status?: InquiryStatus;
+    adminNote?: string;
+    trackingNote?: string;
+    paymentVerified?: boolean;
+    isPublic?: boolean;
+  },
   token: string,
 ): Promise<ServiceInquiry> {
   const resp = await fetch(`/api/admin/inquiries/${encodeURIComponent(id)}`, {
@@ -371,11 +378,16 @@ export async function updateAdminInquiry(
 }
 
 export async function submitAppRequest(payload: {
+  kind?: 'app_request' | 'bug_report';
   name: string;
   contactMethod: InquiryContactMethod;
   contactValue: string;
   appTitle: string;
   platformFocus: string;
+  appId?: string;
+  appVersion?: string;
+  deviceModel?: string;
+  androidVersion?: string;
   urgency: InquiryUrgency;
   description: string;
   companyWebsite?: string;
@@ -637,6 +649,11 @@ export async function submitShopOrderInquiry(payload: {
   priceText?: string;
   variantNote?: string;
   couponCode?: string;
+  deliveryZone?: 'inside_dhaka' | 'outside_dhaka';
+  paymentMethod?: 'cod' | 'bkash' | 'nagad' | 'rocket';
+  paymentSenderNumber?: string;
+  paymentTrxId?: string;
+  customerUid?: string;
   items?: ShopCartItem[];
   message?: string;
   companyWebsite?: string;
@@ -659,6 +676,43 @@ export async function trackShopOrder(refCode: string): Promise<OrderTrackingStat
   const resp = await fetch(`/api/shop/orders/track/${encodeURIComponent(refCode.trim())}`);
   const data = await parseJsonResponse<{ tracking: OrderTrackingStatus }>(resp);
   return data.tracking;
+}
+
+export async function cancelShopOrder(
+  refCode: string,
+  reason?: string,
+): Promise<{ ok: boolean; tracking: OrderTrackingStatus; inquiry: ServiceInquiry }> {
+  const resp = await fetch(`/api/shop/orders/${encodeURIComponent(refCode.trim())}/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...(reason?.trim() ? { reason: reason.trim() } : {}) }),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function submitOrderReturnRequest(
+  refCode: string,
+  payload: {
+    requestType?: 'return' | 'warranty' | 'exchange';
+    reason: string;
+    name?: string;
+    contactMethod?: InquiryContactMethod;
+    contactValue?: string;
+    customerUid?: string;
+  },
+): Promise<{
+  ok: boolean;
+  id?: string;
+  referenceCode: string;
+  inquiry?: ServiceInquiry;
+  message: string;
+}> {
+  const resp = await fetch(`/api/shop/orders/${encodeURIComponent(refCode.trim())}/return`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
 }
 
 export async function validateShopCoupon(
@@ -727,6 +781,35 @@ export async function fetchPublicShopReviews(): Promise<PublicAppReview[]> {
   return data.reviews;
 }
 
+export async function fetchAllPublicTestimonials(): Promise<PublicAppReview[]> {
+  const resp = await fetch('/api/reviews');
+  const data = await parseJsonResponse<{ reviews: PublicAppReview[] }>(resp);
+  return data.reviews;
+}
+
+export async function fetchAdminActivityLogs(token: string): Promise<AdminActivityLog[]> {
+  const resp = await fetch('/api/admin/activity-logs', {
+    headers: authHeaders(token),
+  });
+  const data = await parseJsonResponse<{ logs: AdminActivityLog[] }>(resp);
+  return data.logs;
+}
+
+export async function createAdminActivityLog(
+  payload: Omit<AdminActivityLog, 'id' | 'createdAt'>,
+  token: string,
+): Promise<{ log: AdminActivityLog; logs: AdminActivityLog[] }> {
+  const resp = await fetch('/api/admin/activity-logs', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
 export async function submitShopProductReview(
   productId: string,
   payload: {
@@ -752,4 +835,3 @@ export async function submitShopProductReview(
   });
   return parseJsonResponse(resp);
 }
-

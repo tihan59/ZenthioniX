@@ -3,8 +3,11 @@ import {
   ArrowRight,
   BookOpen,
   Check,
+  CheckSquare,
   Copy,
+  RotateCcw,
   ShieldAlert,
+  Square,
   X,
 } from 'lucide-react';
 import type { AccentColor, GuideLanguage, SafetyGuide, SafetyGuideCategory } from '../types';
@@ -56,7 +59,11 @@ const UI_COPY = {
     copied: 'কপি হয়েছে',
     copyShareLink: 'শেয়ার লিংক কপি',
     linkCopied: 'লিংক কপি হয়েছে',
+    copyChecklist: 'চেকলিস্ট কপি',
+    checklistCopied: 'চেকলিস্ট কপি হয়েছে',
     checklistHeading: 'ধাপে ধাপে করণীয়',
+    progressLabel: (done: number, total: number) => `${done}/${total} সম্পন্ন`,
+    resetChecklist: 'রিসেট',
     practicalTip: 'গুরুত্বপূর্ণ টিপস',
     needHelp: 'সরাসরি সাহায্য দরকার? সার্ভিস নিন',
     close: 'বন্ধ করুন',
@@ -81,7 +88,11 @@ const UI_COPY = {
     copied: 'Copied',
     copyShareLink: 'Copy Share Link',
     linkCopied: 'Link Copied',
+    copyChecklist: 'Copy Checklist',
+    checklistCopied: 'Checklist Copied',
     checklistHeading: 'Step-by-Step Checklist',
+    progressLabel: (done: number, total: number) => `${done}/${total} completed`,
+    resetChecklist: 'Reset',
     practicalTip: 'Practical Tip',
     needHelp: 'Need direct help? Request Service',
     close: 'Close',
@@ -95,6 +106,27 @@ const UI_COPY = {
     copiedToast: (title: string) => `Share link copied for "${title}".`,
   },
 } as const;
+
+const GUIDE_PROGRESS_STORAGE_KEY = 'zenthionix-guide-checklist-v1';
+
+function readGuideProgressMap(): Record<string, number[]> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(GUIDE_PROGRESS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, number[]> = {};
+    for (const [key, val] of Object.entries(parsed)) {
+      if (Array.isArray(val)) {
+        out[key] = val.filter((n): n is number => typeof n === 'number' && n >= 0 && n < 20);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
 
 export function SafetyGuidesSection({
   guides,
@@ -119,6 +151,36 @@ export function SafetyGuidesSection({
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [activeGuide, setActiveGuide] = useState<SafetyGuide | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedChecklistId, setCopiedChecklistId] = useState<string | null>(null);
+  const [progressByGuide, setProgressByGuide] = useState<Record<string, number[]>>(() =>
+    readGuideProgressMap(),
+  );
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(GUIDE_PROGRESS_STORAGE_KEY, JSON.stringify(progressByGuide));
+    } catch {
+      // ignore storage errors
+    }
+  }, [progressByGuide]);
+
+  const toggleGuideStep = (guideId: string, stepIndex: number) => {
+    setProgressByGuide((prev) => {
+      const current = prev[guideId] ?? [];
+      const next = current.includes(stepIndex)
+        ? current.filter((i) => i !== stepIndex)
+        : [...current, stepIndex];
+      return { ...prev, [guideId]: next };
+    });
+  };
+
+  const resetGuideProgress = (guideId: string) => {
+    setProgressByGuide((prev) => {
+      const copy = { ...prev };
+      delete copy[guideId];
+      return copy;
+    });
+  };
 
   useEffect(() => {
     if (!preferredLanguage) return;
@@ -191,6 +253,26 @@ export function SafetyGuidesSection({
       onNotify(t.copiedToast(guide.title));
     } catch {
       onNotify(`Share URL: ${shareUrl}`);
+    }
+  };
+
+  const handleCopyChecklist = async (guide: SafetyGuide) => {
+    const formatted = [
+      guide.title,
+      '',
+      ...guide.steps.map((s, idx) => `[ ] ${idx + 1}. ${s}`),
+      ...(guide.proTip ? ['', `Tip: ${guide.proTip}`] : []),
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(formatted);
+      setCopiedChecklistId(guide.id);
+      window.setTimeout(
+        () => setCopiedChecklistId((prev) => (prev === guide.id ? null : prev)),
+        2500,
+      );
+      onNotify(modalCopy.checklistCopied);
+    } catch {
+      onNotify(modalCopy.checklistCopied);
     }
   };
 
@@ -463,23 +545,107 @@ export function SafetyGuidesSection({
               </p>
 
               <div>
-                <h4 className="text-xs font-semibold tracking-wide text-slate-800 dark:text-slate-200">
-                  {modalCopy.checklistHeading}
-                </h4>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-xs font-semibold tracking-wide text-slate-800 dark:text-slate-200">
+                    {modalCopy.checklistHeading}
+                  </h4>
+                  {(() => {
+                    const checkedList = progressByGuide[activeGuide.id] ?? [];
+                    const completedCount = activeGuide.steps.filter((_, i) =>
+                      checkedList.includes(i),
+                    ).length;
+                    return (
+                      <div className="flex items-center gap-2.5 text-xs">
+                        <span
+                          data-testid="guide-checklist-progress"
+                          className="font-mono font-semibold tabular-nums text-cyan-700 dark:text-cyan-300"
+                        >
+                          {modalCopy.progressLabel(completedCount, activeGuide.steps.length)}
+                        </span>
+                        {completedCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => resetGuideProgress(activeGuide.id)}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-slate-900 cursor-pointer dark:text-slate-400 dark:hover:text-white"
+                          >
+                            <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                            <span>{modalCopy.resetChecklist}</span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+                {(() => {
+                  const checkedList = progressByGuide[activeGuide.id] ?? [];
+                  const completedCount = activeGuide.steps.filter((_, i) =>
+                    checkedList.includes(i),
+                  ).length;
+                  const pct =
+                    activeGuide.steps.length > 0
+                      ? Math.round((completedCount / activeGuide.steps.length) * 100)
+                      : 0;
+                  return (
+                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-[#151c36]">
+                      <div
+                        className={`h-full rounded-full bg-cyan-600 transition-all duration-200 dark:bg-cyan-400 ${
+                          pct === 0
+                            ? 'w-0'
+                            : pct <= 25
+                              ? 'w-1/4'
+                              : pct <= 50
+                                ? 'w-1/2'
+                                : pct <= 75
+                                  ? 'w-3/4'
+                                  : 'w-full'
+                        }`}
+                      />
+                    </div>
+                  );
+                })()}
                 <ol className="mt-3 space-y-2.5">
-                  {activeGuide.steps.map((step, idx) => (
-                    <li
-                      key={`${activeGuide.id}-step-${idx}`}
-                      className="flex items-start gap-3.5 rounded-xl border border-slate-200 bg-slate-50/75 p-3.5 dark:border-slate-400/12 dark:bg-[#090d1c]"
-                    >
-                      <span className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-cyan-500/30 bg-cyan-50 font-mono text-xs font-semibold tabular-nums text-cyan-700 dark:border-cyan-400/30 dark:bg-cyan-400/10 dark:text-cyan-300">
-                        {idx + 1}
-                      </span>
-                      <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-200">
-                        {step}
-                      </p>
-                    </li>
-                  ))}
+                  {activeGuide.steps.map((step, idx) => {
+                    const isChecked = (progressByGuide[activeGuide.id] ?? []).includes(idx);
+                    return (
+                      <li key={`${activeGuide.id}-step-${idx}`}>
+                        <button
+                          type="button"
+                          role="checkbox"
+                          aria-checked={isChecked}
+                          data-testid={`guide-step-${idx}`}
+                          onClick={() => toggleGuideStep(activeGuide.id, idx)}
+                          className={`flex w-full items-start gap-3 rounded-xl border p-3.5 text-left transition-colors cursor-pointer ${
+                            isChecked
+                              ? 'border-emerald-500/45 bg-emerald-50/70 dark:border-emerald-400/35 dark:bg-emerald-500/10'
+                              : 'border-slate-200 bg-slate-50/75 hover:border-cyan-500/40 dark:border-slate-400/12 dark:bg-[#090d1c] dark:hover:border-cyan-400/30'
+                          }`}
+                        >
+                          <span className="mt-0.5 shrink-0 text-cyan-600 dark:text-cyan-300">
+                            {isChecked ? (
+                              <CheckSquare
+                                className="h-5 w-5 text-emerald-600 dark:text-emerald-300"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Square className="h-5 w-5 text-slate-400 dark:text-slate-500" aria-hidden="true" />
+                            )}
+                          </span>
+                          <span className="font-mono text-xs font-semibold tabular-nums text-cyan-700 mt-0.5 shrink-0 dark:text-cyan-300">
+                            {idx + 1}.
+                          </span>
+                          <span
+                            className={`text-sm leading-relaxed ${
+                              isChecked
+                                ? 'text-slate-500 line-through dark:text-slate-400'
+                                : 'text-slate-700 dark:text-slate-200'
+                            }`}
+                          >
+                            {step}
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
                 </ol>
               </div>
 
@@ -501,6 +667,24 @@ export function SafetyGuidesSection({
 
             <div className="flex shrink-0 flex-col-reverse gap-3 border-t border-slate-200 bg-white px-6 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-8 dark:border-slate-400/12 dark:bg-[#0d1225]">
               <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  data-testid="guide-copy-checklist"
+                  onClick={() => void handleCopyChecklist(activeGuide)}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 whitespace-nowrap cursor-pointer dark:border-slate-400/18 dark:bg-[#111730] dark:text-slate-200 dark:hover:text-white"
+                >
+                  {copiedChecklistId === activeGuide.id ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                      <span>{modalCopy.checklistCopied}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{modalCopy.copyChecklist}</span>
+                    </>
+                  )}
+                </button>
                 <button
                   type="button"
                   onClick={() => void handleCopyShareLink(activeGuide)}

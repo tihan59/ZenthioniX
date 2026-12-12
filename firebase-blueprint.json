@@ -142,6 +142,11 @@
           "type": "boolean",
           "description": "Whether the app has a custom APK package or external APK URL."
         },
+        "permissions": {
+          "type": "array",
+          "description": "Declared Android manifest permissions for user transparency.",
+          "maxItems": 16
+        },
         "ownerId": {
           "type": "string",
           "description": "UID of the admin who created this release.",
@@ -304,7 +309,7 @@
         },
         "kind": {
           "type": "string",
-          "enum": ["service", "app_review", "shop_order", "shop_review", "app_request"]
+          "enum": ["service", "app_review", "shop_order", "shop_review", "app_request", "bug_report", "return_request"]
         },
         "name": {
           "type": "string",
@@ -370,6 +375,40 @@
           "type": "string",
           "minLength": 0,
           "maxLength": 1000
+        },
+        "trackingNote": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "couponCode": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "customerUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["cod", "bkash", "nagad", "rocket"]
+        },
+        "paymentSenderNumber": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "paymentTrxId": {
+          "type": "string",
+          "maxLength": 48
+        },
+        "paymentVerified": {
+          "type": "boolean"
+        },
+        "deliveryZone": {
+          "type": "string",
+          "enum": ["inside_dhaka", "outside_dhaka"]
+        },
+        "deliveryFee": {
+          "type": "number"
         },
         "isPublic": {
           "type": "boolean"
@@ -826,10 +865,47 @@
         "stageLabel": { "type": "string", "minLength": 2, "maxLength": 60 },
         "itemSummary": { "type": "string", "minLength": 2, "maxLength": 200 },
         "trackingNote": { "type": "string", "maxLength": 240 },
+        "paymentLabel": { "type": "string", "maxLength": 60 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["referenceCode", "status", "stageLabel", "itemSummary", "trackingNote", "createdAt", "updatedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated customer profile and cross-device wishlist state keyed by UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "email": { "type": "string", "maxLength": 160 },
+        "wishlist": {
+          "type": "object",
+          "properties": {
+            "appIds": { "type": "array", "maxItems": 100 },
+            "productIds": { "type": "array", "maxItems": 100 }
+          }
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "wishlist", "createdAt", "updatedAt"]
+    },
+    "AdminLog": {
+      "title": "AdminLog",
+      "description": "Immutable admin audit log recording publishing, shop, and order verification updates.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "targetType": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "actorEmail": { "type": "string", "maxLength": 160 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["action", "targetType", "targetId", "summary", "actorEmail", "ownerId", "createdAt"]
     }
   },
   "firestore": {
@@ -879,7 +955,7 @@
       "schema": {
         "$ref": "#/entities/ServiceInquiry"
       },
-      "description": "Private admin inbox for service requests and pending app reviews. Strictly admin-read only; validated public create."
+      "description": "Private admin inbox and authenticated owner order/inquiry portal records. Admin or owning customer read; validated public create."
     },
     "/reviews/{reviewId}": {
       "schema": {
@@ -903,7 +979,19 @@
       "schema": {
         "$ref": "#/entities/OrderTrackingStatus"
       },
-      "description": "PII-stripped order delivery stage lookup by reference code. Single-doc get allowed; listing forbidden; updates admin-only."
+      "description": "PII-stripped order delivery stage lookup by reference code. Single-doc get allowed; listing forbidden; verified owner can cancel pending order, otherwise updates admin-only."
+    },
+    "/users/{userUid}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Owner-only customer profile and synced wishlist state."
+    },
+    "/adminLogs/{logId}": {
+      "schema": {
+        "$ref": "#/entities/AdminLog"
+      },
+      "description": "Immutable admin audit log records. Strictly admin-only read/create; updates and deletes forbidden."
     }
   }
 }

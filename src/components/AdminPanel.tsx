@@ -3,6 +3,7 @@ import {
   BookOpen,
   Box,
   CheckCircle2,
+  ClipboardList,
   Cloud,
   Download,
   History,
@@ -13,6 +14,7 @@ import {
   Mail,
   Pencil,
   Plus,
+  RefreshCw,
   Save,
   Shield,
   ShoppingBag,
@@ -21,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AdminActivityLog,
   AppRelease,
   AuthStatus,
   CyberService,
@@ -33,7 +36,9 @@ import type {
   SiteContentSettings,
 } from '../types';
 import {
+  createAdminActivityLog,
   deleteAppRelease,
+  fetchAdminActivityLogs,
   fetchAdminApps,
   fetchAdminDownloadStats,
   fetchAdminGuides,
@@ -49,6 +54,7 @@ import {
 } from '../lib/api';
 import {
   ADMIN_BOOTSTRAP_EMAIL,
+  fetchAdminLogsFromFirestore,
   fetchAllAppsFromFirestore,
   fetchAllGuidesFromFirestore,
   fetchAllShopProductsFromFirestore,
@@ -58,6 +64,7 @@ import {
   formatFirebaseAuthError,
   getFirebaseIdToken,
   isFirebaseAdminUser,
+  logAdminActivityToFirestore,
   removeAppFromFirestore,
   saveContactSettingsToFirestore,
   saveDownloadStatDayToFirestore,
@@ -92,7 +99,17 @@ interface AdminPanelProps {
   onShopProductsChanged: (next: ShopProduct[]) => void;
   siteContent: SiteContentSettings;
   onSiteContentSaved: (next: SiteContentSettings) => void;
-  requestedTab?: 'manage' | 'upload' | 'services' | 'guides' | 'shop' | 'content' | 'inbox' | 'contact' | null;
+  requestedTab?:
+    | 'manage'
+    | 'upload'
+    | 'services'
+    | 'guides'
+    | 'shop'
+    | 'content'
+    | 'inbox'
+    | 'activity'
+    | 'contact'
+    | null;
   onRequestedTabHandled?: () => void;
   onOpenShopPage: () => void;
   onAuthChange: (
@@ -140,7 +157,15 @@ export function AdminPanel({
 
   // Dashboard state
   const [activeTab, setActiveTab] = useState<
-    'manage' | 'upload' | 'services' | 'guides' | 'shop' | 'content' | 'inbox' | 'contact'
+    | 'manage'
+    | 'upload'
+    | 'services'
+    | 'guides'
+    | 'shop'
+    | 'content'
+    | 'inbox'
+    | 'activity'
+    | 'contact'
   >(requestedTab || 'manage');
   const [apps, setApps] = useState<AppRelease[]>([]);
   const [appsLoading, setAppsLoading] = useState(false);
@@ -154,6 +179,10 @@ export function AdminPanel({
   const [inquiries, setInquiries] = useState<ServiceInquiry[]>([]);
   const [inquiriesLoading, setInquiriesLoading] = useState(false);
   const [inquiriesError, setInquiriesError] = useState<string | null>(null);
+
+  // Admin activity log state
+  const [adminLogs, setAdminLogs] = useState<AdminActivityLog[]>([]);
+  const [logsLoading, setLogsLoading] = useState(false);
 
   // Download analytics time-series state
   const [downloadStats, setDownloadStats] = useState<DailyDownloadRecord[]>([]);
@@ -172,6 +201,36 @@ export function AdminPanel({
     setWaNumberInput(contactSettings.whatsappNumber);
     setSupportEmailInput(contactSettings.email);
   }, [contactSettings]);
+
+  const recordAdminLog = (
+    action: string,
+    targetType: string,
+    targetId: string,
+    summary: string,
+  ) => {
+    if (!authToken) return;
+    const entry = {
+      action: action.slice(0, 48),
+      targetType: targetType.slice(0, 32),
+      targetId: targetId.slice(0, 128),
+      summary: summary.slice(0, 240),
+      actorEmail: adminUsername || ADMIN_BOOTSTRAP_EMAIL,
+    };
+    const optimistic: AdminActivityLog = {
+      id: `local_${Date.now()}`,
+      ...entry,
+      createdAt: new Date().toISOString(),
+    };
+    setAdminLogs((prev) => [optimistic, ...prev].slice(0, 120));
+
+    void (async () => {
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
+      if (cloudConnected) {
+        await logAdminActivityToFirestore(entry).catch(() => undefined);
+      }
+      await createAdminActivityLog(entry, activeToken).catch(() => undefined);
+    })();
+  };
 
   const handleSaveContact = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -193,6 +252,7 @@ export function AdminPanel({
         saved = await updateSiteSettings(nextSettings, authToken);
       }
       onContactSaved(saved);
+      recordAdminLog('update', 'contact', 'footer', 'Updated footer Facebook, WhatsApp & email');
       onNotify('Footer contact links updated.');
     } catch (err) {
       setContactError(err instanceof Error ? err.message : 'Unable to save contact links.');
@@ -375,6 +435,33 @@ export function AdminPanel({
     }
   };
 
+  const loadAdminLogs = async (token: string) => {
+    setLogsLoading(true);
+    try {
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || token;
+      const [srvRes, fsRes] = await Promise.allSettled([
+        fetchAdminActivityLogs(activeToken),
+        cloudConnected ? fetchAdminLogsFromFirestore() : Promise.resolve([] as AdminActivityLog[]),
+      ]);
+      const byId = new Map<string, AdminActivityLog>();
+      if (srvRes.status === 'fulfilled') {
+        for (const l of srvRes.value) byId.set(l.id, l);
+      }
+      if (fsRes.status === 'fulfilled') {
+        for (const l of fsRes.value) byId.set(l.id, l);
+      }
+      setAdminLogs(
+        Array.from(byId.values())
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+          .slice(0, 150),
+      );
+    } catch {
+      // keep existing logs if refresh fails
+    } finally {
+      setLogsLoading(false);
+    }
+  };
+
   useEffect(() => {
     void loadStatus(authToken);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -394,10 +481,12 @@ export function AdminPanel({
       void loadDownloadStats(authToken);
       void loadAdminGuides(authToken);
       void loadAdminShop(authToken);
+      void loadAdminLogs(authToken);
     } else {
       setApps([]);
       setInquiries([]);
       setDownloadStats([]);
+      setAdminLogs([]);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authToken, cloudConnected]);
@@ -520,6 +609,14 @@ export function AdminPanel({
     await onCatalogMutated();
     setEditingApp(null);
     setActiveTab('manage');
+    recordAdminLog(
+      isUpdate ? 'update' : 'create',
+      'app',
+      saved.id,
+      isUpdate
+        ? `Updated ${saved.name} (${saved.version})`
+        : `Published new APK ${saved.name} (${saved.version})`,
+    );
     onNotify(
       isUpdate
         ? `Updated ${saved.name} (${saved.version}).`
@@ -540,6 +637,12 @@ export function AdminPanel({
       }
       await loadAdminCatalog(activeToken);
       await onCatalogMutated();
+      recordAdminLog(
+        'delete',
+        'app',
+        confirmDeleteApp.id,
+        `Deleted ${confirmDeleteApp.name} (${confirmDeleteApp.version})`,
+      );
       onNotify(`Deleted ${confirmDeleteApp.name}.`);
       setConfirmDeleteApp(null);
     } catch (err) {
@@ -852,6 +955,18 @@ export function AdminPanel({
             </button>
             <button
               type="button"
+              onClick={() => setActiveTab('activity')}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activeTab === 'activity'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1a2240] dark:text-white dark:shadow-none'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              <ClipboardList className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+              <span>Activity ({adminLogs.length})</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('contact')}
               className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 activeTab === 'contact'
@@ -1051,7 +1166,10 @@ export function AdminPanel({
           authToken={authToken}
           cloudConnected={cloudConnected}
           services={services}
-          onServicesChanged={onServicesChanged}
+          onServicesChanged={(next) => {
+            onServicesChanged(next);
+            recordAdminLog('update', 'services', 'catalog', `Updated cybersecurity services (${next.length} items)`);
+          }}
           onNotify={onNotify}
         />
       ) : activeTab === 'guides' ? (
@@ -1059,7 +1177,10 @@ export function AdminPanel({
           authToken={authToken}
           cloudConnected={cloudConnected}
           guides={guides}
-          onGuidesChanged={onGuidesChanged}
+          onGuidesChanged={(next) => {
+            onGuidesChanged(next);
+            recordAdminLog('update', 'guides', 'catalog', `Updated cyber safety guides (${next.length} guides)`);
+          }}
           onNotify={onNotify}
         />
       ) : activeTab === 'shop' ? (
@@ -1072,6 +1193,7 @@ export function AdminPanel({
           onShopConfigChanged={onShopConfigChanged}
           onShopProductsChanged={onShopProductsChanged}
           onOpenShopPage={onOpenShopPage}
+          onLogActivity={recordAdminLog}
           onNotify={onNotify}
         />
       ) : activeTab === 'content' ? (
@@ -1079,7 +1201,10 @@ export function AdminPanel({
           authToken={authToken}
           cloudConnected={cloudConnected}
           content={siteContent}
-          onContentSaved={onSiteContentSaved}
+          onContentSaved={(next) => {
+            onSiteContentSaved(next);
+            recordAdminLog('update', 'site_content', 'cms', 'Updated Site Content & Announcement settings');
+          }}
           onOpenServicesTab={() => setActiveTab('services')}
           onNotify={onNotify}
         />
@@ -1095,8 +1220,85 @@ export function AdminPanel({
             setInquiries((prev) => prev.map((item) => (item.id === updated.id ? updated : item)))
           }
           onDeleted={(id) => setInquiries((prev) => prev.filter((item) => item.id !== id))}
+          onLogActivity={recordAdminLog}
           onNotify={onNotify}
         />
+      ) : activeTab === 'activity' ? (
+        <section
+          aria-label="Admin activity audit log"
+          className="mt-8 rounded-2xl border border-slate-200 bg-white p-6 shadow-xs sm:p-8 dark:border-slate-400/14 dark:bg-[#0d1225] dark:shadow-none"
+        >
+          <div className="flex flex-col gap-3 border-b border-slate-200 pb-5 sm:flex-row sm:items-center sm:justify-between dark:border-slate-400/12">
+            <div>
+              <h2 className="font-display text-xl font-bold text-slate-900 dark:text-slate-50">
+                Admin Activity Audit Log
+              </h2>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+                Recent catalog edits, product updates, order payment verifications, and CSV exports.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadAdminLogs(authToken)}
+              disabled={logsLoading}
+              className="inline-flex min-h-[36px] self-start items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60 cursor-pointer dark:border-slate-400/18 dark:bg-[#11162a] dark:text-slate-200"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${logsLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
+              <span>Refresh Log</span>
+            </button>
+          </div>
+
+          {logsLoading && adminLogs.length === 0 ? (
+            <div className="flex items-center justify-center py-14 text-xs text-slate-500">
+              <Loader2 className="mr-2 h-4 w-4 animate-spin text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+              Loading activity logs…
+            </div>
+          ) : adminLogs.length === 0 ? (
+            <div className="py-14 text-center text-xs text-slate-500 dark:text-slate-400">
+              No activity recorded yet. Changes across Apps, Shop, Inbox, and Settings appear here automatically.
+            </div>
+          ) : (
+            <div className="mt-5 overflow-x-auto">
+              <table className="w-full min-w-[640px] border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-400/12 dark:text-slate-400">
+                    <th className="py-2.5 pr-4 font-medium">Time</th>
+                    <th className="py-2.5 pr-4 font-medium">Action</th>
+                    <th className="py-2.5 pr-4 font-medium">Area</th>
+                    <th className="py-2.5 pr-4 font-medium">Summary</th>
+                    <th className="py-2.5 font-medium">Admin</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200/70 dark:divide-slate-400/10">
+                  {adminLogs.map((log) => (
+                    <tr key={log.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/20">
+                      <td className="py-3 pr-4 font-mono whitespace-nowrap text-slate-500 dark:text-slate-400">
+                        {new Date(log.createdAt).toLocaleString(undefined, {
+                          month: 'short',
+                          day: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </td>
+                      <td className="py-3 pr-4 font-mono uppercase font-semibold text-cyan-700 dark:text-cyan-300">
+                        {log.action}
+                      </td>
+                      <td className="py-3 pr-4 font-mono text-slate-600 dark:text-slate-300">
+                        {log.targetType}
+                      </td>
+                      <td className="py-3 pr-4 text-slate-800 dark:text-slate-100">
+                        {log.summary}
+                      </td>
+                      <td className="py-3 font-mono text-slate-500 dark:text-slate-400">
+                        {log.actorEmail || 'admin'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
       ) : activeTab === 'contact' ? (
         /* Contact & Social Links Settings Tab */
         <section
