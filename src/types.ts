@@ -77,6 +77,7 @@ export interface AuthStatus {
   username: string | null;
   authProvider: 'server' | 'firebase' | null;
   localUsername?: string | null;
+  serverCloudSync?: boolean;
 }
 
 export type ChassisFinish = 'obsidian' | 'indigo' | 'copper';

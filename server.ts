@@ -93,6 +93,28 @@ import {
 } from './src/utils/versionHistoryHelpers.ts';
 import { buildSampleApkBuffer } from './src/server/apkZip.ts';
 import {
+  deleteAppFromFirestoreAdmin,
+  deleteInquiryFromFirestoreAdmin,
+  hydrateServerDataFromFirestoreAdmin,
+  isServerCloudSyncAvailable,
+  loadAdminAuthFromFirestoreAdmin,
+  refreshServerCloudSyncStatus,
+  syncAdminAuthToFirestoreAdmin,
+  syncAdminLogToFirestoreAdmin,
+  syncAppToFirestoreAdmin,
+  syncContactSettingsToFirestoreAdmin,
+  syncDownloadStatsDayToFirestoreAdmin,
+  syncGuidesToFirestoreAdmin,
+  syncInquiryToFirestoreAdmin,
+  syncServicesToFirestoreAdmin,
+  syncShopConfigToFirestoreAdmin,
+  syncShopCouponsToFirestoreAdmin,
+  syncShopProductsToFirestoreAdmin,
+  syncSiteContentToFirestoreAdmin,
+  syncStage3DSettingsToFirestoreAdmin,
+  type HydrationTargets,
+} from './src/server/firestoreAdminSync.ts';
+import {
   DEFAULT_CONTACT_SETTINGS,
   DEFAULT_STAGE_3D_SETTINGS,
   type AccentColor,
@@ -455,6 +477,11 @@ function saveDownloadStats(records: DailyDownloadRecord[]): void {
 function recordDownloadStat(appId: string): DailyDownloadRecord[] {
   const next = recordDownloadInBuckets(loadDownloadStats(), appId);
   saveDownloadStats(next);
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const todayRec = next.find((r) => r.date === todayKey) ?? next[next.length - 1];
+  if (todayRec) {
+    void syncDownloadStatsDayToFirestoreAdmin(todayRec);
+  }
   return next;
 }
 
@@ -744,20 +771,69 @@ async function createServer() {
     next();
   });
 
+  // Hydrate persistent state from Cloud Firestore (when server Admin IAM is enabled) before loading catalog
+  const hydrationTargets: HydrationTargets = {
+    adminAuthFile: ADMIN_AUTH_FILE,
+    catalogFile: CATALOG_FILE,
+    settingsFile: SETTINGS_FILE,
+    stage3DFile: STAGE_3D_FILE,
+    siteContentFile: SITE_CONTENT_FILE,
+    servicesFile: SERVICES_FILE,
+    guidesFile: GUIDES_FILE,
+    shopConfigFile: SHOP_CONFIG_FILE,
+    shopProductsFile: SHOP_PRODUCTS_FILE,
+    shopCouponsFile: SHOP_COUPONS_FILE,
+    inquiriesFile: INQUIRIES_FILE,
+    downloadStatsFile: DOWNLOAD_STATS_FILE,
+    adminLogsFile: ADMIN_LOGS_FILE,
+  };
+  const hydrationPromise = hydrateServerDataFromFirestoreAdmin(hydrationTargets).catch(() => false);
+  await Promise.race([
+    hydrationPromise,
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 4000)),
+  ]);
+
   // Initialize catalog once at startup
   loadCatalog();
+
+  const ensureStoredAdminAuthSynced = async (): Promise<StoredAdminAuth | null> => {
+    await Promise.race([
+      hydrationPromise,
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1500)),
+    ]);
+    const cloudReady = await refreshServerCloudSyncStatus();
+    if (cloudReady) {
+      const remote = await loadAdminAuthFromFirestoreAdmin();
+      if (remote) {
+        const local = readStoredAdminAuth();
+        if (
+          !local ||
+          local.username !== remote.username ||
+          local.salt !== remote.salt ||
+          local.hash !== remote.hash
+        ) {
+          const tmpPath = `${ADMIN_AUTH_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+          fs.writeFileSync(tmpPath, JSON.stringify(remote, null, 2), { encoding: 'utf8', mode: 0o600 });
+          fs.renameSync(tmpPath, ADMIN_AUTH_FILE);
+        }
+        return remote;
+      }
+    }
+    return readStoredAdminAuth();
+  };
 
   // ---------------- AUTH ROUTES ----------------
 
   app.get('/api/auth/status', async (req, res) => {
     const envManaged = isEnvAdminConfigured();
-    const stored = readStoredAdminAuth();
+    const stored = await ensureStoredAdminAuthSynced();
     const configured = envManaged || Boolean(stored);
     const current = await resolveAdminAuth(req);
     res.json({
       configured,
       needsSetup: !configured,
       envManaged,
+      serverCloudSync: isServerCloudSyncAvailable(),
       authenticated: Boolean(current),
       username: current?.username || null,
       authProvider: current?.provider || null,
@@ -768,14 +844,14 @@ async function createServer() {
   });
 
   // One-time first-run admin setup when ADMIN_PASSWORD env var is unset and unclaimed
-  app.post('/api/auth/setup', (req, res) => {
+  app.post('/api/auth/setup', async (req, res) => {
     const ip = req.ip || 'unknown';
     if (!checkAuthRateLimit(ip)) {
       res.status(429).json({ error: 'Too many authentication attempts. Try again later.' });
       return;
     }
 
-    if (isEnvAdminConfigured() || readStoredAdminAuth()) {
+    if (isEnvAdminConfigured() || (await ensureStoredAdminAuthSynced())) {
       res.status(409).json({
         error: 'Admin account is already configured. Public sign-up is disabled.',
       });
@@ -819,11 +895,13 @@ async function createServer() {
       return;
     }
 
+    await syncAdminAuthToFirestoreAdmin(record);
+
     const token = mintSessionToken(username);
     res.status(201).json({ token, username, authProvider: 'server' });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const ip = req.ip || 'unknown';
     if (!checkAuthRateLimit(ip)) {
       res.status(429).json({ error: 'Too many login attempts. Please wait and try again.' });
@@ -839,7 +917,7 @@ async function createServer() {
       return;
     }
 
-    const stored = readStoredAdminAuth();
+    const stored = await ensureStoredAdminAuthSynced();
     if (stored) {
       const userOk = constantTimeStringEqual(username, stored.username.toLowerCase());
       const passOk = verifyPassword(password, stored);
@@ -880,7 +958,7 @@ async function createServer() {
   });
 
   // Update admin username & password from inside the authenticated Admin Console
-  app.post('/api/auth/credentials', requireAdmin, (req: AuthenticatedRequest, res) => {
+  app.post('/api/auth/credentials', requireAdmin, async (req: AuthenticatedRequest, res) => {
     const ip = req.ip || 'unknown';
     if (!checkAuthRateLimit(ip)) {
       res.status(429).json({ error: 'Too many credential attempts. Please wait and try again.' });
@@ -907,7 +985,7 @@ async function createServer() {
       return;
     }
 
-    const stored = readStoredAdminAuth();
+    const stored = await ensureStoredAdminAuthSynced();
     const envConfigured = isEnvAdminConfigured();
     const verifyAgainstExisting = (candidate: string): boolean => {
       if (stored) return verifyPassword(candidate, stored);
@@ -946,6 +1024,8 @@ async function createServer() {
       res.status(500).json({ error: 'Unable to save updated admin credentials.' });
       return;
     }
+
+    await syncAdminAuthToFirestoreAdmin(record);
 
     // Rotate active server sessions so old credentials/tokens cannot be reused
     activeSessions.clear();
@@ -1085,6 +1165,7 @@ async function createServer() {
     };
     saveCatalog(apps);
     recordDownloadStat(appRecord.id);
+    void syncAppToFirestoreAdmin(apps[index]);
 
     // Serve real uploaded APK binary if present in storage/apks
     const storedPath = resolveConfinedPath(APKS_DIR, appRecord.apkFileName);
@@ -1178,6 +1259,7 @@ async function createServer() {
     };
     saveCatalog(apps);
     recordDownloadStat(appRecord.id);
+    void syncAppToFirestoreAdmin(apps[index]);
 
     const storedPath = target.hasCustomApk
       ? resolveConfinedPath(APKS_DIR, target.apkFileName)
@@ -1247,6 +1329,7 @@ async function createServer() {
     };
     saveCatalog(apps);
     recordDownloadStat(apps[index].id);
+    void syncAppToFirestoreAdmin(apps[index]);
 
     res.json({ ok: true, downloads: nextCount });
   });
@@ -1387,7 +1470,7 @@ async function createServer() {
       { name: 'icon', maxCount: 1 },
       { name: 'screenshots', maxCount: MAX_SCREENSHOTS },
     ]),
-    (req: AuthenticatedRequest, res: Response) => {
+    async (req: AuthenticatedRequest, res: Response) => {
       const files = req.files as Record<string, Express.Multer.File[]> | undefined;
       const storedScreenshotNames: string[] = [];
       try {
@@ -1603,6 +1686,7 @@ async function createServer() {
         apps.unshift(created);
         saveCatalog(apps);
         embeddingCache.delete(created.id);
+        await syncAppToFirestoreAdmin(created);
 
         res.status(201).json({ app: created });
       } catch (err) {
@@ -1622,7 +1706,7 @@ async function createServer() {
       { name: 'icon', maxCount: 1 },
       { name: 'screenshots', maxCount: MAX_SCREENSHOTS },
     ]),
-    (req: AuthenticatedRequest, res: Response) => {
+    async (req: AuthenticatedRequest, res: Response) => {
       const files = req.files as Record<string, Express.Multer.File[]> | undefined;
       const newlyStoredShots: string[] = [];
       try {
@@ -1933,6 +2017,7 @@ async function createServer() {
         apps[idx] = updated;
         saveCatalog(apps);
         embeddingCache.delete(updated.id);
+        await syncAppToFirestoreAdmin(updated);
 
         res.json({ app: updated, archivedVersion: newlyArchivedVersion });
       } catch (err) {
@@ -1948,7 +2033,7 @@ async function createServer() {
   app.post(
     '/api/apps/:id/versions',
     requireAdmin,
-    (req: AuthenticatedRequest, res: Response) => {
+    async (req: AuthenticatedRequest, res: Response) => {
       const id = req.params.id;
       const apps = loadCatalog();
       const idx = apps.findIndex((a) => a.id === id);
@@ -2026,6 +2111,7 @@ async function createServer() {
       };
       apps[idx] = updatedApp;
       saveCatalog(apps);
+      await syncAppToFirestoreAdmin(updatedApp);
 
       const versions = buildVersionTimeline(updatedApp, nextHistory, true);
       res.status(201).json({ version: createdEntry, versions });
@@ -2036,7 +2122,7 @@ async function createServer() {
   app.delete(
     '/api/apps/:id/versions/:versionId',
     requireAdmin,
-    (req: AuthenticatedRequest, res: Response) => {
+    async (req: AuthenticatedRequest, res: Response) => {
       const id = req.params.id;
       const versionId = req.params.versionId;
       if (versionId === 'current') {
@@ -2078,13 +2164,14 @@ async function createServer() {
       }
       apps[idx] = updatedApp;
       saveCatalog(apps);
+      await syncAppToFirestoreAdmin(updatedApp);
 
       const versions = buildVersionTimeline(updatedApp, nextHistory, true);
       res.json({ ok: true, id: versionId, versions });
     },
   );
 
-  app.delete('/api/apps/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.delete('/api/apps/:id', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const id = req.params.id;
     const apps = loadCatalog();
     const idx = apps.findIndex((a) => a.id === id);
@@ -2114,6 +2201,8 @@ async function createServer() {
       }
     }
 
+    await deleteAppFromFirestoreAdmin(removed.id);
+
     res.json({ ok: true, id: removed.id });
   });
 
@@ -2137,7 +2226,7 @@ async function createServer() {
     res.json({ settings: loadSiteSettings() });
   });
 
-  app.put('/api/admin/settings', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/admin/settings', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const rawFb = typeof body.facebookUrl === 'string' ? body.facebookUrl.trim() : '';
     const rawWa = typeof body.whatsappNumber === 'string' ? body.whatsappNumber.trim() : '';
@@ -2197,6 +2286,7 @@ async function createServer() {
     const tmpPath = `${SETTINGS_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(nextSettings, null, 2), 'utf8');
     fs.renameSync(tmpPath, SETTINGS_FILE);
+    await syncContactSettingsToFirestoreAdmin(nextSettings);
 
     res.json({ settings: nextSettings });
   });
@@ -2233,7 +2323,7 @@ async function createServer() {
     res.json({ stage: loadStage3DSettings() });
   });
 
-  app.put('/api/admin/stage-3d', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/admin/stage-3d', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const rawAppId = typeof body.appId === 'string' ? body.appId.trim() : '';
     const rawFinish = typeof body.finish === 'string' ? body.finish.trim() : '';
@@ -2267,6 +2357,7 @@ async function createServer() {
     const tmpPath = `${STAGE_3D_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(nextStage, null, 2), { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmpPath, STAGE_3D_FILE);
+    await syncStage3DSettingsToFirestoreAdmin(nextStage);
 
     res.json({ stage: nextStage });
   });
@@ -2329,7 +2420,7 @@ async function createServer() {
     res.json({ services: loadServices() });
   });
 
-  app.post('/api/admin/services', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/admin/services', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const validated = validateCyberServiceInput(req.body);
     if (!validated.ok) {
       res.status(400).json({ error: validated.error });
@@ -2347,10 +2438,11 @@ async function createServer() {
     const created: CyberService = { id, ...validated.value };
     const next = [...existing, created];
     saveServices(next);
+    await syncServicesToFirestoreAdmin(next);
     res.status(201).json({ service: created, services: next });
   });
 
-  app.put('/api/admin/services/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/admin/services/:id', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const targetId = req.params.id;
     const validated = validateCyberServiceInput(req.body);
     if (!validated.ok) {
@@ -2366,10 +2458,11 @@ async function createServer() {
     const updated: CyberService = { id: targetId, ...validated.value };
     existing[idx] = updated;
     saveServices(existing);
+    await syncServicesToFirestoreAdmin(existing);
     res.json({ service: updated, services: existing });
   });
 
-  app.delete('/api/admin/services/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.delete('/api/admin/services/:id', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const targetId = req.params.id;
     const existing = loadServices();
     const idx = existing.findIndex((s) => s.id === targetId);
@@ -2379,6 +2472,7 @@ async function createServer() {
     }
     existing.splice(idx, 1);
     saveServices(existing);
+    await syncServicesToFirestoreAdmin(existing);
     res.json({ ok: true, id: targetId, services: existing });
   });
 
@@ -2415,7 +2509,7 @@ async function createServer() {
     res.json({ guides: loadGuides() });
   });
 
-  app.post('/api/admin/guides', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/admin/guides', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const validated = validateSafetyGuideInput(req.body);
     if (!validated.ok) {
       res.status(400).json({ error: validated.error });
@@ -2438,10 +2532,11 @@ async function createServer() {
     });
     const next = [...existing, created];
     saveGuides(next);
+    await syncGuidesToFirestoreAdmin(next);
     res.status(201).json({ guide: created, guides: next });
   });
 
-  app.put('/api/admin/guides/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/admin/guides/:id', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const targetId = req.params.id;
     const validated = validateSafetyGuideInput(req.body);
     if (!validated.ok) {
@@ -2461,10 +2556,11 @@ async function createServer() {
     });
     existing[idx] = updated;
     saveGuides(existing);
+    await syncGuidesToFirestoreAdmin(existing);
     res.json({ guide: updated, guides: existing });
   });
 
-  app.delete('/api/admin/guides/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.delete('/api/admin/guides/:id', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const targetId = req.params.id;
     const existing = loadGuides();
     const idx = existing.findIndex((g) => g.id === targetId);
@@ -2474,6 +2570,7 @@ async function createServer() {
     }
     existing.splice(idx, 1);
     saveGuides(existing);
+    await syncGuidesToFirestoreAdmin(existing);
     res.json({ ok: true, id: targetId, guides: existing });
   });
 
@@ -2539,11 +2636,12 @@ async function createServer() {
     });
   });
 
-  app.put('/api/admin/shop/config', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/admin/shop/config', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const current = loadShopConfig();
     const next = sanitizeShopConfig(req.body, current);
     next.initialized = true;
     saveShopConfig(next);
+    await syncShopConfigToFirestoreAdmin(next);
 
     // Sync renamed sector names onto existing products
     const sectorById = new Map(next.sectors.map((s) => [s.id, s.name]));
@@ -2559,12 +2657,13 @@ async function createServer() {
     });
     if (productsChanged) {
       saveShopProducts(updatedProducts);
+      await syncShopProductsToFirestoreAdmin(updatedProducts);
     }
 
     res.json({ config: next, products: updatedProducts });
   });
 
-  app.post('/api/admin/shop/products', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/admin/shop/products', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const config = loadShopConfig();
     const validated = validateShopProductInput(req.body, config.sectors);
     if (!validated.ok) {
@@ -2590,10 +2689,11 @@ async function createServer() {
     });
     const next = [...existing, created];
     saveShopProducts(next);
+    await syncShopProductsToFirestoreAdmin(next);
     res.status(201).json({ product: created, products: next });
   });
 
-  app.put('/api/admin/shop/products/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/admin/shop/products/:id', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const targetId = req.params.id;
     const config = loadShopConfig();
     const validated = validateShopProductInput(req.body, config.sectors);
@@ -2617,10 +2717,11 @@ async function createServer() {
     });
     existing[idx] = updated;
     saveShopProducts(existing);
+    await syncShopProductsToFirestoreAdmin(existing);
     res.json({ product: updated, products: existing });
   });
 
-  app.delete('/api/admin/shop/products/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.delete('/api/admin/shop/products/:id', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const targetId = req.params.id;
     const existing = loadShopProducts();
     const idx = existing.findIndex((p) => p.id === targetId);
@@ -2630,6 +2731,7 @@ async function createServer() {
     }
     existing.splice(idx, 1);
     saveShopProducts(existing);
+    await syncShopProductsToFirestoreAdmin(existing);
     res.json({ ok: true, id: targetId, products: existing });
   });
 
@@ -2658,7 +2760,7 @@ async function createServer() {
     res.json({ coupons: loadShopCoupons() });
   });
 
-  app.post('/api/admin/shop/coupons', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/admin/shop/coupons', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const validated = validateShopCouponInput(req.body);
     if (!validated.ok) {
       res.status(400).json({ error: validated.error });
@@ -2682,10 +2784,11 @@ async function createServer() {
     };
     const next = [created, ...existing];
     saveShopCoupons(next);
+    await syncShopCouponsToFirestoreAdmin(next);
     res.status(201).json({ coupon: created, coupons: next });
   });
 
-  app.patch('/api/admin/shop/coupons/:code', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.patch('/api/admin/shop/coupons/:code', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const targetCode = normalizeCouponCode(req.params.code || '');
     const existing = loadShopCoupons();
     const idx = existing.findIndex((c) => c.code === targetCode);
@@ -2715,10 +2818,11 @@ async function createServer() {
     };
     existing[idx] = updated;
     saveShopCoupons(existing);
+    await syncShopCouponsToFirestoreAdmin(existing);
     res.json({ coupon: updated, coupons: existing });
   });
 
-  app.delete('/api/admin/shop/coupons/:code', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.delete('/api/admin/shop/coupons/:code', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const targetCode = normalizeCouponCode(req.params.code || '');
     const existing = loadShopCoupons();
     const idx = existing.findIndex((c) => c.code === targetCode);
@@ -2728,6 +2832,7 @@ async function createServer() {
     }
     existing.splice(idx, 1);
     saveShopCoupons(existing);
+    await syncShopCouponsToFirestoreAdmin(existing);
     res.json({ ok: true, code: targetCode, coupons: existing });
   });
 
@@ -2787,7 +2892,7 @@ async function createServer() {
   });
 
   // Self-service order cancellation while order is still pending ('new')
-  app.post('/api/shop/orders/:ref/cancel', (req: Request, res: Response) => {
+  app.post('/api/shop/orders/:ref/cancel', async (req: Request, res: Response) => {
     const rawRef = typeof req.params.ref === 'string' ? req.params.ref : '';
     const cleanRef = rawRef.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
     if (cleanRef.length < 3) {
@@ -2826,6 +2931,7 @@ async function createServer() {
     };
     inquiries[idx] = updated;
     saveInquiries(inquiries);
+    await syncInquiryToFirestoreAdmin(updated);
 
     const stage = getOrderStageInfo(updated.status, updated.trackingNote);
     const tracking: OrderTrackingStatus = {
@@ -2843,7 +2949,7 @@ async function createServer() {
   });
 
   // Customer Return / Warranty Request linked to an existing Shop Order reference code
-  app.post('/api/shop/orders/:ref/return', (req: Request, res: Response) => {
+  app.post('/api/shop/orders/:ref/return', async (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
     if (!checkInquiryRateLimit(ip)) {
       res.status(429).json({
@@ -2930,6 +3036,7 @@ async function createServer() {
 
     inquiries.unshift(entry);
     saveInquiries(inquiries.slice(0, 500));
+    await syncInquiryToFirestoreAdmin(entry);
 
     res.status(201).json({
       ok: true,
@@ -2940,7 +3047,7 @@ async function createServer() {
     });
   });
 
-  app.post('/api/shop/inquiries', (req: Request, res: Response) => {
+  app.post('/api/shop/inquiries', async (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
     if (!checkInquiryRateLimit(ip)) {
       res.status(429).json({
@@ -3185,13 +3292,16 @@ async function createServer() {
         .slice(0, 2000);
     }
 
+    let couponsUpdated = false;
+    let nextCoupons: ShopCoupon[] = couponsList;
     if (appliedCoupon) {
-      const updatedCoupons = couponsList.map((c) =>
+      nextCoupons = couponsList.map((c) =>
         c.code === appliedCoupon!.code
           ? { ...c, usedCount: (c.usedCount || 0) + 1, updatedAt: nowIso }
           : c,
       );
-      saveShopCoupons(updatedCoupons);
+      saveShopCoupons(nextCoupons);
+      couponsUpdated = true;
     }
 
     const entry: ServiceInquiry = {
@@ -3224,6 +3334,10 @@ async function createServer() {
     const existing = loadInquiries();
     existing.unshift(entry);
     saveInquiries(existing.slice(0, 500));
+    if (couponsUpdated) {
+      await syncShopCouponsToFirestoreAdmin(nextCoupons);
+    }
+    await syncInquiryToFirestoreAdmin(entry);
 
     res.status(201).json({
       ok: true,
@@ -3241,7 +3355,7 @@ async function createServer() {
   });
 
   // Public customer review submission for a Shop product (held in Admin Inbox until approved)
-  app.post('/api/shop/products/:id/reviews', (req: Request, res: Response) => {
+  app.post('/api/shop/products/:id/reviews', async (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
     if (!checkInquiryRateLimit(ip)) {
       res.status(429).json({
@@ -3312,6 +3426,7 @@ async function createServer() {
     const existing = loadInquiries();
     existing.unshift(entry);
     saveInquiries(existing.slice(0, 500));
+    await syncInquiryToFirestoreAdmin(entry);
 
     res.status(201).json({
       ok: true,
@@ -3346,7 +3461,7 @@ async function createServer() {
     res.json({ content: loadSiteContent() });
   });
 
-  app.put('/api/admin/site-content', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/admin/site-content', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const current = loadSiteContent();
     const next = sanitizeSiteContent(req.body, current);
     if (
@@ -3356,19 +3471,21 @@ async function createServer() {
       safeUnlink(BRANDING_DIR, current.about.avatarUrl.slice('/api/branding/'.length));
     }
     saveSiteContent(next);
+    await syncSiteContentToFirestoreAdmin(next);
     res.json({ content: next });
   });
 
   app.post(
     '/api/admin/site-content/reset',
     requireAdmin,
-    (_req: AuthenticatedRequest, res: Response) => {
+    async (_req: AuthenticatedRequest, res: Response) => {
       const current = loadSiteContent();
       if (current.about.avatarUrl.startsWith('/api/branding/')) {
         safeUnlink(BRANDING_DIR, current.about.avatarUrl.slice('/api/branding/'.length));
       }
       const fresh = cloneDefaultSiteContent();
       saveSiteContent(fresh);
+      await syncSiteContentToFirestoreAdmin(fresh);
       res.json({ content: fresh });
     },
   );
@@ -3377,7 +3494,7 @@ async function createServer() {
     '/api/admin/site-content/avatar',
     requireAdmin,
     uploadBrandingImage.single('avatar'),
-    (req: AuthenticatedRequest, res: Response) => {
+    async (req: AuthenticatedRequest, res: Response) => {
       if (!req.file || !req.file.buffer) {
         res.status(400).json({ error: 'Please select a PNG, JPEG, or WebP image (max 5 MB).' });
         return;
@@ -3409,6 +3526,7 @@ async function createServer() {
         },
       };
       saveSiteContent(next);
+      await syncSiteContentToFirestoreAdmin(next);
       res.status(201).json({ avatarUrl, content: next });
     },
   );
@@ -3417,7 +3535,7 @@ async function createServer() {
   const ALLOWED_URGENCY = new Set<InquiryUrgency>(['standard', 'urgent']);
   const ALLOWED_STATUS = new Set<InquiryStatus>(['new', 'in_progress', 'replied', 'closed']);
 
-  app.post('/api/inquiries', (req: Request, res: Response) => {
+  app.post('/api/inquiries', async (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
     if (!checkInquiryRateLimit(ip)) {
       res.status(429).json({
@@ -3515,6 +3633,7 @@ async function createServer() {
     existing.unshift(entry);
     // Keep file bounded to last 500 inquiries
     saveInquiries(existing.slice(0, 500));
+    await syncInquiryToFirestoreAdmin(entry);
 
     res.status(201).json({
       ok: true,
@@ -3527,7 +3646,7 @@ async function createServer() {
   });
 
   // Public Custom App / Feature Proposal Request OR App Bug / Beta Report -> Admin Inbox
-  app.post('/api/requests', (req: Request, res: Response) => {
+  app.post('/api/requests', async (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
     if (!checkInquiryRateLimit(ip)) {
       res.status(429).json({
@@ -3626,6 +3745,7 @@ async function createServer() {
     const existing = loadInquiries();
     existing.unshift(entry);
     saveInquiries(existing.slice(0, 500));
+    await syncInquiryToFirestoreAdmin(entry);
 
     res.status(201).json({
       ok: true,
@@ -3639,7 +3759,7 @@ async function createServer() {
   });
 
   // Public app comment/review submission -> lands directly in the Admin Inbox
-  app.post('/api/apps/:id/feedback', (req: Request, res: Response) => {
+  app.post('/api/apps/:id/feedback', async (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
     if (!checkInquiryRateLimit(ip)) {
       res.status(429).json({
@@ -3706,6 +3826,7 @@ async function createServer() {
     const existing = loadInquiries();
     existing.unshift(entry);
     saveInquiries(existing.slice(0, 500));
+    await syncInquiryToFirestoreAdmin(entry);
 
     res.status(201).json({
       ok: true,
@@ -3756,7 +3877,7 @@ async function createServer() {
     res.json({ inquiries: items, unreadCount });
   });
 
-  app.patch('/api/admin/inquiries/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.patch('/api/admin/inquiries/:id', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const id = req.params.id;
     const body = (req.body || {}) as Record<string, unknown>;
     const items = loadInquiries();
@@ -3817,10 +3938,11 @@ async function createServer() {
 
     items[idx] = next;
     saveInquiries(items);
+    await syncInquiryToFirestoreAdmin(next);
     res.json({ inquiry: next });
   });
 
-  app.delete('/api/admin/inquiries/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.delete('/api/admin/inquiries/:id', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const id = req.params.id;
     const items = loadInquiries();
     const idx = items.findIndex((i) => i.id === id);
@@ -3828,8 +3950,9 @@ async function createServer() {
       res.status(404).json({ error: 'Inquiry not found.' });
       return;
     }
-    items.splice(idx, 1);
+    const [removed] = items.splice(idx, 1);
     saveInquiries(items);
+    await deleteInquiryFromFirestoreAdmin(id, removed?.referenceCode);
     res.json({ ok: true, id });
   });
 
@@ -3858,7 +3981,7 @@ async function createServer() {
     res.json({ logs: loadAdminLogs() });
   });
 
-  app.post('/api/admin/activity-logs', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/admin/activity-logs', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const action = typeof body.action === 'string' ? body.action.trim().slice(0, 48) : '';
     const targetType = typeof body.targetType === 'string' ? body.targetType.trim().slice(0, 32) : '';
@@ -3883,6 +4006,7 @@ async function createServer() {
     };
     const next = [created, ...loadAdminLogs()].slice(0, 200);
     saveAdminLogs(next);
+    await syncAdminLogToFirestoreAdmin(created);
     res.status(201).json({ log: created, logs: next });
   });
 

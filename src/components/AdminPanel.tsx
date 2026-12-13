@@ -803,7 +803,9 @@ export function AdminPanel({
               </span>
             </button>
             <p className="mt-2 text-center text-[11px] text-slate-500 dark:text-slate-400">
-              Recommended: Saves apps, services, and A–Z site edits permanently in Cloud Firestore.
+              {status?.serverCloudSync
+                ? 'Both Google Sign-In and Username/Password edits sync permanently to Cloud Firestore.'
+                : 'Google Sign-In syncs directly via browser. Username/Password also syncs permanently once server Firestore IAM access is enabled.'}
             </p>
           </div>
 
@@ -924,10 +926,10 @@ export function AdminPanel({
             <span>
               {siteContent.brand.name} Control Console · @{adminUsername}
             </span>
-            {cloudConnected && (
+            {(cloudConnected || status?.serverCloudSync) && (
               <span className="inline-flex items-center gap-1 rounded bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
                 <Cloud className="h-3 w-3" aria-hidden="true" />
-                Cloud Synced
+                {cloudConnected ? 'Cloud Synced' : 'Server Cloud Synced'}
               </span>
             )}
           </p>
@@ -1129,13 +1131,13 @@ export function AdminPanel({
         </div>
       </dl>
 
-      {/* Cloud Sync warning banner if signed in via local password only */}
-      {!cloudConnected && (
+      {/* Cloud Sync warning banner if neither Google Cloud Sync nor Server Cloud Sync is active */}
+      {!cloudConnected && !status?.serverCloudSync && (
         <div className="mt-5 flex flex-col gap-3 rounded-xl border border-amber-300 bg-amber-50/90 px-4 py-3.5 text-xs text-amber-950 sm:flex-row sm:items-center sm:justify-between dark:border-amber-400/30 dark:bg-amber-500/10 dark:text-amber-100">
           <p className="leading-relaxed">
-            <span className="font-semibold">Cloud Sync not connected:</span> Edits made without
-            Google Cloud sign-in only save to the temporary server disk and reset when Render
-            restarts.
+            <span className="font-semibold">Cloud Sync not active yet:</span> Grant Cloud Datastore
+            User access in Google Cloud IAM for permanent Username/Password sync, or connect Google
+            Cloud Sync now to save edits permanently to Cloud Firestore.
           </p>
           <button
             type="button"
