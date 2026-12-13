@@ -6,6 +6,8 @@ import {
   ClipboardList,
   Cloud,
   Download,
+  Eye,
+  EyeOff,
   History,
   Inbox,
   KeyRound,
@@ -50,6 +52,7 @@ import {
   loginAdmin,
   logoutAdmin,
   setupInitialAdmin,
+  updateAdminCredentials,
   updateSiteSettings,
 } from '../lib/api';
 import {
@@ -109,6 +112,7 @@ interface AdminPanelProps {
     | 'inbox'
     | 'activity'
     | 'contact'
+    | 'security'
     | null;
   onRequestedTabHandled?: () => void;
   onOpenShopPage: () => void;
@@ -166,6 +170,7 @@ export function AdminPanel({
     | 'inbox'
     | 'activity'
     | 'contact'
+    | 'security'
   >(requestedTab || 'manage');
   const [apps, setApps] = useState<AppRelease[]>([]);
   const [appsLoading, setAppsLoading] = useState(false);
@@ -195,6 +200,17 @@ export function AdminPanel({
   const [supportEmailInput, setSupportEmailInput] = useState(contactSettings.email);
   const [savingContact, setSavingContact] = useState(false);
   const [contactError, setContactError] = useState<string | null>(null);
+
+  // Admin login username & password management state
+  const [credUsername, setCredUsername] = useState('');
+  const [credCurrentPassword, setCredCurrentPassword] = useState('');
+  const [credNewPassword, setCredNewPassword] = useState('');
+  const [credConfirmPassword, setCredConfirmPassword] = useState('');
+  const [showCurrentPwd, setShowCurrentPwd] = useState(false);
+  const [showNewPwd, setShowNewPwd] = useState(false);
+  const [savingCreds, setSavingCreds] = useState(false);
+  const [credError, setCredError] = useState<string | null>(null);
+  const [credSuccess, setCredSuccess] = useState<string | null>(null);
 
   useEffect(() => {
     setFbUrlInput(contactSettings.facebookUrl);
@@ -266,6 +282,9 @@ export function AdminPanel({
     try {
       const s = await fetchAuthStatus(token);
       setStatus(s);
+      if (s.localUsername) {
+        setCredUsername((prev) => prev || s.localUsername || '');
+      }
       if (!s.authenticated && token && !cloudConnected) {
         onAuthChange(null);
       }
@@ -273,6 +292,62 @@ export function AdminPanel({
       setAuthError(err instanceof Error ? err.message : 'Unable to reach auth server.');
     } finally {
       setStatusLoading(false);
+    }
+  };
+
+  const handleSaveCredentials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authToken) return;
+    setCredError(null);
+    setCredSuccess(null);
+
+    const cleanedUser = credUsername.trim();
+    if (!/^[a-zA-Z0-9._-]{3,32}$/.test(cleanedUser)) {
+      setCredError(
+        'Username must be 3–32 characters using letters, numbers, dots, hyphens, or underscores.',
+      );
+      return;
+    }
+    if (status?.configured && !cloudConnected && !credCurrentPassword) {
+      setCredError('Enter your current password to confirm credential changes.');
+      return;
+    }
+    if (credNewPassword.length < 8 || credNewPassword.length > 128 || !credNewPassword.trim()) {
+      setCredError('New password must be 8–128 characters and cannot be blank spaces.');
+      return;
+    }
+    if (credNewPassword !== credConfirmPassword) {
+      setCredError('New password and confirmation do not match.');
+      return;
+    }
+
+    setSavingCreds(true);
+    try {
+      const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
+      const res = await updateAdminCredentials(
+        {
+          username: cleanedUser,
+          newPassword: credNewPassword,
+          ...(credCurrentPassword ? { currentPassword: credCurrentPassword } : {}),
+        },
+        activeToken,
+      );
+      if (res.token) {
+        onAuthChange({ token: res.token, username: res.username, provider: 'server' });
+      }
+      setCredUsername(res.username);
+      setCredCurrentPassword('');
+      setCredNewPassword('');
+      setCredConfirmPassword('');
+      await loadStatus(res.token || activeToken);
+      const msg = `Admin login updated for @${res.username}.`;
+      setCredSuccess(msg);
+      recordAdminLog('update', 'auth', 'credentials', `Updated admin login username to @${res.username}`);
+      onNotify(msg);
+    } catch (err) {
+      setCredError(err instanceof Error ? err.message : 'Unable to update admin credentials.');
+    } finally {
+      setSavingCreds(false);
     }
   };
 
@@ -476,6 +551,7 @@ export function AdminPanel({
 
   useEffect(() => {
     if (authToken) {
+      void loadStatus(authToken);
       void loadAdminCatalog(authToken);
       void loadAdminInquiries(authToken);
       void loadDownloadStats(authToken);
@@ -487,6 +563,11 @@ export function AdminPanel({
       setInquiries([]);
       setDownloadStats([]);
       setAdminLogs([]);
+      setCredCurrentPassword('');
+      setCredNewPassword('');
+      setCredConfirmPassword('');
+      setCredError(null);
+      setCredSuccess(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authToken, cloudConnected]);
@@ -977,6 +1058,19 @@ export function AdminPanel({
               <Mail className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Contact</span>
             </button>
+            <button
+              type="button"
+              data-testid="admin-tab-security"
+              onClick={() => setActiveTab('security')}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activeTab === 'security'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1a2240] dark:text-white dark:shadow-none'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              <KeyRound className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+              <span>Login &amp; Pass</span>
+            </button>
           </div>
 
           {onEdit3DStage && (
@@ -1404,6 +1498,214 @@ export function AdminPanel({
               </button>
             </div>
           </form>
+        </section>
+      ) : activeTab === 'security' ? (
+        /* Admin Login Username & Password Settings Tab */
+        <section
+          aria-label="Admin username and password settings"
+          data-testid="admin-security-section"
+          className="mt-8 rounded-2xl border border-slate-200 bg-white p-6 shadow-xs sm:p-8 dark:border-slate-400/14 dark:bg-[#0d1225] dark:shadow-none"
+        >
+          <div className="mb-6 flex flex-col gap-2 border-b border-slate-200 pb-5 sm:flex-row sm:items-center sm:justify-between dark:border-slate-400/12">
+            <div>
+              <h2 className="font-display text-xl font-bold text-slate-900 dark:text-slate-50">
+                Admin Username &amp; Password
+              </h2>
+              <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+                Set or change the local login username and password used to sign into this Admin Console.
+              </p>
+            </div>
+            <span className="inline-flex items-center gap-1.5 self-start rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-xs text-slate-700 dark:border-slate-400/18 dark:bg-[#111730] dark:text-slate-200">
+              <KeyRound className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-300" aria-hidden="true" />
+              <span>
+                {status?.localUsername
+                  ? `Current local user: @${status.localUsername}`
+                  : 'No local username set yet'}
+              </span>
+            </span>
+          </div>
+
+          {status?.envManaged && (
+            <div className="mb-5 max-w-xl rounded-xl border border-amber-300 bg-amber-50/90 px-4 py-3 text-xs leading-relaxed text-amber-950 dark:border-amber-400/30 dark:bg-amber-500/10 dark:text-amber-100">
+              <span className="font-semibold">Bootstrap Secret Active:</span> Server <span className="font-mono">ADMIN_PASSWORD</span> is configured in Secrets. Saving a new username and password below immediately overrides it for local login on this server.
+            </div>
+          )}
+
+          <form onSubmit={handleSaveCredentials} noValidate className="max-w-xl space-y-5">
+              {credError && (
+                <p
+                  role="alert"
+                  data-testid="admin-cred-error"
+                  className="rounded-lg border border-orange-300 bg-orange-50 px-4 py-3 text-xs text-orange-800 dark:border-orange-400/35 dark:bg-orange-500/10 dark:text-orange-200"
+                >
+                  {credError}
+                </p>
+              )}
+
+              {credSuccess && (
+                <p
+                  role="status"
+                  data-testid="admin-cred-success"
+                  className="rounded-lg border border-emerald-300 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-800 dark:border-emerald-400/35 dark:bg-emerald-500/10 dark:text-emerald-200"
+                >
+                  {credSuccess}
+                </p>
+              )}
+
+              <div>
+                <label
+                  htmlFor="admin-cred-username"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  New Admin Username
+                </label>
+                <input
+                  id="admin-cred-username"
+                  data-testid="admin-cred-username"
+                  type="text"
+                  required
+                  minLength={3}
+                  maxLength={32}
+                  autoComplete="username"
+                  value={credUsername}
+                  onChange={(e) => setCredUsername(e.target.value)}
+                  placeholder="zenthionix"
+                  className="mt-1.5 min-h-[42px] w-full rounded-lg border border-slate-300 bg-slate-50 px-3.5 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:bg-white focus:outline-none dark:border-slate-400/18 dark:bg-[#090d1c] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-cyan-400/60 dark:focus:bg-[#090d1c]"
+                />
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  3–32 characters using letters, numbers, dots, hyphens, or underscores.
+                </p>
+              </div>
+
+              {status?.configured && !cloudConnected ? (
+                <div>
+                  <label
+                    htmlFor="admin-cred-current-password"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Current Password
+                  </label>
+                  <div className="relative mt-1.5">
+                    <input
+                      id="admin-cred-current-password"
+                      data-testid="admin-cred-current-password"
+                      type={showCurrentPwd ? 'text' : 'password'}
+                      required
+                      autoComplete="current-password"
+                      value={credCurrentPassword}
+                      onChange={(e) => setCredCurrentPassword(e.target.value)}
+                      placeholder="Enter your existing password"
+                      className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-slate-50 pl-3.5 pr-10 text-sm text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:bg-white focus:outline-none dark:border-slate-400/18 dark:bg-[#090d1c] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-cyan-400/60 dark:focus:bg-[#090d1c]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCurrentPwd((v) => !v)}
+                      aria-label={showCurrentPwd ? 'Hide current password' : 'Show current password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer dark:hover:text-slate-200"
+                    >
+                      {showCurrentPwd ? (
+                        <EyeOff className="h-4 w-4" aria-hidden="true" />
+                      ) : (
+                        <Eye className="h-4 w-4" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-lg border border-cyan-500/25 bg-cyan-50/70 px-3.5 py-2.5 text-[11px] text-cyan-900 dark:border-cyan-400/25 dark:bg-cyan-400/10 dark:text-cyan-100">
+                  {cloudConnected
+                    ? 'Verified via Google Admin session — you can set or reset your local login username & password directly.'
+                    : 'No local login has been configured yet — save below to set your first local username & password.'}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <label
+                    htmlFor="admin-cred-new-password"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    New Password
+                  </label>
+                  <div className="relative mt-1.5">
+                    <input
+                      id="admin-cred-new-password"
+                      data-testid="admin-cred-new-password"
+                      type={showNewPwd ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      maxLength={128}
+                      autoComplete="new-password"
+                      value={credNewPassword}
+                      onChange={(e) => setCredNewPassword(e.target.value)}
+                      placeholder="Min 8 characters"
+                      className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-slate-50 pl-3.5 pr-10 text-sm text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:bg-white focus:outline-none dark:border-slate-400/18 dark:bg-[#090d1c] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-cyan-400/60 dark:focus:bg-[#090d1c]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPwd((v) => !v)}
+                      aria-label={showNewPwd ? 'Hide new password' : 'Show new password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer dark:hover:text-slate-200"
+                    >
+                      {showNewPwd ? (
+                        <EyeOff className="h-4 w-4" aria-hidden="true" />
+                      ) : (
+                        <Eye className="h-4 w-4" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="admin-cred-confirm-password"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Confirm New Password
+                  </label>
+                  <input
+                    id="admin-cred-confirm-password"
+                    data-testid="admin-cred-confirm-password"
+                    type={showNewPwd ? 'text' : 'password'}
+                    required
+                    minLength={8}
+                    maxLength={128}
+                    autoComplete="new-password"
+                    value={credConfirmPassword}
+                    onChange={(e) => setCredConfirmPassword(e.target.value)}
+                    placeholder="Repeat new password"
+                    className="mt-1.5 min-h-[42px] w-full rounded-lg border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-cyan-500 focus:bg-white focus:outline-none dark:border-slate-400/18 dark:bg-[#090d1c] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-cyan-400/60 dark:focus:bg-[#090d1c]"
+                  />
+                </div>
+              </div>
+
+              <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                Saving updates your server login immediately, hashes your password with salted scrypt, and logs out any other active local sessions.
+              </p>
+
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <button
+                  type="submit"
+                  disabled={savingCreds}
+                  data-testid="admin-cred-submit"
+                  className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-cyan-600 px-5 py-2 text-sm font-semibold text-white transition-colors hover:bg-cyan-700 disabled:opacity-60 cursor-pointer dark:bg-cyan-400 dark:text-[#070913] dark:hover:bg-cyan-300"
+                >
+                  {savingCreds ? (
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Save className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  <span>{savingCreds ? 'Updating…' : 'Update Username & Password'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('manage')}
+                  className="min-h-[42px] rounded-lg border border-slate-200 bg-slate-50 px-4 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 cursor-pointer dark:border-slate-400/18 dark:bg-transparent dark:text-slate-300 dark:hover:text-white"
+                >
+                  Back to apps
+                </button>
+              </div>
+            </form>
         </section>
       ) : (
         /* Manage Existing Apps + Download Analytics Dashboard */

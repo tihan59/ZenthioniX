@@ -72,7 +72,13 @@ import { DATE_KEY_RE, sanitizeDailyDownloadRecords } from '../utils/downloadStat
 export const ADMIN_BOOTSTRAP_EMAIL = 'zenthionixhelp@gmail.com';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const configuredDatabaseId =
+  typeof firebaseConfig.firestoreDatabaseId === 'string'
+    ? firebaseConfig.firestoreDatabaseId.trim()
+    : '';
+export const db = configuredDatabaseId
+  ? getFirestore(app, configuredDatabaseId)
+  : getFirestore(app);
 export const auth = getAuth(app);
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -130,16 +136,19 @@ export function handleFirestoreError(
 }
 
 // Validate Firestore connectivity once on module boot
-async function testConnection() {
+async function testConnection(): Promise<boolean> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
+    return true;
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Please check your Firebase configuration.');
+      return false;
     }
+    return true;
   }
 }
-void testConnection();
+const firestoreConnectionPromise: Promise<boolean> = testConnection();
 
 export function isVerifiedFirebaseUser(user: User | null): boolean {
   return Boolean(user && user.emailVerified === true);
@@ -277,6 +286,9 @@ function mapDocToAppRelease(id: string, data: Record<string, unknown>): AppRelea
 // ---------------- APPS COLLECTION ----------------
 
 export async function fetchPublishedAppsFromFirestore(): Promise<AppRelease[]> {
+  if (!(await firestoreConnectionPromise)) {
+    throw new Error('Firestore database unavailable (offline).');
+  }
   const path = 'apps';
   try {
     const q = query(collection(db, path), where('published', '==', true), limit(50));
@@ -533,6 +545,9 @@ export async function fetchServicesFromFirestore(): Promise<{
   initialized: boolean;
   services: CyberService[];
 }> {
+  if (!(await firestoreConnectionPromise)) {
+    throw new Error('Firestore database unavailable (offline).');
+  }
   try {
     const metaSnap = await getDoc(doc(db, 'config', 'servicesMeta'));
     const initialized = metaSnap.exists() && Boolean(metaSnap.data()?.initialized);
@@ -703,6 +718,9 @@ export async function fetchGuidesFromFirestore(): Promise<{
   initialized: boolean;
   guides: SafetyGuide[];
 }> {
+  if (!(await firestoreConnectionPromise)) {
+    throw new Error('Firestore database unavailable (offline).');
+  }
   try {
     const metaSnap = await getDoc(doc(db, 'config', 'guidesMeta'));
     const initialized = metaSnap.exists() && Boolean(metaSnap.data()?.initialized);
@@ -865,6 +883,9 @@ export async function removeGuideFromFirestore(
 // ---------------- CONFIG DOCUMENTS ----------------
 
 export async function fetchSiteContentFromFirestore(): Promise<SiteContentSettings | null> {
+  if (!(await firestoreConnectionPromise)) {
+    throw new Error('Firestore database unavailable (offline).');
+  }
   const docPath = 'config/siteContent';
   try {
     const snap = await getDoc(doc(db, 'config', 'siteContent'));
@@ -893,6 +914,9 @@ export async function saveSiteContentToFirestore(content: SiteContentSettings): 
 }
 
 export async function fetchContactSettingsFromFirestore(): Promise<SiteContactSettings | null> {
+  if (!(await firestoreConnectionPromise)) {
+    throw new Error('Firestore database unavailable (offline).');
+  }
   const docPath = 'config/contact';
   try {
     const snap = await getDoc(doc(db, 'config', 'contact'));
@@ -937,6 +961,9 @@ export async function saveContactSettingsToFirestore(
 }
 
 export async function fetchStage3DSettingsFromFirestore(): Promise<Stage3DSettings | null> {
+  if (!(await firestoreConnectionPromise)) {
+    throw new Error('Firestore database unavailable (offline).');
+  }
   const docPath = 'config/stage';
   try {
     const snap = await getDoc(doc(db, 'config', 'stage'));
@@ -1459,6 +1486,9 @@ function docToShopProduct(id: string, data: Record<string, unknown>): ShopProduc
 }
 
 export async function fetchShopConfigFromFirestore(): Promise<ShopConfig | null> {
+  if (!(await firestoreConnectionPromise)) {
+    throw new Error('Firestore database unavailable (offline).');
+  }
   const docPath = 'config/shopConfig';
   try {
     const snap = await getDoc(doc(db, 'config', 'shopConfig'));
@@ -1473,6 +1503,9 @@ export async function fetchShopProductsFromFirestore(): Promise<{
   initialized: boolean;
   products: ShopProduct[];
 }> {
+  if (!(await firestoreConnectionPromise)) {
+    throw new Error('Firestore database unavailable (offline).');
+  }
   const path = 'shopProducts';
   try {
     const metaSnap = await getDoc(doc(db, 'config', 'shopConfig'));

@@ -761,6 +761,9 @@ async function createServer() {
       authenticated: Boolean(current),
       username: current?.username || null,
       authProvider: current?.provider || null,
+      localUsername: current
+        ? stored?.username || (envManaged ? BOOTSTRAP_ADMIN_USERNAME : null)
+        : null,
     });
   });
 
@@ -836,7 +839,19 @@ async function createServer() {
       return;
     }
 
-    // process.env.ADMIN_PASSWORD always overrides claimed fallback hash
+    const stored = readStoredAdminAuth();
+    if (stored) {
+      const userOk = constantTimeStringEqual(username, stored.username.toLowerCase());
+      const passOk = verifyPassword(password, stored);
+      if (!userOk || !passOk) {
+        res.status(401).json({ error: 'Invalid admin username or password.' });
+        return;
+      }
+      const token = mintSessionToken(stored.username);
+      res.json({ token, username: stored.username, authProvider: 'server' });
+      return;
+    }
+
     if (isEnvAdminConfigured()) {
       const envPassword = process.env.ADMIN_PASSWORD!.trim();
       const userOk = constantTimeStringEqual(username, BOOTSTRAP_ADMIN_USERNAME);
@@ -850,23 +865,9 @@ async function createServer() {
       return;
     }
 
-    const stored = readStoredAdminAuth();
-    if (!stored) {
-      res.status(409).json({
-        error: 'No admin account has been set up yet. Complete the first-run setup above.',
-      });
-      return;
-    }
-
-    const userOk = constantTimeStringEqual(username, stored.username.toLowerCase());
-    const passOk = verifyPassword(password, stored);
-    if (!userOk || !passOk) {
-      res.status(401).json({ error: 'Invalid admin username or password.' });
-      return;
-    }
-
-    const token = mintSessionToken(stored.username);
-    res.json({ token, username: stored.username, authProvider: 'server' });
+    res.status(409).json({
+      error: 'No admin account has been set up yet. Complete the first-run setup above.',
+    });
   });
 
   app.post('/api/auth/logout', (req, res) => {
@@ -876,6 +877,86 @@ async function createServer() {
       activeSessions.delete(token);
     }
     res.json({ ok: true });
+  });
+
+  // Update admin username & password from inside the authenticated Admin Console
+  app.post('/api/auth/credentials', requireAdmin, (req: AuthenticatedRequest, res) => {
+    const ip = req.ip || 'unknown';
+    if (!checkAuthRateLimit(ip)) {
+      res.status(429).json({ error: 'Too many credential attempts. Please wait and try again.' });
+      return;
+    }
+
+    const newUsername =
+      typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    const currentPassword =
+      typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+
+    if (!USERNAME_RE.test(newUsername)) {
+      res.status(400).json({
+        error:
+          'Username must be 3–32 characters using letters, numbers, dots, hyphens, or underscores.',
+      });
+      return;
+    }
+    if (newPassword.length < 8 || newPassword.length > 128 || !newPassword.trim()) {
+      res.status(400).json({
+        error: 'New password must be 8–128 characters and cannot be blank spaces.',
+      });
+      return;
+    }
+
+    const stored = readStoredAdminAuth();
+    const envConfigured = isEnvAdminConfigured();
+    const verifyAgainstExisting = (candidate: string): boolean => {
+      if (stored) return verifyPassword(candidate, stored);
+      if (envConfigured) return constantTimeStringEqual(candidate, process.env.ADMIN_PASSWORD!.trim());
+      return true;
+    };
+
+    if (stored || envConfigured) {
+      if (req.authProvider !== 'firebase') {
+        if (!currentPassword || !verifyAgainstExisting(currentPassword)) {
+          res.status(401).json({ error: 'Current password is incorrect.' });
+          return;
+        }
+      } else if (currentPassword.length > 0 && !verifyAgainstExisting(currentPassword)) {
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+    }
+
+    const { salt, hash } = hashPassword(newPassword);
+    const record: StoredAdminAuth = {
+      username: newUsername,
+      salt,
+      hash,
+      claimedAt: stored?.claimedAt || new Date().toISOString(),
+    };
+
+    try {
+      const tmpPath = `${ADMIN_AUTH_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(record, null, 2), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      fs.renameSync(tmpPath, ADMIN_AUTH_FILE);
+    } catch {
+      res.status(500).json({ error: 'Unable to save updated admin credentials.' });
+      return;
+    }
+
+    // Rotate active server sessions so old credentials/tokens cannot be reused
+    activeSessions.clear();
+    const newToken =
+      req.authProvider === 'server' ? mintSessionToken(newUsername) : null;
+
+    res.json({
+      ok: true,
+      username: newUsername,
+      token: newToken,
+    });
   });
 
   // ---------------- PUBLIC CATALOG & FILE ROUTES ----------------
@@ -3852,6 +3933,27 @@ async function createServer() {
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
+      plugins: [
+        {
+          name: 'disable-hmr-websocket-client',
+          transform(code, id) {
+            if (id.includes('vite/dist/client/client.mjs')) {
+              const patched = code.replace(
+                /const transport = normalizeModuleRunnerTransport\(\(\(\) => \{[\s\S]*?\}\)\(\)\);/,
+                `const transport = normalizeModuleRunnerTransport({
+  async connect() {},
+  async disconnect() {},
+  send() {},
+});`,
+              );
+              if (patched !== code) {
+                return { code: patched, map: null };
+              }
+            }
+            return null;
+          },
+        },
+      ],
       server: {
         middlewareMode: true,
         hmr: false,

@@ -76,6 +76,7 @@ export interface AuthStatus {
   authenticated: boolean;
   username: string | null;
   authProvider: 'server' | 'firebase' | null;
+  localUsername?: string | null;
 }
 
 export type ChassisFinish = 'obsidian' | 'indigo' | 'copper';

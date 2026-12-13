@@ -95,6 +95,21 @@ export async function logoutAdmin(token: string | null): Promise<void> {
   }).catch(() => undefined);
 }
 
+export async function updateAdminCredentials(
+  payload: { username: string; newPassword: string; currentPassword?: string },
+  token: string,
+): Promise<{ ok: boolean; username: string; token: string | null }> {
+  const resp = await fetch('/api/auth/credentials', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders(token),
+    },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
 export function uploadAppWithProgress(
   method: 'POST' | 'PUT',
   url: string,
