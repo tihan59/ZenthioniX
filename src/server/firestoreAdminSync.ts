@@ -51,6 +51,14 @@ export interface StoredAdminAuthRecord {
   claimedAt: string;
 }
 
+export type MediaBucket = 'icons' | 'screenshots' | 'branding';
+
+export interface MediaDirectories {
+  iconsDir: string;
+  screenshotsDir: string;
+  brandingDir: string;
+}
+
 export interface HydrationTargets {
   adminAuthFile: string;
   catalogFile: string;
@@ -65,7 +73,10 @@ export interface HydrationTargets {
   inquiriesFile: string;
   downloadStatsFile: string;
   adminLogsFile: string;
+  mediaDirs?: MediaDirectories;
 }
+
+const MAX_CLOUD_MEDIA_BYTES = 700 * 1024; // ~933 KB base64, safely under Firestore 1 MiB limit
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1145,6 +1156,98 @@ export async function syncAdminLogToFirestoreAdmin(entry: AdminActivityLog): Pro
   return writeAdminLogToFirestore(db, entry);
 }
 
+// ---------------- SERVER MEDIA BINARY PERSISTENCE (ICONS / SCREENSHOTS / BRANDING) ----------------
+
+function mediaDocId(bucket: MediaBucket, filename: string): string | null {
+  const base = path.basename(filename.trim());
+  if (!base || base !== filename.trim() || base.includes('..') || !/^[a-zA-Z0-9._-]+$/.test(base)) {
+    return null;
+  }
+  return safeDocId(`${bucket}__${base}`, bucket);
+}
+
+function resolveSafeMediaDest(baseDir: string, filename: string): string | null {
+  const base = path.basename(filename.trim());
+  if (!base || base !== filename.trim() || base.includes('..') || !/^[a-zA-Z0-9._-]+$/.test(base)) {
+    return null;
+  }
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedDest = path.resolve(resolvedBase, base);
+  if (!resolvedDest.startsWith(resolvedBase + path.sep)) return null;
+  return resolvedDest;
+}
+
+export async function saveServerMediaToFirestoreAdmin(
+  bucket: MediaBucket,
+  filename: string,
+  buffer: Buffer,
+  mimeType: string,
+): Promise<boolean> {
+  if (!buffer || buffer.length === 0 || buffer.length > MAX_CLOUD_MEDIA_BYTES) {
+    return false;
+  }
+  const docId = mediaDocId(bucket, filename);
+  if (!docId) return false;
+  const db = await ensureServerFirestoreReady({ forceProbe: true });
+  if (!db) return false;
+  try {
+    await db.collection('serverMedia').doc(docId).set({
+      bucket,
+      filename: path.basename(filename.trim()),
+      mimeType,
+      sizeBytes: buffer.length,
+      dataBase64: buffer.toString('base64'),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return true;
+  } catch (err) {
+    handleAdminSyncError(`saveMedia:${docId}`, err);
+    return false;
+  }
+}
+
+export async function deleteServerMediaFromFirestoreAdmin(
+  bucket: MediaBucket,
+  filename: string,
+): Promise<boolean> {
+  const docId = mediaDocId(bucket, filename);
+  if (!docId) return false;
+  const db = await ensureServerFirestoreReady({ forceProbe: true });
+  if (!db) return false;
+  try {
+    await db.collection('serverMedia').doc(docId).delete();
+    return true;
+  } catch (err) {
+    handleAdminSyncError(`deleteMedia:${docId}`, err);
+    return false;
+  }
+}
+
+export async function loadServerMediaFromFirestoreAdmin(
+  bucket: MediaBucket,
+  filename: string,
+): Promise<{ buffer: Buffer; mimeType: string } | null> {
+  const docId = mediaDocId(bucket, filename);
+  if (!docId) return null;
+  const db = await ensureServerFirestoreReady({ forceProbe: true });
+  if (!db) return null;
+  try {
+    const snap = await db.collection('serverMedia').doc(docId).get();
+    if (!snap.exists) return null;
+    const data = snap.data() as Record<string, unknown> | undefined;
+    if (!data || typeof data.dataBase64 !== 'string' || !data.dataBase64) {
+      return null;
+    }
+    const buf = Buffer.from(data.dataBase64, 'base64');
+    if (buf.length === 0) return null;
+    const mimeType = typeof data.mimeType === 'string' && data.mimeType ? data.mimeType : 'image/png';
+    return { buffer: buf, mimeType };
+  } catch (err) {
+    handleAdminSyncError(`loadMedia:${docId}`, err);
+    return null;
+  }
+}
+
 // ---------------- STARTUP & ON-READY HYDRATION + LOCAL BACKFILL ----------------
 
 async function reconcileCloudStateOnReady(
@@ -1595,6 +1698,79 @@ async function reconcileCloudStateOnReady(
             { adminLogsInitialized: true, updatedAt: FieldValue.serverTimestamp() },
             { merge: true },
           );
+        }
+      }
+    }
+
+    // 12. Uploaded Server Media (icons, screenshots, branding avatars)
+    if (targets.mediaDirs) {
+      const dirForBucket: Record<MediaBucket, string> = {
+        icons: targets.mediaDirs.iconsDir,
+        screenshots: targets.mediaDirs.screenshotsDir,
+        branding: targets.mediaDirs.brandingDir,
+      };
+      const mediaSnap = await db.collection('serverMedia').get();
+      const cloudMediaKeys = new Set<string>();
+      for (const mDoc of mediaSnap.docs) {
+        const data = mDoc.data() as Record<string, unknown>;
+        const bucket = data.bucket;
+        const filename = typeof data.filename === 'string' ? data.filename : '';
+        const b64 = typeof data.dataBase64 === 'string' ? data.dataBase64 : '';
+        if (
+          (bucket !== 'icons' && bucket !== 'screenshots' && bucket !== 'branding') ||
+          !filename ||
+          !b64
+        ) {
+          continue;
+        }
+        cloudMediaKeys.add(`${bucket}:${filename}`);
+        const dest = resolveSafeMediaDest(dirForBucket[bucket], filename);
+        if (dest && !fs.existsSync(dest)) {
+          try {
+            const buf = Buffer.from(b64, 'base64');
+            if (buf.length > 0) {
+              fs.writeFileSync(dest, buf, { mode: 0o644 });
+            }
+          } catch {
+            // ignore disk restore failure
+          }
+        }
+      }
+
+      // Backfill any pre-existing local media files missing from Firestore
+      for (const [bucket, dirPath] of Object.entries(dirForBucket) as Array<[MediaBucket, string]>) {
+        if (!fs.existsSync(dirPath)) continue;
+        for (const entry of fs.readdirSync(dirPath)) {
+          if (cloudMediaKeys.has(`${bucket}:${entry}`)) continue;
+          const filePath = resolveSafeMediaDest(dirPath, entry);
+          if (!filePath || !fs.existsSync(filePath)) continue;
+          try {
+            const stat = fs.statSync(filePath);
+            if (!stat.isFile() || stat.size === 0 || stat.size > MAX_CLOUD_MEDIA_BYTES) continue;
+            const ext = path.extname(entry).toLowerCase();
+            const mime =
+              ext === '.png'
+                ? 'image/png'
+                : ext === '.webp'
+                  ? 'image/webp'
+                  : ext === '.jpg' || ext === '.jpeg'
+                    ? 'image/jpeg'
+                    : null;
+            if (!mime) continue;
+            const docId = mediaDocId(bucket, entry);
+            if (!docId) continue;
+            const buf = fs.readFileSync(filePath);
+            await db.collection('serverMedia').doc(docId).set({
+              bucket,
+              filename: entry,
+              mimeType: mime,
+              sizeBytes: buf.length,
+              dataBase64: buf.toString('base64'),
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+          } catch {
+            // ignore backfill error
+          }
         }
       }
     }

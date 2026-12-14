@@ -30,6 +30,15 @@ function authHeaders(token: string | null): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+export class ApiHttpError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiHttpError';
+    this.status = status;
+  }
+}
+
 async function parseJsonResponse<T>(resp: Response): Promise<T> {
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
@@ -37,7 +46,7 @@ async function parseJsonResponse<T>(resp: Response): Promise<T> {
       typeof (data as { error?: unknown })?.error === 'string'
         ? (data as { error: string }).error
         : `Request failed (${resp.status})`;
-    throw new Error(msg);
+    throw new ApiHttpError(msg, resp.status);
   }
   return data as T;
 }
@@ -325,7 +334,14 @@ export async function submitServiceInquiry(payload: {
   message: string;
   authorized: boolean;
   companyWebsite?: string; // honeypot
-}): Promise<{ ok: boolean; id?: string; referenceCode: string; inquiry?: ServiceInquiry; message: string }> {
+}): Promise<{
+  ok: boolean;
+  id?: string;
+  referenceCode: string;
+  cloudSynced?: boolean;
+  inquiry?: ServiceInquiry;
+  message: string;
+}> {
   const resp = await fetch('/api/inquiries', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -343,7 +359,14 @@ export async function submitAppFeedback(
     rating?: number;
     website?: string; // honeypot
   },
-): Promise<{ ok: boolean; id?: string; referenceCode: string; inquiry?: ServiceInquiry; message: string }> {
+): Promise<{
+  ok: boolean;
+  id?: string;
+  referenceCode: string;
+  cloudSynced?: boolean;
+  inquiry?: ServiceInquiry;
+  message: string;
+}> {
   const resp = await fetch(`/api/apps/${encodeURIComponent(appId)}/feedback`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -406,7 +429,14 @@ export async function submitAppRequest(payload: {
   urgency: InquiryUrgency;
   description: string;
   companyWebsite?: string;
-}): Promise<{ ok: boolean; id?: string; referenceCode: string; inquiry?: ServiceInquiry; message: string }> {
+}): Promise<{
+  ok: boolean;
+  id?: string;
+  referenceCode: string;
+  cloudSynced?: boolean;
+  inquiry?: ServiceInquiry;
+  message: string;
+}> {
   const resp = await fetch('/api/requests', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -676,6 +706,7 @@ export async function submitShopOrderInquiry(payload: {
   ok: boolean;
   id?: string;
   referenceCode: string;
+  cloudSynced?: boolean;
   inquiry?: ServiceInquiry;
   message: string;
 }> {
@@ -696,7 +727,12 @@ export async function trackShopOrder(refCode: string): Promise<OrderTrackingStat
 export async function cancelShopOrder(
   refCode: string,
   reason?: string,
-): Promise<{ ok: boolean; tracking: OrderTrackingStatus; inquiry: ServiceInquiry }> {
+): Promise<{
+  ok: boolean;
+  cloudSynced?: boolean;
+  tracking: OrderTrackingStatus;
+  inquiry: ServiceInquiry;
+}> {
   const resp = await fetch(`/api/shop/orders/${encodeURIComponent(refCode.trim())}/cancel`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -719,6 +755,7 @@ export async function submitOrderReturnRequest(
   ok: boolean;
   id?: string;
   referenceCode: string;
+  cloudSynced?: boolean;
   inquiry?: ServiceInquiry;
   message: string;
 }> {
@@ -840,6 +877,7 @@ export async function submitShopProductReview(
   ok: boolean;
   id?: string;
   referenceCode: string;
+  cloudSynced?: boolean;
   inquiry?: ServiceInquiry;
   message: string;
 }> {

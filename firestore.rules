@@ -97,6 +97,17 @@ service cloud.firestore {
         );
     }
 
+    function isSafeAvatarUrl(url) {
+      return url is string &&
+        url.size() <= 300 &&
+        !url.matches('.*[.][.].*') &&
+        (
+          url == '' ||
+          url.matches('^/(src/assets/images|api/branding|assets)/[a-zA-Z0-9._/-]+$') ||
+          url.matches('^https://[^\\s"<>]+$')
+        );
+    }
+
     function isSafeHttpsOrEmpty(url, maxLen) {
       return url is string &&
         url.size() <= maxLen &&
@@ -460,7 +471,7 @@ service cloud.firestore {
         data.about.keys().hasOnly(['heading', 'name', 'avatarUrl', 'bioLines']) &&
         data.about.heading is string && data.about.heading.size() <= 60 &&
         data.about.name is string && data.about.name.size() <= 80 &&
-        isSafeAppIconUrl(data.about.avatarUrl) &&
+        isSafeAvatarUrl(data.about.avatarUrl) &&
         data.about.bioLines is list && data.about.bioLines.size() <= 10 &&
         (data.about.bioLines.size() == 0 || data.about.bioLines[0] is string) &&
         data.installGuide is map &&
@@ -602,7 +613,8 @@ service cloud.firestore {
       data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
       data.contactMethod is string && data.contactMethod.size() <= 16 && data.contactMethod in ['whatsapp', 'email', 'facebook', 'none'] &&
       data.contactValue is string && data.contactValue.size() <= 160 &&
-      (data.kind in ['app_review', 'shop_review'] || (data.contactMethod != 'none' && data.contactValue.size() >= 3)) &&
+      (data.kind in ['app_review', 'shop_review', 'bug_report'] || data.contactMethod != 'none') &&
+      (data.contactMethod == 'none' || data.contactValue.size() >= 3) &&
       data.serviceId is string && data.serviceId.size() >= 1 && data.serviceId.size() <= 120 &&
         data.serviceId.matches('^[a-zA-Z0-9:_.-]+$') &&
       data.serviceTitle is string && data.serviceTitle.size() >= 1 && data.serviceTitle.size() <= 120 &&

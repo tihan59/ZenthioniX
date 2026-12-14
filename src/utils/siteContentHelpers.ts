@@ -14,7 +14,7 @@ export const MAX_INSTALL_STEPS = 12;
 export const MAX_LEGAL_SECTIONS = 15;
 
 const SAFE_BRANDING_PATH_RE = /^\/api\/branding\/[a-zA-Z0-9._-]{1,120}$/;
-const SAFE_LOCAL_ASSET_RE = /^\/assets\/[a-zA-Z0-9._/-]{1,160}$/;
+const SAFE_LOCAL_ASSET_RE = /^\/(?:src\/assets\/images|assets)\/[a-zA-Z0-9._/-]{1,160}$/;
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
 export function isSafeAvatarUrl(raw: unknown): raw is string {
@@ -27,7 +27,7 @@ export function isSafeAvatarUrl(raw: unknown): raw is string {
   }
   try {
     const parsed = new URL(trimmed);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    return parsed.protocol === 'https:';
   } catch {
     return false;
   }

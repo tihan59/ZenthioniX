@@ -1,14 +1,14 @@
 import { type FormEvent, useEffect, useState } from 'react';
 import { CheckCircle2, Loader2, Sparkles, X } from 'lucide-react';
 import type { InquiryContactMethod, InquiryUrgency, SiteLanguage } from '../types';
-import { submitAppRequest } from '../lib/api';
+import { ApiHttpError, submitAppRequest } from '../lib/api';
 import { submitInquiryToFirestore } from '../lib/firebase';
 import { getUiText } from '../utils/i18n';
 
 interface AppRequestModalProps {
   open: boolean;
   language: SiteLanguage;
-  cloudConnected: boolean;
+  cloudConnected?: boolean;
   onClose: () => void;
   onNotify?: (message: string) => void;
 }
@@ -16,7 +16,6 @@ interface AppRequestModalProps {
 export function AppRequestModal({
   open,
   language,
-  cloudConnected,
   onClose,
   onNotify,
 }: AppRequestModalProps) {
@@ -36,6 +35,7 @@ export function AppRequestModal({
 
   useEffect(() => {
     if (!open) return;
+    setError(null);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
@@ -54,46 +54,109 @@ export function AppRequestModal({
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    if (honeypot.trim()) {
+      setSubmittedRef('AR-OK');
+      return;
+    }
+
+    const cleanName = name.trim();
+    const cleanContact = contactValue.trim();
+    const cleanTitle = appTitle.trim();
+    const cleanDesc = description.trim();
+
+    if (cleanName.length < 2 || cleanName.length > 80) {
+      setError('Please enter your name (2–80 characters).');
+      return;
+    }
+    if (cleanContact.length < 4 || cleanContact.length > 160) {
+      setError('Please enter a valid WhatsApp number, email, or Facebook link.');
+      return;
+    }
+    if (contactMethod === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanContact)) {
+      setError('Please enter a valid email address.');
+      return;
+    }
+    if (contactMethod === 'whatsapp') {
+      const digits = cleanContact.replace(/\D/g, '');
+      if (!/^[+\d\s\-()]+$/.test(cleanContact) || digits.length < 7 || digits.length > 15) {
+        setError('Please enter a valid WhatsApp number (7–15 digits).');
+        return;
+      }
+    }
+    if (cleanTitle.length < 2 || cleanTitle.length > 80) {
+      setError('Please enter a short app or feature title (2–80 characters).');
+      return;
+    }
+    if (cleanDesc.length < 10 || cleanDesc.length > 2000) {
+      setError('Please describe the app or feature idea (10–2000 characters).');
+      return;
+    }
+
     setSubmitting(true);
 
     try {
       let refCode = '';
       let serverId = '';
+      let hadServerPersist = false;
+      let cloudSynced = false;
       try {
         const res = await submitAppRequest({
-          name,
+          name: cleanName,
           contactMethod,
-          contactValue,
-          appTitle,
+          contactValue: cleanContact,
+          appTitle: cleanTitle,
           platformFocus,
           urgency,
-          description,
+          description: cleanDesc,
           companyWebsite: honeypot,
         });
         refCode = res.referenceCode || res.inquiry?.referenceCode || '';
         serverId = res.id || res.inquiry?.id || '';
+        hadServerPersist = Boolean(refCode);
+        cloudSynced = Boolean(res.cloudSynced);
       } catch (srvErr) {
-        if (!cloudConnected || honeypot) throw srvErr;
+        if (
+          srvErr instanceof ApiHttpError &&
+          srvErr.status >= 400 &&
+          srvErr.status < 500 &&
+          srvErr.status !== 404
+        ) {
+          throw srvErr;
+        }
+        // Fallback to direct Firestore public create
       }
 
       const finalId = serverId || `ar_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const finalRef =
         refCode || `AR-${Math.random().toString(36).replace(/[^a-z0-9]/gi, '').slice(0, 4).toUpperCase().padEnd(4, 'X')}`;
 
-      if (cloudConnected && !honeypot) {
-        await submitInquiryToFirestore({
+      if (!cloudSynced) {
+        const fsPromise = submitInquiryToFirestore({
           id: finalId,
           referenceCode: finalRef,
           kind: 'app_request',
-          name,
+          name: cleanName,
           contactMethod,
-          contactValue,
-          serviceId: 'app-request',
-          serviceTitle: appTitle.trim() || 'Custom App Request',
+          contactValue: cleanContact,
+          serviceId: 'app_request:custom',
+          serviceTitle: `App Request — ${cleanTitle}`.slice(0, 120),
           targetScope: platformFocus,
+          appName: cleanTitle,
           urgency,
-          message: description,
+          message: cleanDesc,
         });
+
+        if (hadServerPersist) {
+          await Promise.race([
+            fsPromise.catch(() => undefined),
+            new Promise<void>((resolve) => {
+              setTimeout(resolve, 3500);
+            }),
+          ]);
+        } else {
+          await fsPromise;
+        }
       }
 
       setSubmittedRef(finalRef);

@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { DEFAULT_SITE_CONTENT } from '../data/defaultSiteContent';
-import { submitServiceInquiry } from '../lib/api';
+import { ApiHttpError, submitServiceInquiry } from '../lib/api';
 import { submitInquiryToFirestore } from '../lib/firebase';
 import type {
   AccentColor,
@@ -180,6 +180,8 @@ export function CyberServicesSection({
 
       let refCode = '';
       let docId = '';
+      let hadServerPersist = false;
+      let cloudSynced = false;
       try {
         const res = await submitServiceInquiry({
           name: name.trim(),
@@ -194,26 +196,47 @@ export function CyberServicesSection({
         });
         refCode = res.referenceCode;
         docId = res.id || `inq-${Date.now()}`;
-      } catch {
+        hadServerPersist = Boolean(refCode);
+        cloudSynced = Boolean(res.cloudSynced);
+      } catch (srvErr) {
+        if (
+          srvErr instanceof ApiHttpError &&
+          srvErr.status >= 400 &&
+          srvErr.status < 500 &&
+          srvErr.status !== 404
+        ) {
+          throw srvErr;
+        }
         docId = `inq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         refCode = `ZX-${Math.floor(100000 + Math.random() * 900000)}`;
       }
 
-      await submitInquiryToFirestore({
-        id: docId,
-        referenceCode: refCode,
-        kind: 'service',
-        name: name.trim(),
-        contactMethod,
-        contactValue: contactValue.trim(),
-        serviceId: selectedServiceId,
-        serviceTitle: chosenTitle,
-        targetScope: targetScope.trim(),
-        urgency,
-        message: message.trim(),
-      }).catch((fsErr) => {
-        if (!refCode) throw fsErr;
-      });
+      if (!cloudSynced) {
+        const fsPromise = submitInquiryToFirestore({
+          id: docId,
+          referenceCode: refCode,
+          kind: 'service',
+          name: name.trim(),
+          contactMethod,
+          contactValue: contactValue.trim(),
+          serviceId: selectedServiceId,
+          serviceTitle: chosenTitle,
+          targetScope: targetScope.trim(),
+          urgency,
+          message: message.trim(),
+        });
+
+        if (hadServerPersist) {
+          await Promise.race([
+            fsPromise.catch(() => undefined),
+            new Promise<void>((resolve) => {
+              setTimeout(resolve, 3500);
+            }),
+          ]);
+        } else {
+          await fsPromise;
+        }
+      }
 
       setReceipt({ referenceCode: refCode, serviceTitle: chosenTitle });
       resetFormFields();

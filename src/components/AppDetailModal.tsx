@@ -33,6 +33,7 @@ import type {
   SiteLanguage,
 } from '../types';
 import {
+  ApiHttpError,
   fetchPublicAppReviews,
   fetchSimilarApps,
   submitAppFeedback,
@@ -296,8 +297,8 @@ export function AppDetailModal({
     e.preventDefault();
     if (feedbackMode === 'bug') {
       const desc = comment.trim();
-      if (desc.length < 6) {
-        setFeedbackError('Please describe the bug or beta tester request (at least 6 characters).');
+      if (desc.length < 10) {
+        setFeedbackError('Please describe the bug or beta tester request (at least 10 characters).');
         return;
       }
       setFeedbackSubmitting(true);
@@ -312,13 +313,15 @@ export function AppDetailModal({
         const scopeLabel =
           reportScope === 'beta' ? 'Beta Tester Program' : 'Bug Report';
         const deviceInfo = [deviceModel.trim(), androidVersion.trim()].filter(Boolean).join(' · ');
+        const safeReporterName = reviewerName.trim() || 'Anonymous Tester';
         let refCode = '';
         let docId = '';
         let hadServerPersist = false;
+        let cloudSynced = false;
         try {
           const res = await submitAppRequest({
             kind: 'bug_report',
-            name: reviewerName.trim() || 'Tester',
+            name: safeReporterName,
             contactMethod: reviewerEmail.trim() ? 'email' : 'none',
             contactValue: reviewerEmail.trim() || '',
             appTitle: app.name,
@@ -334,38 +337,49 @@ export function AppDetailModal({
           refCode = res.referenceCode;
           docId = res.id || `bug-${Date.now()}`;
           hadServerPersist = Boolean(refCode);
-        } catch {
+          cloudSynced = Boolean(res.cloudSynced);
+        } catch (srvErr) {
+          if (
+            srvErr instanceof ApiHttpError &&
+            srvErr.status >= 400 &&
+            srvErr.status < 500 &&
+            srvErr.status !== 404
+          ) {
+            throw srvErr;
+          }
           docId = `bug-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
           refCode = `BG-${Math.floor(1000 + Math.random() * 9000)}`;
         }
 
-        const firestorePromise = submitInquiryToFirestore({
-          id: docId,
-          referenceCode: refCode,
-          kind: 'bug_report',
-          name: reviewerName.trim() || 'Tester',
-          contactMethod: reviewerEmail.trim() ? 'email' : 'none',
-          contactValue: reviewerEmail.trim() || '',
-          serviceId: `bug:${app.id}`,
-          serviceTitle: `${scopeLabel}: ${app.name}`,
-          targetScope: deviceInfo ? `${app.version} · ${deviceInfo}` : `${app.version} · ${scopeLabel}`,
-          appId: app.id,
-          appName: app.name,
-          appVersion: app.version,
-          urgency: 'standard',
-          message: desc,
-          customerUid: customerUser?.uid,
-        });
+        if (!cloudSynced) {
+          const firestorePromise = submitInquiryToFirestore({
+            id: docId,
+            referenceCode: refCode,
+            kind: 'bug_report',
+            name: safeReporterName,
+            contactMethod: reviewerEmail.trim() ? 'email' : 'none',
+            contactValue: reviewerEmail.trim() || '',
+            serviceId: `bug:${app.id}`,
+            serviceTitle: `${scopeLabel}: ${app.name}`,
+            targetScope: deviceInfo ? `${app.version} · ${deviceInfo}` : `${app.version} · ${scopeLabel}`,
+            appId: app.id,
+            appName: app.name,
+            appVersion: app.version,
+            urgency: 'standard',
+            message: desc,
+            customerUid: customerUser?.uid,
+          });
 
-        if (hadServerPersist) {
-          await Promise.race([
-            firestorePromise.catch(() => undefined),
-            new Promise<void>((resolve) => {
-              setTimeout(resolve, 3500);
-            }),
-          ]);
-        } else {
-          await firestorePromise;
+          if (hadServerPersist) {
+            await Promise.race([
+              firestorePromise.catch(() => undefined),
+              new Promise<void>((resolve) => {
+                setTimeout(resolve, 3500);
+              }),
+            ]);
+          } else {
+            await firestorePromise;
+          }
         }
 
         setFeedbackReceipt(refCode);
@@ -411,6 +425,7 @@ export function AppDetailModal({
       let refCode = '';
       let docId = '';
       let hadServerPersist = false;
+      let cloudSynced = false;
       try {
         const res = await submitAppFeedback(app.id, {
           comment: check.value.comment,
@@ -422,39 +437,50 @@ export function AppDetailModal({
         refCode = res.referenceCode;
         docId = res.id || `rev-${Date.now()}`;
         hadServerPersist = Boolean(refCode);
-      } catch {
+        cloudSynced = Boolean(res.cloudSynced);
+      } catch (srvErr) {
+        if (
+          srvErr instanceof ApiHttpError &&
+          srvErr.status >= 400 &&
+          srvErr.status < 500 &&
+          srvErr.status !== 404
+        ) {
+          throw srvErr;
+        }
         docId = `rev-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         refCode = `ZX-REV-${Math.floor(10000 + Math.random() * 90000)}`;
       }
 
-      const firestorePromise = submitInquiryToFirestore({
-        id: docId,
-        referenceCode: refCode,
-        kind: 'app_review',
-        name: reviewerName.trim() || 'Anonymous User',
-        contactMethod: check.value.email ? 'email' : 'none',
-        contactValue: check.value.email || '',
-        serviceId: `app:${app.id}`,
-        serviceTitle: `App Feedback: ${app.name}`,
-        targetScope: `${app.name} (${app.version})`,
-        appId: app.id,
-        appName: app.name,
-        appVersion: app.version,
-        rating: check.value.rating,
-        urgency: 'standard',
-        message: check.value.comment,
-        customerUid: customerUser?.uid,
-      });
+      if (!cloudSynced) {
+        const firestorePromise = submitInquiryToFirestore({
+          id: docId,
+          referenceCode: refCode,
+          kind: 'app_review',
+          name: reviewerName.trim() || 'Anonymous User',
+          contactMethod: check.value.email ? 'email' : 'none',
+          contactValue: check.value.email || '',
+          serviceId: `app:${app.id}`,
+          serviceTitle: `App Feedback: ${app.name}`,
+          targetScope: `${app.name} (${app.version})`,
+          appId: app.id,
+          appName: app.name,
+          appVersion: app.version,
+          rating: check.value.rating,
+          urgency: 'standard',
+          message: check.value.comment,
+          customerUid: customerUser?.uid,
+        });
 
-      if (hadServerPersist) {
-        await Promise.race([
-          firestorePromise.catch(() => undefined),
-          new Promise<void>((resolve) => {
-            setTimeout(resolve, 3500);
-          }),
-        ]);
-      } else {
-        await firestorePromise;
+        if (hadServerPersist) {
+          await Promise.race([
+            firestorePromise.catch(() => undefined),
+            new Promise<void>((resolve) => {
+              setTimeout(resolve, 3500);
+            }),
+          ]);
+        } else {
+          await firestorePromise;
+        }
       }
 
       setFeedbackReceipt(refCode);

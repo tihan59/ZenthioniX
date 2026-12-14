@@ -13,6 +13,7 @@ import {
   getOrderStageInfo,
   getProductGalleryUrls,
   normalizeCouponCode,
+  sanitizeShopFlashSale,
   sanitizeShopProduct,
   summarizeCouponRedemptions,
   validateShopCouponInput,
@@ -273,4 +274,16 @@ test('canCustomerCancelOrder, canCustomerRequestReturn, and summarizeCouponRedem
   assert.equal(summary.byCode.SAVE10, 2);
   assert.equal(summary.byCode.VIP20, 3);
   assert.equal(summary.totalRedemptions, 5);
+});
+
+test('sanitizeShopFlashSale enforces 90-char title and 32-char ctaText limits', () => {
+  const clean = sanitizeShopFlashSale({
+    enabled: true,
+    title: 'A'.repeat(120),
+    endsAt: '2026-12-31',
+    ctaText: 'B'.repeat(50),
+  });
+  assert.equal(clean.enabled, true);
+  assert.equal(clean.title.length, 90);
+  assert.equal(clean.ctaText.length, 32);
 });

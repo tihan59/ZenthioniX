@@ -95,10 +95,13 @@ import { buildSampleApkBuffer } from './src/server/apkZip.ts';
 import {
   deleteAppFromFirestoreAdmin,
   deleteInquiryFromFirestoreAdmin,
+  deleteServerMediaFromFirestoreAdmin,
   hydrateServerDataFromFirestoreAdmin,
   isServerCloudSyncAvailable,
   loadAdminAuthFromFirestoreAdmin,
+  loadServerMediaFromFirestoreAdmin,
   refreshServerCloudSyncStatus,
+  saveServerMediaToFirestoreAdmin,
   syncAdminAuthToFirestoreAdmin,
   syncAdminLogToFirestoreAdmin,
   syncAppToFirestoreAdmin,
@@ -113,6 +116,7 @@ import {
   syncSiteContentToFirestoreAdmin,
   syncStage3DSettingsToFirestoreAdmin,
   type HydrationTargets,
+  type MediaBucket,
 } from './src/server/firestoreAdminSync.ts';
 import {
   DEFAULT_CONTACT_SETTINGS,
@@ -534,6 +538,14 @@ function computeFileSha256(filePath: string): string {
   return hash.digest('hex');
 }
 
+function mediaBucketForDir(baseDir: string): MediaBucket | null {
+  const resolved = path.resolve(baseDir);
+  if (resolved === path.resolve(ICONS_DIR)) return 'icons';
+  if (resolved === path.resolve(SCREENSHOTS_DIR)) return 'screenshots';
+  if (resolved === path.resolve(BRANDING_DIR)) return 'branding';
+  return null;
+}
+
 function safeUnlink(baseDir: string, filename: string): void {
   const target = resolveConfinedPath(baseDir, filename);
   if (target && fs.existsSync(target)) {
@@ -543,6 +555,32 @@ function safeUnlink(baseDir: string, filename: string): void {
       // ignore cleanup error
     }
   }
+  const bucket = mediaBucketForDir(baseDir);
+  if (bucket && filename) {
+    void deleteServerMediaFromFirestoreAdmin(bucket, path.basename(filename));
+  }
+}
+
+function parseScreenshotUrlCandidates(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((item): item is string => typeof item === 'string')
+          .map((u) => u.trim())
+          .filter(Boolean);
+      }
+    } catch {
+      // fallback to newline/comma splitting below
+    }
+  }
+  return trimmed
+    .split(/[\n,]+/)
+    .map((u) => u.trim())
+    .filter(Boolean);
 }
 
 // Multer setup (temp storage inside storage/apks or memory for small search images)
@@ -786,6 +824,11 @@ async function createServer() {
     inquiriesFile: INQUIRIES_FILE,
     downloadStatsFile: DOWNLOAD_STATS_FILE,
     adminLogsFile: ADMIN_LOGS_FILE,
+    mediaDirs: {
+      iconsDir: ICONS_DIR,
+      screenshotsDir: SCREENSHOTS_DIR,
+      brandingDir: BRANDING_DIR,
+    },
   };
   const hydrationPromise = hydrateServerDataFromFirestoreAdmin(hydrationTargets).catch(() => false);
   await Promise.race([
@@ -1057,11 +1100,17 @@ async function createServer() {
   });
 
   // Serve uploaded icons safely with confined path check
-  app.get('/api/icons/:filename', (req, res) => {
-    const filename = req.params.filename;
-    const resolved = resolveConfinedPath(ICONS_DIR, filename);
-    if (!resolved || !fs.existsSync(resolved)) {
-      res.status(404).json({ error: 'Icon not found.' });
+  const serveStoredMedia = async (
+    bucket: MediaBucket,
+    baseDir: string,
+    filename: string,
+    res: Response,
+    notFoundMsg: string,
+    invalidTypeMsg: string,
+  ): Promise<void> => {
+    const resolved = resolveConfinedPath(baseDir, filename);
+    if (!resolved) {
+      res.status(404).json({ error: notFoundMsg });
       return;
     }
     const ext = path.extname(resolved).toLowerCase();
@@ -1074,67 +1123,60 @@ async function createServer() {
             ? 'image/jpeg'
             : null;
     if (!mime) {
-      res.status(400).json({ error: 'Invalid icon type.' });
+      res.status(400).json({ error: invalidTypeMsg });
       return;
     }
+
+    if (!fs.existsSync(resolved)) {
+      const restored = await loadServerMediaFromFirestoreAdmin(bucket, path.basename(resolved));
+      if (!restored) {
+        res.status(404).json({ error: notFoundMsg });
+        return;
+      }
+      try {
+        fs.writeFileSync(resolved, restored.buffer, { mode: 0o644 });
+      } catch {
+        // still serve from restored buffer even if disk write fails
+      }
+      res.setHeader('Content-Type', restored.mimeType || mime);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.end(restored.buffer);
+      return;
+    }
+
     res.setHeader('Content-Type', mime);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'public, max-age=86400');
     fs.createReadStream(resolved).pipe(res);
+  };
+
+  app.get('/api/icons/:filename', async (req, res) => {
+    await serveStoredMedia('icons', ICONS_DIR, req.params.filename, res, 'Icon not found.', 'Invalid icon type.');
   });
 
   // Serve uploaded app screenshots safely with confined path check
-  app.get('/api/screenshots/:filename', (req, res) => {
-    const filename = req.params.filename;
-    const resolved = resolveConfinedPath(SCREENSHOTS_DIR, filename);
-    if (!resolved || !fs.existsSync(resolved)) {
-      res.status(404).json({ error: 'Screenshot not found.' });
-      return;
-    }
-    const ext = path.extname(resolved).toLowerCase();
-    const mime =
-      ext === '.png'
-        ? 'image/png'
-        : ext === '.webp'
-          ? 'image/webp'
-          : ext === '.jpg' || ext === '.jpeg'
-            ? 'image/jpeg'
-            : null;
-    if (!mime) {
-      res.status(400).json({ error: 'Invalid screenshot type.' });
-      return;
-    }
-    res.setHeader('Content-Type', mime);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    fs.createReadStream(resolved).pipe(res);
+  app.get('/api/screenshots/:filename', async (req, res) => {
+    await serveStoredMedia(
+      'screenshots',
+      SCREENSHOTS_DIR,
+      req.params.filename,
+      res,
+      'Screenshot not found.',
+      'Invalid screenshot type.',
+    );
   });
 
   // Serve uploaded branding / profile images safely with confined path check
-  app.get('/api/branding/:filename', (req, res) => {
-    const filename = req.params.filename;
-    const resolved = resolveConfinedPath(BRANDING_DIR, filename);
-    if (!resolved || !fs.existsSync(resolved)) {
-      res.status(404).json({ error: 'Image not found.' });
-      return;
-    }
-    const ext = path.extname(resolved).toLowerCase();
-    const mime =
-      ext === '.png'
-        ? 'image/png'
-        : ext === '.webp'
-          ? 'image/webp'
-          : ext === '.jpg' || ext === '.jpeg'
-            ? 'image/jpeg'
-            : null;
-    if (!mime) {
-      res.status(400).json({ error: 'Invalid image type.' });
-      return;
-    }
-    res.setHeader('Content-Type', mime);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    fs.createReadStream(resolved).pipe(res);
+  app.get('/api/branding/:filename', async (req, res) => {
+    await serveStoredMedia(
+      'branding',
+      BRANDING_DIR,
+      req.params.filename,
+      res,
+      'Image not found.',
+      'Invalid image type.',
+    );
   });
 
   // Direct APK file download with proper Android MIME type & Content-Disposition
@@ -1574,6 +1616,7 @@ async function createServer() {
             return;
           }
           fs.renameSync(iconFile.path, iconDest);
+          void saveServerMediaToFirestoreAdmin('icons', storedIconName, iconBuf, mime);
           iconUrl = `/api/icons/${storedIconName}`;
         } else if (rawIconUrlInput) {
           if (!isSafeIconUrl(rawIconUrlInput)) {
@@ -1612,14 +1655,12 @@ async function createServer() {
             return;
           }
           fs.renameSync(shot.path, shotDest);
+          void saveServerMediaToFirestoreAdmin('screenshots', storedShotName, shotBuf, shotMime);
           storedScreenshotNames.push(storedShotName);
           screenshots.push(`/api/screenshots/${storedShotName}`);
         }
         if (rawScreenshotUrls && screenshots.length < MAX_SCREENSHOTS) {
-          const urlCandidates = rawScreenshotUrls
-            .split(/[\n,]+/)
-            .map((u) => u.trim())
-            .filter(Boolean);
+          const urlCandidates = parseScreenshotUrlCandidates(rawScreenshotUrls);
           for (const candidate of urlCandidates) {
             if (screenshots.length >= MAX_SCREENSHOTS) break;
             if (isSafeScreenshotUrl(candidate) && !screenshots.includes(candidate)) {
@@ -1827,6 +1868,7 @@ async function createServer() {
           if (existing.iconUrl.startsWith('/api/icons/')) {
             safeUnlink(ICONS_DIR, existing.iconUrl.slice('/api/icons/'.length));
           }
+          void saveServerMediaToFirestoreAdmin('icons', storedIconName, iconBuf, mime);
           iconUrl = `/api/icons/${storedIconName}`;
           iconCropScale = undefined;
         } else if (rawIconUrlInput && !clearIcon) {
@@ -1922,16 +1964,14 @@ async function createServer() {
             return;
           }
           fs.renameSync(shot.path, shotDest);
+          void saveServerMediaToFirestoreAdmin('screenshots', storedShotName, shotBuf, shotMime);
           newlyStoredShots.push(storedShotName);
           addedScreenshots.push(`/api/screenshots/${storedShotName}`);
         }
 
         const nextScreenshots = [...keptScreenshots, ...addedScreenshots];
         if (rawScreenshotUrls && nextScreenshots.length < MAX_SCREENSHOTS) {
-          const urlCandidates = rawScreenshotUrls
-            .split(/[\n,]+/)
-            .map((u) => u.trim())
-            .filter(Boolean);
+          const urlCandidates = parseScreenshotUrlCandidates(rawScreenshotUrls);
           for (const candidate of urlCandidates) {
             if (nextScreenshots.length >= MAX_SCREENSHOTS) break;
             if (isSafeScreenshotUrl(candidate) && !nextScreenshots.includes(candidate)) {
@@ -2931,7 +2971,7 @@ async function createServer() {
     };
     inquiries[idx] = updated;
     saveInquiries(inquiries);
-    await syncInquiryToFirestoreAdmin(updated);
+    const cloudSynced = await syncInquiryToFirestoreAdmin(updated);
 
     const stage = getOrderStageInfo(updated.status, updated.trackingNote);
     const tracking: OrderTrackingStatus = {
@@ -2945,7 +2985,7 @@ async function createServer() {
       updatedAt: updated.updatedAt,
     };
 
-    res.json({ ok: true, tracking, inquiry: updated });
+    res.json({ ok: true, cloudSynced, tracking, inquiry: updated });
   });
 
   // Customer Return / Warranty Request linked to an existing Shop Order reference code
@@ -3036,12 +3076,13 @@ async function createServer() {
 
     inquiries.unshift(entry);
     saveInquiries(inquiries.slice(0, 500));
-    await syncInquiryToFirestoreAdmin(entry);
+    const cloudSynced = await syncInquiryToFirestoreAdmin(entry);
 
     res.status(201).json({
       ok: true,
       id: entry.id,
       referenceCode,
+      cloudSynced,
       inquiry: entry,
       message: `Your ${typeLabel.toLowerCase()} (${referenceCode}) has been submitted to Admin Inbox.`,
     });
@@ -3337,12 +3378,13 @@ async function createServer() {
     if (couponsUpdated) {
       await syncShopCouponsToFirestoreAdmin(nextCoupons);
     }
-    await syncInquiryToFirestoreAdmin(entry);
+    const cloudSynced = await syncInquiryToFirestoreAdmin(entry);
 
     res.status(201).json({
       ok: true,
       id: entry.id,
       referenceCode,
+      cloudSynced,
       inquiry: entry,
       message: 'Thank you! Your order has been received. Save your reference code to track delivery status.',
     });
@@ -3426,12 +3468,13 @@ async function createServer() {
     const existing = loadInquiries();
     existing.unshift(entry);
     saveInquiries(existing.slice(0, 500));
-    await syncInquiryToFirestoreAdmin(entry);
+    const cloudSynced = await syncInquiryToFirestoreAdmin(entry);
 
     res.status(201).json({
       ok: true,
       id: entry.id,
       referenceCode,
+      cloudSynced,
       inquiry: entry,
       message: 'Thank you for your review! It will appear on the product once approved.',
     });
@@ -3517,6 +3560,7 @@ async function createServer() {
       if (current.about.avatarUrl.startsWith('/api/branding/')) {
         safeUnlink(BRANDING_DIR, current.about.avatarUrl.slice('/api/branding/'.length));
       }
+      await saveServerMediaToFirestoreAdmin('branding', storedName, req.file.buffer, detected);
       const avatarUrl = `/api/branding/${storedName}`;
       const next: SiteContentSettings = {
         ...current,
@@ -3633,12 +3677,13 @@ async function createServer() {
     existing.unshift(entry);
     // Keep file bounded to last 500 inquiries
     saveInquiries(existing.slice(0, 500));
-    await syncInquiryToFirestoreAdmin(entry);
+    const cloudSynced = await syncInquiryToFirestoreAdmin(entry);
 
     res.status(201).json({
       ok: true,
       id: entry.id,
       referenceCode,
+      cloudSynced,
       inquiry: entry,
       message:
         'Thank you! Your request has been received. We will contact you as soon as possible.',
@@ -3670,10 +3715,13 @@ async function createServer() {
 
     const name = typeof body.name === 'string' ? body.name.trim() : '';
     const rawMethod = typeof body.contactMethod === 'string' ? body.contactMethod.trim() : 'whatsapp';
-    const contactMethod: InquiryContactMethod = ALLOWED_METHODS.has(rawMethod as InquiryContactMethod)
-      ? (rawMethod as InquiryContactMethod)
-      : 'whatsapp';
     const contactValue = typeof body.contactValue === 'string' ? body.contactValue.trim() : '';
+    const contactMethod: InquiryContactMethod =
+      isBugReport && (rawMethod === 'none' || !contactValue)
+        ? 'none'
+        : ALLOWED_METHODS.has(rawMethod as InquiryContactMethod)
+          ? (rawMethod as InquiryContactMethod)
+          : 'whatsapp';
     const appTitle = typeof body.appTitle === 'string' ? body.appTitle.trim() : '';
     const platformFocus = typeof body.platformFocus === 'string' ? body.platformFocus.trim().slice(0, 60) : 'Custom Android App';
     const description = typeof body.description === 'string' ? body.description.trim() : '';
@@ -3690,7 +3738,7 @@ async function createServer() {
       res.status(400).json({ error: 'Please enter your name (2–80 characters).' });
       return;
     }
-    if (contactValue.length < 4 || contactValue.length > 160) {
+    if (contactMethod !== 'none' && (contactValue.length < 4 || contactValue.length > 160)) {
       res.status(400).json({ error: 'Please enter a valid WhatsApp number, email, or Facebook link.' });
       return;
     }
@@ -3745,12 +3793,13 @@ async function createServer() {
     const existing = loadInquiries();
     existing.unshift(entry);
     saveInquiries(existing.slice(0, 500));
-    await syncInquiryToFirestoreAdmin(entry);
+    const cloudSynced = await syncInquiryToFirestoreAdmin(entry);
 
     res.status(201).json({
       ok: true,
       id: entry.id,
       referenceCode,
+      cloudSynced,
       inquiry: entry,
       message: isBugReport
         ? 'Thank you! Your bug report / beta signup has been sent to our studio.'
@@ -3826,12 +3875,13 @@ async function createServer() {
     const existing = loadInquiries();
     existing.unshift(entry);
     saveInquiries(existing.slice(0, 500));
-    await syncInquiryToFirestoreAdmin(entry);
+    const cloudSynced = await syncInquiryToFirestoreAdmin(entry);
 
     res.status(201).json({
       ok: true,
       id: entry.id,
       referenceCode,
+      cloudSynced,
       inquiry: entry,
       message: 'Thank you for your feedback! Your review has been sent to our inbox.',
     });

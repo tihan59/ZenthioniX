@@ -37,6 +37,7 @@ interface AdminInboxTabProps {
   onRefresh: () => Promise<void>;
   onUpdated: (next: ServiceInquiry) => void;
   onDeleted: (id: string) => void;
+  onReviewsMutated?: () => Promise<void>;
   onLogActivity?: (action: string, targetType: string, targetId: string, summary: string) => void;
   onNotify: (msg: string) => void;
 }
@@ -139,6 +140,7 @@ export function AdminInboxTab({
   onRefresh,
   onUpdated,
   onDeleted,
+  onReviewsMutated,
   onLogActivity,
   onNotify,
 }: AdminInboxTabProps) {
@@ -274,6 +276,7 @@ export function AdminInboxTab({
     try {
       const updated = await applyPatch(item, { isPublic: nextPublic });
       onUpdated(updated);
+      void onReviewsMutated?.();
       onLogActivity?.(
         'update',
         'review',
@@ -297,12 +300,18 @@ export function AdminInboxTab({
     try {
       const activeToken = (cloudConnected ? await getFirebaseIdToken() : null) || authToken;
       if (cloudConnected) {
-        await deleteInquiryInFirestore(item.id);
+        await deleteInquiryInFirestore(
+          item.id,
+          getInquiryKind(item) === 'shop_order' ? item.referenceCode : undefined,
+        );
         await deleteAdminInquiry(item.id, activeToken).catch(() => undefined);
       } else {
         await deleteAdminInquiry(item.id, activeToken);
       }
       onDeleted(item.id);
+      if (isReviewKind(getInquiryKind(item))) {
+        void onReviewsMutated?.();
+      }
       setConfirmDeleteId(null);
       if (selectedId === item.id) setSelectedId(null);
       onLogActivity?.('delete', 'inquiry', item.referenceCode, `Deleted inquiry ${item.referenceCode}`);

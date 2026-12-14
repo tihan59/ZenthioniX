@@ -120,6 +120,7 @@ interface AdminPanelProps {
     session: { token: string; username: string; provider?: 'server' | 'firebase' } | null,
   ) => void;
   onCatalogMutated: () => Promise<void>;
+  onReviewsMutated?: () => Promise<void>;
   onEdit3DStage?: () => void;
   onNotify: (msg: string) => void;
 }
@@ -145,6 +146,7 @@ export function AdminPanel({
   onOpenShopPage,
   onAuthChange,
   onCatalogMutated,
+  onReviewsMutated,
   onEdit3DStage,
   onNotify,
 }: AdminPanelProps) {
@@ -1316,6 +1318,7 @@ export function AdminPanel({
             setInquiries((prev) => prev.map((item) => (item.id === updated.id ? updated : item)))
           }
           onDeleted={(id) => setInquiries((prev) => prev.filter((item) => item.id !== id))}
+          onReviewsMutated={onReviewsMutated}
           onLogActivity={recordAdminLog}
           onNotify={onNotify}
         />

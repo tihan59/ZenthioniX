@@ -304,7 +304,9 @@ export function AdminAppForm({
       formData.append('featured', String(featured));
       formData.append('published', String(published));
       formData.append('permissions', JSON.stringify(permissions));
-      if (trimmedExternalApk) formData.append('externalApkUrl', trimmedExternalApk);
+      if (mode === 'edit' || trimmedExternalApk) {
+        formData.append('externalApkUrl', trimmedExternalApk);
+      }
       if (fileSizeLabelInput.trim()) formData.append('fileSizeLabelInput', fileSizeLabelInput.trim());
       if (clearIcon) formData.append('clearIcon', 'true');
       if (iconFile) {
@@ -374,13 +376,14 @@ export function AdminAppForm({
           accentColor,
           apkFileName: initialApp?.apkFileName || dlName,
           downloadFileName: dlName,
-          externalApkUrl: trimmedExternalApk || initialApp?.externalApkUrl || '',
+          externalApkUrl: trimmedExternalApk,
           sha256: initialApp?.sha256 || '0'.repeat(64),
           downloads: initialApp?.downloads ?? 0,
           featured,
           published,
           ...(permissions.length > 0 ? { permissions } : {}),
-          hasCustomApk: Boolean(trimmedExternalApk || initialApp?.hasCustomApk),
+          ...(initialApp?.versionHistory ? { versionHistory: initialApp.versionHistory } : {}),
+          hasCustomApk: Boolean(trimmedExternalApk || (initialApp?.fileSizeBytes ? initialApp.hasCustomApk : false)),
           createdAt: initialApp?.createdAt || now,
           updatedAt: now,
         };

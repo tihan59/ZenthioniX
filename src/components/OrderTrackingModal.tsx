@@ -10,7 +10,12 @@ import {
   X,
 } from 'lucide-react';
 import type { CustomerUser, OrderTrackingStatus, SiteLanguage } from '../types';
-import { cancelShopOrder, submitOrderReturnRequest, trackShopOrder } from '../lib/api';
+import {
+  ApiHttpError,
+  cancelShopOrder,
+  submitOrderReturnRequest,
+  trackShopOrder,
+} from '../lib/api';
 import {
   cancelMyOrderInFirestore,
   lookupOrderTrackingInFirestore,
@@ -28,7 +33,7 @@ interface OrderTrackingModalProps {
   open: boolean;
   language: SiteLanguage;
   initialRefCode?: string;
-  cloudConnected: boolean;
+  cloudConnected?: boolean;
   customerUser?: CustomerUser | null;
   onClose: () => void;
 }
@@ -44,7 +49,6 @@ export function OrderTrackingModal({
   open,
   language,
   initialRefCode = '',
-  cloudConnected,
   customerUser = null,
   onClose,
 }: OrderTrackingModalProps) {
@@ -69,23 +73,6 @@ export function OrderTrackingModal({
 
   const t = getUiText(language).shop;
 
-  useEffect(() => {
-    if (initialRefCode) {
-      setRefInput(initialRefCode);
-    }
-  }, [initialRefCode]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
-
-  if (!open) return null;
-
   const resetActionStates = () => {
     setCancelPanelOpen(false);
     setCancelReason('');
@@ -96,9 +83,8 @@ export function OrderTrackingModal({
     setReturnReceiptRef(null);
   };
 
-  const handleLookup = async (e: FormEvent) => {
-    e.preventDefault();
-    const cleaned = refInput.trim().toUpperCase();
+  const runLookup = async (rawCode: string) => {
+    const cleaned = rawCode.trim().toUpperCase();
     if (!cleaned) {
       setError('Please enter your order reference code (e.g. SHP-A1B2).');
       return;
@@ -111,20 +97,26 @@ export function OrderTrackingModal({
 
     try {
       let found: OrderTrackingStatus | null = null;
+      let serverErr: unknown = null;
       try {
         found = await trackShopOrder(cleaned);
-      } catch (srvErr) {
-        if (!cloudConnected) {
-          throw srvErr;
-        }
-      }
-
-      if (!found && cloudConnected) {
-        found = await lookupOrderTrackingInFirestore(cleaned);
+      } catch (err) {
+        serverErr = err;
       }
 
       if (!found) {
-        setError('No order found with that reference code. Check the code from your order receipt.');
+        const fsFound = await lookupOrderTrackingInFirestore(cleaned).catch(() => null);
+        if (fsFound) {
+          found = fsFound;
+        }
+      }
+
+      if (!found) {
+        if (serverErr instanceof Error && serverErr.message && !serverErr.message.includes('No order found')) {
+          setError(serverErr.message);
+        } else {
+          setError('No order found with that reference code. Check the code from your order receipt.');
+        }
       } else {
         setResult(found);
       }
@@ -135,18 +127,78 @@ export function OrderTrackingModal({
     }
   };
 
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    setResult(null);
+    setCancelPanelOpen(false);
+    setCancelReason('');
+    setCancelError(null);
+    setReturnPanelOpen(false);
+    setReturnReason('');
+    setReturnError(null);
+    setReturnReceiptRef(null);
+    const trimmed = initialRefCode.trim();
+    if (trimmed) {
+      setRefInput(trimmed);
+      void runLookup(trimmed);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initialRefCode]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  const handleLookup = async (e: FormEvent) => {
+    e.preventDefault();
+    await runLookup(refInput);
+  };
+
   const handleConfirmCancel = async () => {
     if (!result) return;
     setCancelError(null);
     setCancelling(true);
     try {
-      const res = await cancelShopOrder(result.referenceCode, cancelReason);
-      if (cloudConnected && customerUser?.uid) {
+      let updatedTracking: OrderTrackingStatus | null = null;
+      let serverCloudSynced = false;
+      try {
+        const res = await cancelShopOrder(result.referenceCode, cancelReason);
+        updatedTracking = res.tracking;
+        serverCloudSynced = Boolean(res.cloudSynced);
+      } catch (srvErr) {
+        if (
+          (srvErr instanceof ApiHttpError &&
+            srvErr.status >= 400 &&
+            srvErr.status < 500 &&
+            srvErr.status !== 404) ||
+          !customerUser?.uid
+        ) {
+          throw srvErr;
+        }
+      }
+
+      if (!updatedTracking && customerUser?.uid) {
+        await cancelMyOrderInFirestore(null, result.referenceCode, cancelReason);
+        updatedTracking = await lookupOrderTrackingInFirestore(result.referenceCode).catch(
+          () => null,
+        );
+      } else if (updatedTracking && !serverCloudSynced && customerUser?.uid) {
         await cancelMyOrderInFirestore(null, result.referenceCode, cancelReason).catch(
           () => undefined,
         );
       }
-      setResult(res.tracking);
+
+      if (updatedTracking) {
+        setResult(updatedTracking);
+      }
       setCancelPanelOpen(false);
       setCancelReason('');
     } catch (err) {
@@ -168,18 +220,68 @@ export function OrderTrackingModal({
     setReturnError(null);
     setSubmittingReturn(true);
     try {
-      const res = await submitOrderReturnRequest(result.referenceCode, {
-        requestType: returnType,
-        reason: returnReason.trim(),
-        ...(customerUser?.uid ? { customerUid: customerUser.uid } : {}),
-      });
-      if (cloudConnected && res.inquiry) {
-        await submitInquiryToFirestore({
-          ...res.inquiry,
-          kind: res.inquiry.kind ?? 'return_request',
-        }).catch(() => undefined);
+      let refCode = '';
+      let hadServerPersist = false;
+      let cloudSynced = false;
+      let resInquiry: Parameters<typeof submitInquiryToFirestore>[0] | null = null;
+
+      try {
+        const res = await submitOrderReturnRequest(result.referenceCode, {
+          requestType: returnType,
+          reason: returnReason.trim(),
+          ...(customerUser?.uid ? { customerUid: customerUser.uid } : {}),
+        });
+        refCode = res.referenceCode;
+        hadServerPersist = Boolean(refCode);
+        cloudSynced = Boolean(res.cloudSynced);
+        if (res.inquiry) {
+          resInquiry = {
+            ...res.inquiry,
+            kind: res.inquiry.kind ?? 'return_request',
+          };
+        }
+      } catch (srvErr) {
+        if (
+          srvErr instanceof ApiHttpError &&
+          srvErr.status >= 400 &&
+          srvErr.status < 500 &&
+          srvErr.status !== 404
+        ) {
+          throw srvErr;
+        }
+        const prefix = returnType === 'warranty' ? 'WR' : returnType === 'exchange' ? 'EX' : 'RT';
+        refCode = `${prefix}-${Math.random().toString(36).replace(/[^a-z0-9]/gi, '').slice(0, 4).toUpperCase().padEnd(4, 'X')}`;
+        resInquiry = {
+          id: `ret_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          referenceCode: refCode,
+          kind: 'return_request',
+          name: customerUser?.displayName || 'Customer',
+          contactMethod: customerUser?.email ? 'email' : 'whatsapp',
+          contactValue: customerUser?.email || result.referenceCode,
+          serviceId: `return:${result.referenceCode}`,
+          serviceTitle: `${returnType.toUpperCase()} Request — ${result.referenceCode}`,
+          targetScope: result.itemSummary,
+          urgency: 'standard',
+          message: returnReason.trim(),
+          ...(customerUser?.uid ? { customerUid: customerUser.uid } : {}),
+        };
       }
-      setReturnReceiptRef(res.referenceCode);
+
+      if (resInquiry && !cloudSynced) {
+        const fsPromise = submitInquiryToFirestore(resInquiry);
+        if (hadServerPersist) {
+          await Promise.race([
+            fsPromise.catch(() => undefined),
+            new Promise<void>((resolve) => {
+              setTimeout(resolve, 3500);
+            }),
+          ]);
+        } else {
+          await fsPromise;
+        }
+      }
+
+      setReturnReceiptRef(refCode);
       setReturnPanelOpen(false);
       setReturnReason('');
     } catch (err) {

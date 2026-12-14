@@ -478,6 +478,23 @@ export default function App() {
     }
   }, []);
 
+  const loadPublicTestimonials = useCallback(async () => {
+    const [srv, fs] = await Promise.allSettled([
+      fetchAllPublicTestimonials(),
+      fetchAllApprovedReviewsFromFirestore(),
+    ]);
+    const byId = new Map<string, PublicAppReview>();
+    if (srv.status === 'fulfilled') {
+      for (const r of srv.value) byId.set(r.id, r);
+    }
+    if (fs.status === 'fulfilled') {
+      for (const r of fs.value) byId.set(r.id, r);
+    }
+    setPublicTestimonials(
+      Array.from(byId.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    );
+  }, []);
+
   useEffect(() => {
     void loadPublicCatalog();
 
@@ -576,22 +593,8 @@ export default function App() {
       },
     );
 
-    void Promise.allSettled([
-      fetchAllPublicTestimonials(),
-      fetchAllApprovedReviewsFromFirestore(),
-    ]).then(([srv, fs]) => {
-      const byId = new Map<string, PublicAppReview>();
-      if (srv.status === 'fulfilled') {
-        for (const r of srv.value) byId.set(r.id, r);
-      }
-      if (fs.status === 'fulfilled') {
-        for (const r of fs.value) byId.set(r.id, r);
-      }
-      setPublicTestimonials(
-        Array.from(byId.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-      );
-    });
-  }, [loadPublicCatalog]);
+    void loadPublicTestimonials();
+  }, [loadPublicCatalog, loadPublicTestimonials]);
 
   // Refresh full Shop inventory (including drafts/locked catalog) whenever admin signs in
   useEffect(() => {
@@ -996,6 +999,7 @@ export default function App() {
               onOpenShopPage={() => navigate('shop')}
               onAuthChange={setAdminSession}
               onCatalogMutated={loadPublicCatalog}
+              onReviewsMutated={loadPublicTestimonials}
               onEdit3DStage={
                 siteContent.visibility.showShowcase ? () => jumpToSection('showcase') : undefined
               }
@@ -1642,7 +1646,10 @@ export default function App() {
         language={language}
         cloudConnected={cloudConnected}
         customerUser={customerUser}
-        onClose={() => setTrackOrderOpen(false)}
+        onClose={() => {
+          setTrackOrderOpen(false);
+          setTrackOrderInitialRef('');
+        }}
       />
 
       <CustomerAccountModal

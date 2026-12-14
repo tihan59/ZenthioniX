@@ -702,7 +702,7 @@ export function ShopView({
         companyWebsite: honeypot,
       });
 
-      if (res.inquiry) {
+      if (res.inquiry && !res.cloudSynced) {
         await syncInquiryBestEffort({
           id: res.inquiry.id,
           referenceCode: res.inquiry.referenceCode,
@@ -843,7 +843,7 @@ export function ShopView({
         companyWebsite: cartHoneypot,
       });
 
-      if (res.inquiry) {
+      if (res.inquiry && !res.cloudSynced) {
         await syncInquiryBestEffort({
           id: res.inquiry.id,
           referenceCode: res.inquiry.referenceCode,
@@ -952,7 +952,7 @@ export function ShopView({
         companyWebsite: reviewHoneypot,
       });
 
-      if (res.inquiry) {
+      if (res.inquiry && !res.cloudSynced) {
         await syncInquiryBestEffort({
           id: res.inquiry.id,
           referenceCode: res.inquiry.referenceCode,

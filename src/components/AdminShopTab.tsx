@@ -460,9 +460,9 @@ export function AdminShopTab({
       },
       flashSale: {
         enabled: offerEnabled,
-        title: offerTitle.trim().slice(0, 100),
+        title: offerTitle.trim().slice(0, 90),
         endsAt: shopConfig.flashSale?.endsAt ?? '',
-        ctaText: offerCtaText.trim().slice(0, 40),
+        ctaText: offerCtaText.trim().slice(0, 32),
       },
     };
     void persistShopConfig(
@@ -1260,7 +1260,7 @@ export function AdminShopTab({
               <input
                 id="shop-offer-title"
                 type="text"
-                maxLength={100}
+                maxLength={90}
                 value={offerTitle}
                 onChange={(e) => setOfferTitle(e.target.value)}
                 placeholder="Free delivery on orders over ৳1,500"
@@ -1275,7 +1275,7 @@ export function AdminShopTab({
               <input
                 id="shop-offer-cta"
                 type="text"
-                maxLength={40}
+                maxLength={32}
                 value={offerCtaText}
                 onChange={(e) => setOfferCtaText(e.target.value)}
                 placeholder="Use LAUNCH10"

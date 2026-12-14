@@ -18,6 +18,7 @@ import {
   setDoc,
   updateDoc,
   deleteDoc,
+  deleteField,
   writeBatch,
   query,
   where,
@@ -43,7 +44,6 @@ import {
   sanitizeShopConfig,
   sanitizeShopCoupon,
   sanitizeShopProduct,
-  slugifyShopId,
 } from '../utils/shopHelpers';
 import type {
   AdminActivityLog,
@@ -1055,10 +1055,12 @@ export async function submitInquiryToFirestore(entry: {
       name: (entry.name.trim() || 'Anonymous User').slice(0, 80),
       contactMethod: entry.contactMethod,
       contactValue: entry.contactValue.trim().slice(0, 160),
-      serviceId: (entry.serviceId.trim() || 'general').slice(0, 120),
+      serviceId:
+        (entry.serviceId.trim() || 'general').replace(/[^a-zA-Z0-9:_.-]/g, '-').slice(0, 120) ||
+        'general',
       serviceTitle: (entry.serviceTitle.trim() || 'General Inquiry').slice(0, 120),
       targetScope: (entry.targetScope || '').trim().slice(0, 200),
-      appId: (entry.appId || '').trim().slice(0, 128),
+      appId: (entry.appId || '').trim().replace(/[^a-zA-Z0-9:_.-]/g, '-').slice(0, 128),
       appName: (entry.appName || '').trim().slice(0, 80),
       appVersion: (entry.appVersion || '').trim().slice(0, 32),
       rating:
@@ -1283,15 +1285,26 @@ export async function updateInquiryInFirestore(
   }
 }
 
-export async function deleteInquiryInFirestore(id: string): Promise<void> {
+export async function deleteInquiryInFirestore(
+  id: string,
+  referenceCode?: string,
+): Promise<void> {
   const user = auth.currentUser;
   if (!user || !isFirebaseAdminUser(user)) return;
 
   const docId = safeDocId(id, 'inq');
   const docPath = `inquiries/${docId}`;
+  const cleanRef = (referenceCode || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, '')
+    .slice(0, 24);
   try {
     await deleteDoc(doc(db, 'inquiries', docId));
     await deleteDoc(doc(db, 'reviews', docId)).catch(() => undefined);
+    if (cleanRef.length >= 3) {
+      await deleteDoc(doc(db, 'orderStatus', cleanRef)).catch(() => undefined);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, docPath);
   }
@@ -1648,11 +1661,11 @@ export async function syncShopProductToFirestore(
   if (!user || !isFirebaseAdminUser(user)) return;
 
   const clean = sanitizeShopProduct(product);
-  const docId = safeDocId(slugifyShopId(clean.id, 'product'), 'product');
+  const docId = safeDocId(clean.id, 'product');
   const docPath = `shopProducts/${docId}`;
   try {
     await ensureShopSeededInFirestore(fallbackConfig, seedProducts);
-    const payload = {
+    const basePayload = {
       title: clean.title,
       sectorId: clean.sectorId,
       sectorName: clean.sectorName,
@@ -1663,7 +1676,6 @@ export async function syncShopProductToFirestore(
       imageUrl: clean.imageUrl,
       galleryImages: clean.galleryImages ?? [],
       variants: clean.variants ?? [],
-      ...(clean.stockCount !== undefined ? { stockCount: clean.stockCount } : {}),
       inStock: clean.inStock,
       featured: clean.featured,
       published: clean.published,
@@ -1672,26 +1684,28 @@ export async function syncShopProductToFirestore(
       updatedAt: serverTimestamp(),
     };
 
+    const createPayload = {
+      ...basePayload,
+      ...(clean.stockCount !== undefined ? { stockCount: clean.stockCount } : {}),
+      ownerId: user.uid,
+      createdAt: serverTimestamp(),
+    };
+
     if (isUpdate) {
       try {
-        await updateDoc(doc(db, 'shopProducts', docId), payload);
+        await updateDoc(doc(db, 'shopProducts', docId), {
+          ...basePayload,
+          stockCount: clean.stockCount !== undefined ? clean.stockCount : deleteField(),
+        });
       } catch (err) {
         if (err instanceof Error && err.message.includes('No document to update')) {
-          await setDoc(doc(db, 'shopProducts', docId), {
-            ...payload,
-            ownerId: user.uid,
-            createdAt: serverTimestamp(),
-          });
+          await setDoc(doc(db, 'shopProducts', docId), createPayload);
         } else {
           throw err;
         }
       }
     } else {
-      await setDoc(doc(db, 'shopProducts', docId), {
-        ...payload,
-        ownerId: user.uid,
-        createdAt: serverTimestamp(),
-      });
+      await setDoc(doc(db, 'shopProducts', docId), createPayload);
     }
   } catch (error) {
     handleFirestoreError(error, isUpdate ? OperationType.UPDATE : OperationType.CREATE, docPath);
@@ -1757,12 +1771,15 @@ export async function cancelMyOrderInFirestore(
   reason?: string,
 ): Promise<void> {
   const user = auth.currentUser;
-  if (!user || !user.emailVerified) return;
+  if (!user || !user.emailVerified) {
+    throw new Error('Please sign in with a verified Google account to cancel this order.');
+  }
 
   const cleanRef = referenceCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
   const cleanReason = (reason || '').trim().slice(0, 160);
   const trackingNote = cleanReason ? `Cancelled by customer: ${cleanReason}` : 'Cancelled by customer';
   const stage = getOrderStageInfo('closed', trackingNote);
+  let updatedAny = false;
 
   if (inquiryId) {
     const docId = safeDocId(inquiryId, 'inq');
@@ -1770,16 +1787,26 @@ export async function cancelMyOrderInFirestore(
       status: 'closed',
       trackingNote,
       updatedAt: serverTimestamp(),
-    }).catch(() => undefined);
+    });
+    updatedAny = true;
   }
 
   if (cleanRef.length >= 3) {
-    await updateDoc(doc(db, 'orderStatus', cleanRef), {
-      status: 'closed',
-      stageLabel: stage.label.slice(0, 60),
-      trackingNote,
-      updatedAt: serverTimestamp(),
-    }).catch(() => undefined);
+    try {
+      await updateDoc(doc(db, 'orderStatus', cleanRef), {
+        status: 'closed',
+        stageLabel: stage.label.slice(0, 60),
+        trackingNote,
+        updatedAt: serverTimestamp(),
+      });
+      updatedAny = true;
+    } catch (err) {
+      if (!updatedAny) throw err;
+    }
+  }
+
+  if (!updatedAny) {
+    throw new Error('Unable to locate this order for cancellation.');
   }
 }
 

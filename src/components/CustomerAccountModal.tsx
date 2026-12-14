@@ -22,7 +22,7 @@ import type {
   SiteLanguage,
   WishlistStorage,
 } from '../types';
-import { cancelShopOrder, submitOrderReturnRequest } from '../lib/api';
+import { ApiHttpError, cancelShopOrder, submitOrderReturnRequest } from '../lib/api';
 import {
   cancelMyOrderInFirestore,
   fetchMyOrdersFromFirestore,
@@ -149,8 +149,31 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
     const cleanReason = cancelReasonDraft.trim();
     const note = cleanReason ? `Cancelled by customer: ${cleanReason}` : 'Cancelled by customer';
     try {
-      await cancelShopOrder(ord.referenceCode, cleanReason).catch(() => undefined);
-      await cancelMyOrderInFirestore(ord.id, ord.referenceCode, cleanReason);
+      let serverCancelled = false;
+      let serverCloudSynced = false;
+      try {
+        const res = await cancelShopOrder(ord.referenceCode, cleanReason);
+        serverCancelled = true;
+        serverCloudSynced = Boolean(res.cloudSynced);
+      } catch (srvErr) {
+        if (
+          srvErr instanceof ApiHttpError &&
+          srvErr.status >= 400 &&
+          srvErr.status < 500 &&
+          srvErr.status !== 404
+        ) {
+          throw srvErr;
+        }
+      }
+
+      if (!serverCancelled) {
+        await cancelMyOrderInFirestore(ord.id, ord.referenceCode, cleanReason);
+      } else if (!serverCloudSynced) {
+        await cancelMyOrderInFirestore(ord.id, ord.referenceCode, cleanReason).catch(
+          () => undefined,
+        );
+      }
+
       setOrders((prev) =>
         prev.map((item) =>
           item.id === ord.id ? { ...item, status: 'closed', trackingNote: note } : item,
@@ -179,10 +202,12 @@ export const CustomerAccountModal: React.FC<CustomerAccountModalProps> = ({
         ...(customerUser?.uid ? { customerUid: customerUser.uid } : {}),
       });
       if (res.inquiry) {
-        await submitInquiryToFirestore({
-          ...res.inquiry,
-          kind: res.inquiry.kind ?? 'return_request',
-        }).catch(() => undefined);
+        if (!res.cloudSynced) {
+          await submitInquiryToFirestore({
+            ...res.inquiry,
+            kind: res.inquiry.kind ?? 'return_request',
+          }).catch(() => undefined);
+        }
         setOrders((prev) => [res.inquiry!, ...prev]);
       }
       setReturnSuccessByOrder((prev) => ({ ...prev, [ord.id]: res.referenceCode }));
